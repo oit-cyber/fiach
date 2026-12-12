@@ -1,6 +1,0 @@
-asset_id,client_id,fqdn,zone_class,critical,in_scope
-WS-ENG-01,C.0a1b2c3d4e5f6071,ws-eng-01.plant.example,OT,no,yes
-HIST-01,C.1122334455667788,hist-01.plant.example,OT,yes,yes
-WS-OFF-17,C.aabbccddeeff0011,ws-off-17.corp.example,IT,no,yes
-DC-01,C.ffeeddccbbaa9988,dc-01.corp.example,IT,yes,yes
-LAPTOP-VENDOR-3,C.0000000000000abc,vendor-3.partner.example,IT,no,no
