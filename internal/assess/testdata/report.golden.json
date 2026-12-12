@@ -1,0 +1,100 @@
+{
+  "format": "fiach.assess.v1",
+  "generated_at": "2026-12-12T12:00:00Z",
+  "tool_version": "test",
+  "result": "2 findings. Fiach took no action.",
+  "actions": "None. fiach assess is read-only.",
+  "host": {
+    "host_key": "collection:da5d5336d7d4714561730a13e3e77b279eca33c3edd079b451545fd2c81af862",
+    "verified": true,
+    "asset_id": "WS-OFF-17",
+    "class": "IT",
+    "critical": false,
+    "in_scope": true,
+    "observed": {
+      "hostname": "ws-off-17",
+      "fqdn": "ws-off-17.corp.example",
+      "host_id": "9e8d7c6b-5a49-4382-8170-6f5e4d3c2b1a",
+      "os": "windows",
+      "is_admin": true
+    }
+  },
+  "collection": {
+    "zip_sha256": "da5d5336d7d4714561730a13e3e77b279eca33c3edd079b451545fd2c81af862",
+    "zip_bytes": 1298,
+    "collector_sha256": "c0ffee0000000000000000000000000000000000000000000000000000000000",
+    "session_id": "F.FIXTURE01",
+    "rule_set_sha256": "fcefd753a566908e582742b66bb28905469f8e7db9220d6d20df8a424ebfb54d",
+    "complete": true,
+    "gaps": [],
+    "results": [
+      {
+        "artifact": "Custom.Fiach.YaraHits",
+        "sha256": "9b7431c1521a34cb63cae2b929f55ce4bb5ce90c01e06322c42627bb253deb60",
+        "bytes": 375,
+        "rows": 2,
+        "end_row": true
+      }
+    ]
+  },
+  "findings": [
+    {
+      "id": "71edac197c084656c879e54bfe333f7846b079350b632441f2473c5ca26cb998",
+      "target": {
+        "kind": "process",
+        "pid": 4242,
+        "process_start": "2026-12-12T09:00:00Z"
+      },
+      "rules": [
+        "Fiach_Benign_Test"
+      ],
+      "confidence": 0,
+      "evidence_sha256": "9a29910e7433cf7f62a625d546c626629ae8f969e6bc5bfdc9146ed208fe35c9",
+      "rule_set_sha256": "fcefd753a566908e582742b66bb28905469f8e7db9220d6d20df8a424ebfb54d",
+      "observed_at": "2026-12-12T11:17:34.897412226Z",
+      "records": [
+        {
+          "results_sha256": "9b7431c1521a34cb63cae2b929f55ce4bb5ce90c01e06322c42627bb253deb60",
+          "collector_sha256": "c0ffee0000000000000000000000000000000000000000000000000000000000",
+          "offset": 210,
+          "length": 136,
+          "sha256": "2766ad505182826f77fa7ebf1153678a63054ff9ac7aa02d00fe8ccf84d96a0c",
+          "line": 2
+        }
+      ]
+    },
+    {
+      "id": "f7237b3fc1423f96c55cabd30ad9ca1f21958c52b173d0be4848785f8443cbac",
+      "target": {
+        "kind": "file",
+        "file_path": "C:\\Users\\Public\\inv\u202etxt.exe",
+        "file_sha256": "abababababababababababababababababababababababababababababababab"
+      },
+      "rules": [
+        "Fiach_Benign_Test"
+      ],
+      "confidence": 0,
+      "evidence_sha256": "87e286429957e03e58421f84db157e3f242ee9323abf62282d6b2afd5fe245c1",
+      "rule_set_sha256": "fcefd753a566908e582742b66bb28905469f8e7db9220d6d20df8a424ebfb54d",
+      "observed_at": "2026-12-12T11:17:34.897412226Z",
+      "records": [
+        {
+          "results_sha256": "9b7431c1521a34cb63cae2b929f55ce4bb5ce90c01e06322c42627bb253deb60",
+          "collector_sha256": "c0ffee0000000000000000000000000000000000000000000000000000000000",
+          "offset": 0,
+          "length": 209,
+          "sha256": "bea49447882d5f8a251bfa7803ed44e275a85551bf620550b5f5d3c4ab6fb092",
+          "line": 1
+        }
+      ]
+    }
+  ],
+  "rejected_rows": [],
+  "coverage": [
+    "A clean live result rules out user-mode malware only; kernel, hypervisor and firmware compromise need the network, boot and offline checks listed.",
+    "Network: compare the host's traffic in Zeek or Suricata records with what the host reports.",
+    "Boot: check the Secure Boot state, the TPM measured boot log and the firmware hashes (for example with CHIPSEC).",
+    "Hypervisor: inspect an ESXi host from the hypervisor itself (VIBs and acceptance levels), not from a guest.",
+    "Offline: analyse a memory image away from the host, with tools that the host cannot reach."
+  ]
+}
