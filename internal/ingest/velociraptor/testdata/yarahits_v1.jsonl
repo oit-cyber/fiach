@@ -1,0 +1,3 @@
+{"ClientId":"C.0a1b2c3d4e5f6071","Fqdn":"ws-eng-01.plant.example","Rule":"Fiach_Test_Loader_Memory","TargetKind":"process","Pid":4312,"ProcessStartTime":"2026-12-10T22:14:05.123456Z"}
+{"ClientId":"C.0a1b2c3d4e5f6071","Fqdn":"ws-eng-01.plant.example","Rule":"Fiach_Test_Dropper_File","TargetKind":"file","FilePath":"C:\\Users\\Public\\update.exe","FileSHA256":"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}
+{"ClientId":"C.1122334455667788","Fqdn":"hist-01.plant.example","Rule":"Fiach_Test_Loader_Memory","TargetKind":"process","Pid":88,"ProcessStartTime":"2026-12-11T01:02:03+10:00"}

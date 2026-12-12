@@ -87,7 +87,7 @@ func Open(root string, maxSize int64) (*Store, error) {
 // Storing the same bytes again is a no-op, unless the collector differs: the
 // same input cannot have two provenances, so that is refused.
 func (s *Store) Put(r io.Reader, collectorSHA256 string) (in Input, err error) {
-	if !isSHA256Hex(collectorSHA256) {
+	if !IsSHA256Hex(collectorSHA256) {
 		return Input{}, fmt.Errorf("%w: collector %q", ErrInvalidHash, collectorSHA256)
 	}
 
@@ -291,7 +291,7 @@ func (s *Store) Read(ref Ref) (_ []byte, err error) {
 
 func (r Ref) validate() error {
 	for _, h := range []string{r.InputSHA256, r.CollectorSHA256, r.RecordSHA256} {
-		if !isSHA256Hex(h) {
+		if !IsSHA256Hex(h) {
 			return fmt.Errorf("%w: %w: %q", ErrInvalidRef, ErrInvalidHash, h)
 		}
 	}
@@ -306,13 +306,15 @@ func (r Ref) validate() error {
 	return nil
 }
 
-// inputPath is safe to build from a hash only after isSHA256Hex accepted it:
+// inputPath is safe to build from a hash only after IsSHA256Hex accepted it:
 // 64 lowercase hex characters cannot name a parent directory.
 func (s *Store) inputPath(sha string) string {
 	return filepath.Join(s.root, "inputs", sha[:2], sha)
 }
 
-func isSHA256Hex(s string) bool {
+// IsSHA256Hex reports whether s is a SHA-256 in 64 lowercase hex characters,
+// the only form the store accepts in a path.
+func IsSHA256Hex(s string) bool {
 	if len(s) != 2*sha256.Size {
 		return false
 	}
