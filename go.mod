@@ -1,0 +1,3 @@
+module github.com/oit-cyber/fiach
+
+go 1.27.0

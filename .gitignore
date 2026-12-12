@@ -1,0 +1,16 @@
+# Build output
+/bin/
+/fiach
+
+# Fuzz caches stay local; promote a crasher to testdata/fuzz by hand.
+/testdata/fuzz-cache/
+
+# Never commit client data, keys or runtime state.
+/data/
+/evidence-store/
+*.key
+*.pem
+actionlog*.jsonl
+!**/testdata/**/*.jsonl
+
+.remember/

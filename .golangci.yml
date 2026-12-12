@@ -1,0 +1,26 @@
+# Silence a finding with a per-site `//nolint:LINTER` and a rationale
+# comment above it, never with a blanket exclusion: a blanket exclusion
+# hides every later misuse of the same call.
+version: "2"
+run:
+  modules-download-mode: readonly
+  tests: true
+linters:
+  enable:
+    - errorlint
+    - gocritic
+    - gosec
+    - misspell
+    - nakedret
+    - revive
+    - unconvert
+  settings:
+    errcheck:
+      check-type-assertions: true
+      check-blank: true
+formatters:
+  enable:
+    - gofmt
+  settings:
+    gofmt:
+      simplify: true
