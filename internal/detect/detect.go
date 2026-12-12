@@ -76,9 +76,10 @@ func (t Target) key() string {
 // Finding is one target with the evidence against it.
 type Finding struct {
 	// ID is a SHA-256 of the client, the target and the EvidenceHash.
-	ID       string
-	ClientID string
-	Target   Target
+	ID string
+	// HostKey names the host, as asset.Asset.HostKey does.
+	HostKey string
+	Target  Target
 	// Rules that matched, sorted and unique.
 	Rules []string
 	// Confidence is the highest confidence of any matched rule, 0 to 100.
@@ -143,13 +144,13 @@ func FromYARAHits(hits []velociraptor.Hit, conf RuleConfidence, observedAt time.
 			return nil, fmt.Errorf("detect: hit %d: %w", i, err)
 		}
 		t := targetOf(h.Target)
-		k := lp(h.ClientID) + t.key()
+		k := lp(h.HostKey) + t.key()
 		g, ok := groups[k]
 		if !ok {
 			g = &group{
 				refs: map[string]bool{},
 				f: Finding{
-					ClientID:   h.ClientID,
+					HostKey:    h.HostKey,
 					Target:     t,
 					Sources:    []Source{SourceVelociraptorYARA},
 					ObservedAt: observedAt,
@@ -191,8 +192,8 @@ func refKey(r evidence.Ref) string {
 // validateHit checks that a hit names an exact target. The parser only emits
 // such hits, so a failure here is a code defect, not bad input.
 func validateHit(h velociraptor.Hit) error {
-	if h.ClientID == "" {
-		return errors.New("empty client ID")
+	if h.HostKey == "" {
+		return errors.New("empty host key")
 	}
 	t := h.Target
 	switch t.Kind {
@@ -212,7 +213,7 @@ func validateHit(h velociraptor.Hit) error {
 
 func findingID(f Finding) string {
 	h := sha256.New()
-	write(h, "fiach/finding/v1\n", lp(f.ClientID), lp(f.Target.key()), lp(f.EvidenceHash))
+	write(h, "fiach/finding/v1\n", lp(f.HostKey), lp(f.Target.key()), lp(f.EvidenceHash))
 	return hex.EncodeToString(h.Sum(nil))
 }
 

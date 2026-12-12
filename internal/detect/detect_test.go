@@ -27,6 +27,7 @@ func ref(offset int64, record string) evidence.Ref {
 func procHit(rule string, pid int64, start time.Time, r evidence.Ref) velociraptor.Hit {
 	return velociraptor.Hit{
 		ClientID: "C.0a1b2c3d4e5f6071",
+		HostKey:  "client:C.0a1b2c3d4e5f6071",
 		FQDN:     "ws-eng-01.plant.example",
 		Rule:     rule,
 		Target:   velociraptor.Target{Kind: velociraptor.TargetProcess, PID: pid, ProcessStart: start},
@@ -37,6 +38,7 @@ func procHit(rule string, pid int64, start time.Time, r evidence.Ref) velocirapt
 func fileHit(rule, path, sha string, r evidence.Ref) velociraptor.Hit {
 	return velociraptor.Hit{
 		ClientID: "C.0a1b2c3d4e5f6071",
+		HostKey:  "client:C.0a1b2c3d4e5f6071",
 		FQDN:     "ws-eng-01.plant.example",
 		Rule:     rule,
 		Target:   velociraptor.Target{Kind: velociraptor.TargetFile, FilePath: path, FileSHA256: sha},
@@ -138,8 +140,8 @@ func TestFromYARAHits_GroupsRulesOnOneProcess(t *testing.T) {
 	if f.Target.Kind != TargetProcess || f.Target.PID != 4312 || !f.Target.ProcessStart.Equal(start) {
 		t.Errorf("Target = %+v", f.Target)
 	}
-	if f.ClientID != "C.0a1b2c3d4e5f6071" || !f.ObservedAt.Equal(observed) {
-		t.Errorf("ClientID=%s ObservedAt=%v", f.ClientID, f.ObservedAt)
+	if f.HostKey != "client:C.0a1b2c3d4e5f6071" || !f.ObservedAt.Equal(observed) {
+		t.Errorf("HostKey=%s ObservedAt=%v", f.HostKey, f.ObservedAt)
 	}
 }
 
@@ -226,7 +228,7 @@ func TestFromYARAHits_RejectsHitsThatAreNotExact(t *testing.T) {
 		"empty file hash":   fileHit("R", "/x", "", ref(0, "a")),
 		"file hash not hex": fileHit("R", "/x", strings.Repeat("Z", 64), ref(0, "a")),
 		"empty file path":   fileHit("R", "", sha, ref(0, "a")),
-		"empty client":      func() velociraptor.Hit { h := procHit("R", 1, start, ref(0, "a")); h.ClientID = ""; return h }(),
+		"empty host key":    func() velociraptor.Hit { h := procHit("R", 1, start, ref(0, "a")); h.HostKey = ""; return h }(),
 	}
 	for name, h := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -266,7 +268,7 @@ func TestFromYARAHits_TargetIdentity(t *testing.T) {
 	aest := time.FixedZone("AEST", 10*3600)
 
 	other := procHit("R", 7, start, ref(100, "b"))
-	other.ClientID = "C.1111111111111111"
+	other.HostKey = "client:C.1111111111111111"
 
 	cases := []struct {
 		name string

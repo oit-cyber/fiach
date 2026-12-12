@@ -53,7 +53,7 @@ func TestParse_Fixture(t *testing.T) {
 	}
 
 	p := hits[0]
-	if p.ClientID != "C.0a1b2c3d4e5f6071" || p.FQDN != "ws-eng-01.plant.example" || p.Rule != "Fiach_Test_Loader_Memory" {
+	if p.HostKey != "client:C.0a1b2c3d4e5f6071" || p.FQDN != "ws-eng-01.plant.example" || p.Rule != "Fiach_Test_Loader_Memory" {
 		t.Errorf("hit 0 identity = %+v", p)
 	}
 	wantStart := time.Date(2026, 12, 10, 22, 14, 5, 123456000, time.UTC)

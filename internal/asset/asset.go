@@ -50,6 +50,9 @@ const (
 // Asset is one inventory entry. The zero value is unknown, OT and out of
 // scope.
 type Asset struct {
+	// HostKey is the host this Asset was resolved for, as detect.Finding
+	// names it. Policy refuses a Finding whose HostKey differs.
+	HostKey  string
 	ID       string
 	ClientID string
 	FQDN     string
@@ -66,6 +69,9 @@ type Rejection struct {
 	Line int
 	Err  error
 }
+
+// ClientHostKey is the host key of a Velociraptor client.
+func ClientHostKey(clientID string) string { return "client:" + clientID }
 
 // Inventory maps Velociraptor client IDs to assets.
 type Inventory struct {
@@ -156,12 +162,13 @@ func Load(r io.Reader) (*Inventory, []Rejection, error) {
 // Inventory, gives an unknown asset: OT and out of scope.
 func (inv *Inventory) Lookup(clientID string) Asset {
 	if inv == nil {
-		return Asset{ClientID: clientID}
+		return Asset{HostKey: ClientHostKey(clientID), ClientID: clientID}
 	}
 	if a, ok := inv.byClient[clientID]; ok {
+		a.HostKey = ClientHostKey(clientID)
 		return a
 	}
-	return Asset{ClientID: clientID}
+	return Asset{HostKey: ClientHostKey(clientID), ClientID: clientID}
 }
 
 func parseRow(rec []string) (Asset, error) {

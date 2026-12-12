@@ -113,7 +113,7 @@ func Decide(f detect.Finding, a asset.Asset, p Policy, s WindowState, now time.T
 // The order is the safety argument, so it is spelled out here:
 //
 //  1. p.Stop                                  -> Refuse,        ReasonStopSwitch
-//     1b. a.ClientID != f.ClientID               -> Refuse,        ReasonAssetMismatch
+//     1b. a.HostKey != f.HostKey                 -> Refuse,        ReasonAssetMismatch
 //  2. !a.Known || !a.InScope                  -> Refuse,        ReasonOutOfScope
 //  3. !exactTarget(f)                         -> Refuse,        ReasonTargetNotExact
 //  4. a.Class != asset.ClassIT                -> NeedsApproval, ReasonOTOrUnknown
@@ -133,7 +133,7 @@ func decideVerdict(f detect.Finding, a asset.Asset, p Policy, s WindowState, now
 	switch {
 	case p.Stop:
 		return Refuse, ReasonStopSwitch
-	case a.ClientID != f.ClientID:
+	case a.HostKey != f.HostKey:
 		return Refuse, ReasonAssetMismatch
 	case !a.Known || !a.InScope:
 		return Refuse, ReasonOutOfScope

@@ -15,7 +15,7 @@ var now = time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
 func baseFinding() detect.Finding {
 	return detect.Finding{
 		ID:           strings.Repeat("f", 64),
-		ClientID:     "C.aabbccddeeff0011",
+		HostKey:      "client:C.aabbccddeeff0011",
 		Target:       detect.Target{Kind: detect.TargetProcess, PID: 4312, ProcessStart: now.Add(-time.Hour)},
 		Rules:        []string{"R"},
 		Confidence:   90,
@@ -27,7 +27,7 @@ func baseFinding() detect.Finding {
 }
 
 func baseAsset() asset.Asset {
-	return asset.Asset{ID: "WS-OFF-17", ClientID: "C.aabbccddeeff0011", Class: asset.ClassIT, InScope: true, Known: true}
+	return asset.Asset{HostKey: "client:C.aabbccddeeff0011", ID: "WS-OFF-17", ClientID: "C.aabbccddeeff0011", Class: asset.ClassIT, InScope: true, Known: true}
 }
 
 func basePolicy() Policy {
@@ -60,8 +60,8 @@ func TestDecide(t *testing.T) {
 		{name: "1 stop switch", p: func(p *Policy) { p.Stop = true }, want: Refuse, reason: ReasonStopSwitch},
 		{name: "2 out of scope", a: func(a *asset.Asset) { a.InScope = false }, want: Refuse, reason: ReasonOutOfScope},
 		{name: "2 unknown asset", a: func(a *asset.Asset) { a.Known = false }, want: Refuse, reason: ReasonOutOfScope},
-		{name: "2 zero asset", a: func(a *asset.Asset) { *a = asset.Asset{ClientID: a.ClientID} }, want: Refuse, reason: ReasonOutOfScope},
-		{name: "1b asset for another client", a: func(a *asset.Asset) { a.ClientID = "C.1111111111111111" }, want: Refuse, reason: ReasonAssetMismatch},
+		{name: "2 zero asset", a: func(a *asset.Asset) { *a = asset.Asset{HostKey: a.HostKey} }, want: Refuse, reason: ReasonOutOfScope},
+		{name: "1b asset for another host", a: func(a *asset.Asset) { a.HostKey = "client:C.1111111111111111" }, want: Refuse, reason: ReasonAssetMismatch},
 		{name: "3 kill on a file", f: func(f *detect.Finding) {
 			f.Target = detect.Target{Kind: detect.TargetFile, FilePath: "/x", FileSHA256: strings.Repeat("c", 64)}
 		}, want: Refuse, reason: ReasonTargetNotExact},
@@ -90,8 +90,8 @@ func TestDecide(t *testing.T) {
 
 		// Order: when two checks match, the earlier one decides.
 		{name: "order: stop beats OT", p: func(p *Policy) { p.Stop = true }, a: func(a *asset.Asset) { a.Class = asset.ClassOT }, want: Refuse, reason: ReasonStopSwitch},
-		{name: "order: stop beats asset mismatch", p: func(p *Policy) { p.Stop = true }, a: func(a *asset.Asset) { a.ClientID = "C.1111111111111111" }, want: Refuse, reason: ReasonStopSwitch},
-		{name: "order: asset mismatch beats out of scope", a: func(a *asset.Asset) { a.ClientID = "C.1111111111111111"; a.InScope = false }, want: Refuse, reason: ReasonAssetMismatch},
+		{name: "order: stop beats asset mismatch", p: func(p *Policy) { p.Stop = true }, a: func(a *asset.Asset) { a.HostKey = "client:C.1111111111111111" }, want: Refuse, reason: ReasonStopSwitch},
+		{name: "order: asset mismatch beats out of scope", a: func(a *asset.Asset) { a.HostKey = "client:C.1111111111111111"; a.InScope = false }, want: Refuse, reason: ReasonAssetMismatch},
 		{name: "order: stop beats out of scope", p: func(p *Policy) { p.Stop = true }, a: func(a *asset.Asset) { a.InScope = false }, want: Refuse, reason: ReasonStopSwitch},
 		{name: "order: scope beats vague target", a: func(a *asset.Asset) { a.InScope = false }, f: func(f *detect.Finding) { f.Target.PID = 0 }, want: Refuse, reason: ReasonOutOfScope},
 		{name: "order: scope beats OT", a: func(a *asset.Asset) { a.Class = asset.ClassOT; a.InScope = false }, want: Refuse, reason: ReasonOutOfScope},

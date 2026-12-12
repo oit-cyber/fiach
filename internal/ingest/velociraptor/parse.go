@@ -91,10 +91,12 @@ type Target struct {
 // Hit is one accepted YARA hit.
 type Hit struct {
 	ClientID string
-	FQDN     string
-	Rule     string
-	Target   Target
-	Ref      evidence.Ref
+	// HostKey names the host for detect and policy: "client:" + ClientID.
+	HostKey string
+	FQDN    string
+	Rule    string
+	Target  Target
+	Ref     evidence.Ref
 }
 
 // Rejection records one line that Parse refused. Err never holds bytes from
@@ -242,6 +244,7 @@ func parseRow(line []byte) (Hit, error) {
 	if h.ClientID, err = required(rw.ClientID, "ClientId", clientIDPattern.MatchString); err != nil {
 		return Hit{}, err
 	}
+	h.HostKey = "client:" + h.ClientID
 	if h.FQDN, err = required(rw.Fqdn, "Fqdn", validHostname); err != nil {
 		return Hit{}, err
 	}

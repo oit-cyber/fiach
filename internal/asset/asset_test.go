@@ -235,3 +235,18 @@ func TestLoad_FileFormatVariants(t *testing.T) {
 		})
 	}
 }
+
+// Every Asset carries the host key it was resolved for, known or not, so
+// policy can refuse a Finding paired with another host's asset.
+func TestLookup_SetsHostKey(t *testing.T) {
+	inv, _ := load(t, header+"A1,C.aabbccddeeff0011,a.example,IT,no,yes\n")
+	for _, id := range []string{"C.aabbccddeeff0011", "C.9999999999999999"} {
+		if a := inv.Lookup(id); a.HostKey != ClientHostKey(id) || a.HostKey != "client:"+id {
+			t.Errorf("Lookup(%s).HostKey = %q", id, a.HostKey)
+		}
+	}
+	var none *Inventory
+	if a := none.Lookup("C.aabbccddeeff0011"); a.HostKey != "client:C.aabbccddeeff0011" {
+		t.Errorf("nil inventory HostKey = %q", a.HostKey)
+	}
+}
