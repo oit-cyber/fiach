@@ -339,3 +339,36 @@ func syncDir(dir string) error {
 	}
 	return nil
 }
+
+// OpenInput opens a stored input read-only, after it checks the bytes
+// against sha. Read the input through the returned file, not by path: the
+// check covers what this file holds, so an analysis of it is an analysis of
+// the bytes that sha names. The caller closes the file.
+func (s *Store) OpenInput(sha string) (_ *os.File, err error) {
+	if !IsSHA256Hex(sha) {
+		return nil, fmt.Errorf("%w: input %q", ErrInvalidHash, sha)
+	}
+	f, err := os.Open(s.inputPath(sha)) //nolint:gosec // G304: hash validated above, as for Read.
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("%w: %s", ErrNotFound, sha)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("evidence: open input %s: %w", sha, err)
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, f.Close())
+		}
+	}()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return nil, fmt.Errorf("evidence: read stored input: %w", err)
+	}
+	if hex.EncodeToString(h.Sum(nil)) != sha {
+		return nil, fmt.Errorf("%w: %s", ErrStoreCorrupt, sha)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, fmt.Errorf("evidence: rewind stored input: %w", err)
+	}
+	return f, nil
+}
