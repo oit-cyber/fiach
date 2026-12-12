@@ -15,6 +15,11 @@ to known-good. Design: `docs/design/hunter-killer.md`. Spikes: `docs/spikes/`.
 - **Hostile input.** Every importer treats its input as hostile: size and depth
   limits, strict parsing, reject (never repair) malformed records, no shell and
   no VQL text built from field values. Every parser has a fuzz target.
+- **Hostile strings are evidence, not text.** Keep paths and names from input
+  byte-exact (an attacker picks odd names, such as a right-to-left override,
+  so that a filter drops them). Escape them in every display and log line
+  (`%q` or JSON). Error values never carry input bytes: name the rule, the
+  column and the byte offset only.
 - **Trust no tool.** Record the collector binary SHA-256 and the input SHA-256
   with every import. No outbound network call except to the customer's
   Velociraptor server, and only from `internal/respond`.
