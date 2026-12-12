@@ -129,6 +129,10 @@ func TestReadCollection_Sample(t *testing.T) {
 	if _, ok := c.Results["Windows.Attack.ParentProcess"]; ok {
 		t.Error("returned an artifact that was not asked for")
 	}
+	// The report must say what it did not read.
+	if !slices.Equal(c.Unread, []string{"Windows.Attack.ParentProcess"}) {
+		t.Errorf("unread = %q", c.Unread)
+	}
 	if c.Params[yaraArtifact]["Rules"] != sampleRules {
 		t.Errorf("rules = %q", c.Params[yaraArtifact]["Rules"])
 	}

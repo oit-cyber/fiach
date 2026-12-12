@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -40,6 +42,12 @@ func collectionZip(t testing.TB, rows string) []byte {
 // collectionZipFor is collectionZip from a host that reports hostID.
 func collectionZipFor(t testing.TB, rows, hostID string) []byte {
 	t.Helper()
+	return collectionZipWith(t, rows, hostID, nil)
+}
+
+// collectionZipWith adds extra entries, by name, after the usual ones.
+func collectionZipWith(t testing.TB, rows, hostID string, extra map[string]string) []byte {
+	t.Helper()
 	n := strings.Count(rows, "\n")
 	files := []struct{ name, body string }{
 		{"client_info.json", `{"Hostname":"ws-off-17","Fqdn":"ws-off-17.corp.example","HostID":"` + hostID + `","OS":"windows","IsAdmin":true}`},
@@ -51,6 +59,9 @@ func collectionZipFor(t testing.TB, rows, hostID string) []byte {
 		{"log.json", `{"_ts":1797074254,"level":"DEFAULT","message":"Starting collection of ` + Artifact + `\n"}` + "\n" +
 			fmt.Sprintf(`{"_ts":1797074255,"level":"DEFAULT","message":"Collected %d rows for %s\n"}`, n, Artifact) + "\n"},
 		{"results/" + Artifact + ".json", rows},
+	}
+	for _, name := range slices.Sorted(maps.Keys(extra)) {
+		files = append(files, struct{ name, body string }{name, extra[name]})
 	}
 	var buf bytes.Buffer
 	w := zip.NewWriter(&buf)

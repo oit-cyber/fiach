@@ -35,7 +35,8 @@
         "rows": 2,
         "end_row": true
       }
-    ]
+    ],
+    "not_analysed": []
   },
   "findings": [
     {

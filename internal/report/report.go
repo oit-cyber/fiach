@@ -82,9 +82,11 @@ type Input struct {
 	Results map[string]velociraptor.Artifact
 	// RuleSet is the YARA rules text from the collection's request. Empty
 	// means the request held none.
-	RuleSet  string
-	Findings []detect.Finding
-	Rejected []RejectedRow
+	RuleSet string
+	// NotAnalysed names results files in the zip that assess did not read.
+	NotAnalysed []string
+	Findings    []detect.Finding
+	Rejected    []RejectedRow
 }
 
 // RejectedRow is one results row that the parser refused. Reason is the
@@ -146,6 +148,7 @@ type Collection struct {
 	Complete      bool         `json:"complete"`
 	Gaps          []string     `json:"gaps"`
 	Results       []ResultFile `json:"results"`
+	NotAnalysed   []string     `json:"not_analysed"`
 }
 
 // ResultFile is the provenance of one results file in the zip. A Record's
@@ -205,6 +208,7 @@ func Build(in Input) (Report, error) {
 			CollectorSHA256: in.CollectorSHA256,
 			SessionID:       in.SessionID,
 			Results:         results(in.Results),
+			NotAnalysed:     slices.Clone(in.NotAnalysed),
 		},
 		Rejected: slices.Clone(in.Rejected),
 		Coverage: slices.Clone(coverage),
@@ -214,6 +218,9 @@ func Build(in Input) (Report, error) {
 	}
 	r.Collection.Gaps = gaps(in, r.Collection.Results)
 	r.Collection.Complete = len(r.Collection.Gaps) == 0
+	if r.Collection.NotAnalysed == nil {
+		r.Collection.NotAnalysed = []string{}
+	}
 	if r.Rejected == nil {
 		r.Rejected = []RejectedRow{}
 	}

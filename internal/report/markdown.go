@@ -81,9 +81,19 @@ func (r Report) markdownCollection(p printer) {
 	for _, g := range c.Gaps {
 		p("  - Gap: %s", text(g))
 	}
-	p("- Results files:")
+	if len(c.Results) == 0 {
+		p("- Results files: none")
+	} else {
+		p("- Results files:")
+	}
 	for _, f := range c.Results {
 		p("  - %s: SHA-256 %s, bytes: %d, rows: %d, end row: %s", code(f.Artifact), f.SHA256, f.Bytes, f.Rows, yesNo(f.Ended))
+	}
+	if len(c.NotAnalysed) > 0 {
+		p("- Results files not analysed by this version (their rows were counted, not read):")
+		for _, name := range c.NotAnalysed {
+			p("  - %s", code(name))
+		}
 	}
 }
 

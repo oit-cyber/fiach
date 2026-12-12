@@ -86,6 +86,9 @@ type Collection struct {
 	// Params holds each artifact's request parameters by name, for example
 	// the YARA rules that produced the hits.
 	Params map[string]map[string]string
+	// Unread names each artifact with a results file that the caller did not
+	// ask for, sorted. Their rows are counted, never parsed.
+	Unread []string
 
 	wanted           []string
 	requested        []string
@@ -240,11 +243,14 @@ func ReadCollection(r io.ReaderAt, size int64, want []string, lim CollectionLimi
 		rows := int64(bytes.Count(b, []byte("\n")))
 		c.CountedRows += rows
 		counted[artifact] += rows
-		if slices.Contains(want, artifact) {
-			rows, ended := bytes.CutSuffix(b, []byte(EndRow))
-			c.Results[artifact] = Artifact{Raw: b, Rows: rows, Ended: ended}
+		if !slices.Contains(want, artifact) {
+			c.Unread = append(c.Unread, artifact)
+			continue
 		}
+		hitRows, ended := bytes.CutSuffix(b, []byte(EndRow))
+		c.Results[artifact] = Artifact{Raw: b, Rows: hitRows, Ended: ended}
 	}
+	slices.Sort(c.Unread)
 	c.compareQueryRows(counted)
 	return c, nil
 }

@@ -286,8 +286,12 @@ func TestBuild_ChecksResultsItself(t *testing.T) {
 	}
 	in = base()
 	in.Results = nil
-	if r := build(t, in); r.Collection.Complete || !slices.Contains(r.Collection.Gaps, GapNoResults) {
+	r := build(t, in)
+	if r.Collection.Complete || !slices.Contains(r.Collection.Gaps, GapNoResults) {
 		t.Fatalf("no results: %+v", r.Collection)
+	}
+	if !bytes.Contains(r.Markdown(), []byte("- Results files: none\n")) {
+		t.Fatal("Markdown does not say that there are no results files")
 	}
 }
 
@@ -298,5 +302,26 @@ func TestMarkdown_EscapesUnexpectedFixedText(t *testing.T) {
 	md := build(t, in).Markdown()
 	if !bytes.Contains(md, []byte(`\n# injected`)) || !bytes.Contains(md, []byte(`\u202e`)) {
 		t.Fatal("a gap with hostile bytes was not escaped")
+	}
+}
+
+// Results files that assess did not read are named, as coverage, without
+// making the collection incomplete: the kit collector also runs artifacts
+// that this version does not analyse.
+func TestBuild_NamesResultsNotAnalysed(t *testing.T) {
+	in := base()
+	in.NotAnalysed = []string{"Windows.Memory.Acquisition", hostile}
+	r := build(t, in)
+	if !r.Collection.Complete || !slices.Equal(r.Collection.NotAnalysed, in.NotAnalysed) {
+		t.Fatalf("collection = %+v", r.Collection)
+	}
+	md := r.Markdown()
+	if !bytes.Contains(md, []byte("not analysed")) || !bytes.Contains(md, []byte(`"Windows.Memory.Acquisition"`)) || !bytes.Contains(md, []byte(`\u202e`)) {
+		t.Fatalf("Markdown does not name the unread results:\n%s", md)
+	}
+	// Control: with none, the JSON holds an empty list, not null.
+	js, err := build(t, base()).JSON()
+	if err != nil || !bytes.Contains(js, []byte(`"not_analysed": []`)) {
+		t.Fatalf("JSON: %v", err)
 	}
 }

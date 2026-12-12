@@ -232,3 +232,12 @@ func TestRun_RejectionReasonHoldsNoInput(t *testing.T) {
 		t.Fatalf("reason = %q", r.Rejected[0].Reason)
 	}
 }
+
+// The zip's other artifacts are named in the report as not analysed.
+func TestRun_NamesOtherArtifacts(t *testing.T) {
+	zip := collectionZipWith(t, hitRows, fixtureHostID, map[string]string{"results/Windows.Memory.Acquisition.json": "{}\n"})
+	r := run(t, zip, config(t, "WS-OFF-17"))
+	if !slices.Equal(r.Collection.NotAnalysed, []string{"Windows.Memory.Acquisition"}) {
+		t.Fatalf("not analysed = %q", r.Collection.NotAnalysed)
+	}
+}

@@ -97,6 +97,7 @@ func Run(r io.Reader, cfg Config) (report.Report, error) {
 		Gaps:            gaps,
 		Results:         c.Results,
 		RuleSet:         c.Params[Artifact][rulesParam],
+		NotAnalysed:     c.Unread,
 		Findings:        findings,
 		Rejected:        rejected,
 	})
