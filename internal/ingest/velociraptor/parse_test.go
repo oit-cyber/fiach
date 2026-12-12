@@ -330,26 +330,48 @@ func FuzzParse(f *testing.F) {
 	f.Add([]byte(goodProcess + "\n" + goodFile))
 	f.Add([]byte("\n\n{}\n[]\n\xff\n"))
 	f.Add([]byte(strings.Repeat("{", 100)))
+	f.Add([]byte(offlineFile + "\n" + EndRow))
 	f.Fuzz(func(t *testing.T, data []byte) {
-		var hits []Hit
-		rej, err := Parse(bytes.NewReader(data), testInput, func(h Hit) error {
-			hits = append(hits, h)
-			return nil
-		})
-		if err != nil && !errors.Is(err, ErrTooManyRejections) {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if len(rej) > MaxRejections {
-			t.Fatalf("%d rejections, above the cap", len(rej))
-		}
-		for _, h := range hits {
-			r := h.Ref
-			if r.Offset < 0 || r.Length <= 0 || r.Offset+r.Length > int64(len(data)) {
-				t.Fatalf("ref out of range: %+v (input %d bytes)", r, len(data))
-			}
-			if hexSum(data[r.Offset:r.Offset+r.Length]) != r.RecordSHA256 {
-				t.Fatalf("ref hash does not match its bytes: %+v", r)
-			}
-		}
+		fuzzParse(t, data, "")
+		fuzzParse(t, data, offlineKey)
 	})
+}
+
+// fuzzParse checks one parse path: an empty hostKey is the server path.
+func fuzzParse(t *testing.T, data []byte, hostKey string) {
+	t.Helper()
+	var hits []Hit
+	collect := func(h Hit) error {
+		hits = append(hits, h)
+		return nil
+	}
+	var (
+		rej []Rejection
+		err error
+	)
+	if hostKey == "" {
+		rej, err = Parse(bytes.NewReader(data), testInput, collect)
+	} else {
+		rej, err = ParseCollection(bytes.NewReader(data), testInput, hostKey, collect)
+	}
+	if err != nil && !errors.Is(err, ErrTooManyRejections) {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(rej) > MaxRejections {
+		t.Fatalf("%d rejections, above the cap", len(rej))
+	}
+	for _, h := range hits {
+		// An offline hit never carries a client ID; a server hit always does.
+		offline := hostKey != ""
+		if offline != (h.ClientID == "") || (offline && h.HostKey != hostKey) {
+			t.Fatalf("hit host = %q %q on path %q", h.ClientID, h.HostKey, hostKey)
+		}
+		r := h.Ref
+		if r.Offset < 0 || r.Length <= 0 || r.Offset+r.Length > int64(len(data)) {
+			t.Fatalf("ref out of range: %+v (input %d bytes)", r, len(data))
+		}
+		if hexSum(data[r.Offset:r.Offset+r.Length]) != r.RecordSHA256 {
+			t.Fatalf("ref hash does not match its bytes: %+v", r)
+		}
+	}
 }

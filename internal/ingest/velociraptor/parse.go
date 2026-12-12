@@ -90,8 +90,10 @@ type Target struct {
 
 // Hit is one accepted YARA hit.
 type Hit struct {
+	// ClientID is empty for a hit from an offline collection.
 	ClientID string
-	// HostKey names the host for detect and policy: "client:" + ClientID.
+	// HostKey names the host for detect and policy: "client:" + ClientID, or
+	// the key that ParseCollection was given.
 	HostKey string
 	FQDN    string
 	Rule    string
@@ -125,6 +127,23 @@ type row struct {
 // lines. It stops early when emit returns an error, when r fails, or at the
 // first rejection past MaxRejections (with ErrTooManyRejections).
 func Parse(r io.Reader, in evidence.Input, emit func(Hit) error) ([]Rejection, error) {
+	return parse(r, in, "", emit)
+}
+
+// ParseCollection is Parse for the results of an offline collection. Its
+// rows have no ClientId, because the collector ran with no server; each hit
+// takes hostKey instead. A row that names a ClientId is rejected: the zip
+// cannot prove that it came from that enrolled client.
+func ParseCollection(r io.Reader, in evidence.Input, hostKey string, emit func(Hit) error) ([]Rejection, error) {
+	if hostKey == "" {
+		return nil, errors.New("velociraptor: offline parse needs a host key")
+	}
+	return parse(r, in, hostKey, emit)
+}
+
+// parse reads rows from a server export when hostKey is empty, otherwise from
+// an offline collection.
+func parse(r io.Reader, in evidence.Input, hostKey string, emit func(Hit) error) ([]Rejection, error) {
 	br := bufio.NewReaderSize(r, MaxLineLen+1)
 	var (
 		rejected []Rejection
@@ -155,7 +174,7 @@ func Parse(r io.Reader, in evidence.Input, emit func(Hit) error) ([]Rejection, e
 			err = nil // the last line had no newline
 		}
 		if err == nil {
-			h, err = parseRow(line)
+			h, err = parseRow(line, hostKey)
 		}
 		if err != nil {
 			if rejErr := reject(err); rejErr != nil {
@@ -170,7 +189,7 @@ func Parse(r io.Reader, in evidence.Input, emit func(Hit) error) ([]Rejection, e
 				Length:          int64(len(line)),
 				RecordSHA256:    hex.EncodeToString(sum[:]),
 				Line:            lineNo,
-				SourceIDs:       []string{h.ClientID},
+				SourceIDs:       []string{h.HostKey},
 			}
 			if emitErr := emit(h); emitErr != nil {
 				return rejected, emitErr
@@ -218,7 +237,7 @@ var knownColumns = map[string]bool{
 // RejectUnknownMembers adds unknown columns. A nested value in a column fails
 // on its type. Nesting depth is bounded by MaxLineLen and by json/v2's own
 // depth limit, not by a check here.
-func parseRow(line []byte) (Hit, error) {
+func parseRow(line []byte, hostKey string) (Hit, error) {
 	// First pass: a null column decodes to a nil pointer, the same as an
 	// absent one, so nulls are refused before the struct decode can hide them.
 	var members map[string]jsontext.Value
@@ -239,12 +258,18 @@ func parseRow(line []byte) (Hit, error) {
 		return Hit{}, jsonError(err)
 	}
 
-	h := Hit{}
+	h := Hit{HostKey: hostKey}
 	var err error
-	if h.ClientID, err = required(rw.ClientID, "ClientId", clientIDPattern.MatchString); err != nil {
-		return Hit{}, err
+	if hostKey != "" {
+		if rw.ClientID != nil {
+			return Hit{}, fmt.Errorf("%w: ClientId in an offline row", ErrInvalidRow)
+		}
+	} else {
+		if h.ClientID, err = required(rw.ClientID, "ClientId", clientIDPattern.MatchString); err != nil {
+			return Hit{}, err
+		}
+		h.HostKey = "client:" + h.ClientID
 	}
-	h.HostKey = "client:" + h.ClientID
 	if h.FQDN, err = required(rw.Fqdn, "Fqdn", validHostname); err != nil {
 		return Hit{}, err
 	}
