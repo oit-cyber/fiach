@@ -268,12 +268,10 @@ func parseRow(line []byte) (Hit, error) {
 // jsonError reduces a json/v2 error to its byte offset. The full error can
 // quote member names and values from the row.
 func jsonError(err error) error {
-	var syn *jsontext.SyntacticError
-	if errors.As(err, &syn) {
+	if syn, ok := errors.AsType[*jsontext.SyntacticError](err); ok {
 		return fmt.Errorf("%w: not valid JSON at byte %d", ErrInvalidRow, syn.ByteOffset)
 	}
-	var sem *json.SemanticError
-	if errors.As(err, &sem) {
+	if sem, ok := errors.AsType[*json.SemanticError](err); ok {
 		return fmt.Errorf("%w: column name or type not allowed at byte %d", ErrInvalidRow, sem.ByteOffset)
 	}
 	return fmt.Errorf("%w: not a JSON object", ErrInvalidRow)
