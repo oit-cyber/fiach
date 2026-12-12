@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -74,6 +75,8 @@ const EndRow = `{"FiachEnd":"fiach.end.v1"}` + "\n"
 type Collection struct {
 	Host      HostInfo
 	SessionID string
+	// CreatedAt is when the collection ran, by the host's clock (UTC).
+	CreatedAt time.Time
 	// DeclaredRows is total_collected_rows from collection_context.json.
 	// CountedRows is the rows found in every results file.
 	DeclaredRows int64
@@ -350,8 +353,11 @@ func (c *Collection) readMetadata(byName map[string]*zip.File, in *inflater) err
 	}
 	var ctx struct {
 		SessionID string `json:"session_id"`
-		Rows      int64  `json:"total_collected_rows"`
-		Request   struct {
+		// CreateTime is nanoseconds since 1970. A pointer tells a missing
+		// value from zero; both are refused.
+		CreateTime *int64 `json:"create_time"`
+		Rows       int64  `json:"total_collected_rows"`
+		Request    struct {
 			Artifacts []string `json:"artifacts"`
 			Specs     []struct {
 				Artifact   string `json:"artifact"`
@@ -371,6 +377,12 @@ func (c *Collection) readMetadata(byName map[string]*zip.File, in *inflater) err
 	if ctx.Rows < 0 {
 		return fmt.Errorf("%w: collection_context.json: negative row count", ErrBadCollection)
 	}
+	// Findings take this time as when they were observed, so it must be a
+	// real time: after 1970 and before 2201, the range parse accepts for
+	// process start times.
+	if ctx.CreateTime == nil || *ctx.CreateTime <= 0 || !time.Unix(0, *ctx.CreateTime).Before(maxStartTime) {
+		return fmt.Errorf("%w: collection_context.json: create_time missing or outside 1970..2200", ErrBadCollection)
+	}
 	// A repeated artifact or parameter is ambiguous: refuse rather than pick.
 	c.Params = map[string]map[string]string{}
 	for _, s := range ctx.Request.Specs {
@@ -388,6 +400,7 @@ func (c *Collection) readMetadata(byName map[string]*zip.File, in *inflater) err
 	}
 	c.Host = HostInfo{Hostname: info.Hostname, Fqdn: info.Fqdn, HostID: info.HostID, OS: info.OS, IsAdmin: info.IsAdmin}
 	c.SessionID = ctx.SessionID
+	c.CreatedAt = time.Unix(0, *ctx.CreateTime).UTC()
 	c.DeclaredRows = ctx.Rows
 	c.stats = ctx.QueryStats
 	c.requested = ctx.Request.Artifacts

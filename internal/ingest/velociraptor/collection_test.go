@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Synthetic, real-shaped: the layout and fields of a Velociraptor 0.77.4
@@ -20,7 +21,7 @@ const (
 	sampleRules      = `rule R1 { strings: $a = "x" condition: $a }`
 	sampleContext    = `{"session_id":"F.DCEIQJH8NSSHQ","request":{"artifacts":["Custom.Fiach.YaraHits"],` +
 		`"specs":[{"artifact":"Custom.Fiach.YaraHits","parameters":{"env":[{"key":"Glob","value":"C:\\**"},{"key":"Rules","value":"rule R1 { strings: $a = \"x\" condition: $a }"}]}}]},` +
-		`"total_collected_rows":3,"state":2,"query_stats":[{"duration":5,"log_rows":1},{"duration":9,"names_with_response":["Custom.Fiach.YaraHits"],"log_rows":2,"result_rows":3}]}`
+		`"create_time":1797074254897412226,"total_collected_rows":3,"state":2,"query_stats":[{"duration":5,"log_rows":1},{"duration":9,"names_with_response":["Custom.Fiach.YaraHits"],"log_rows":2,"result_rows":3}]}`
 	sampleHitRows = `{"Fqdn":"ws-eng-01.plant.example","Rule":"R1","TargetKind":"file","FilePath":"C:\\x.exe","FileSHA256":"` + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" + `"}` + "\n" +
 		`{"Fqdn":"ws-eng-01.plant.example","Rule":"R1","TargetKind":"file","FilePath":"C:\\y.exe","FileSHA256":"` + "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" + `"}` + "\n"
 	sentinelLine = `{"FiachEnd":"fiach.end.v1"}` + "\n"
@@ -114,6 +115,9 @@ func TestReadCollection_Sample(t *testing.T) {
 	if c.Host.Hostname != "ws-eng-01" || c.Host.Fqdn != "ws-eng-01.plant.example" || !c.Host.IsAdmin ||
 		c.Host.HostID != "0f8c2a6e-1b7d-4e3a-9c55-2d4f6a8b0c1e" || c.Host.OS != "windows" {
 		t.Errorf("host = %+v", c.Host)
+	}
+	if want := time.Unix(0, 1797074254897412226).UTC(); !c.CreatedAt.Equal(want) || c.CreatedAt.Location() != time.UTC {
+		t.Errorf("created = %v, want %v", c.CreatedAt, want)
 	}
 	if c.SessionID != "F.DCEIQJH8NSSHQ" || c.DeclaredRows != 3 || c.CountedRows != 3 {
 		t.Errorf("session=%q declared=%d counted=%d", c.SessionID, c.DeclaredRows, c.CountedRows)
@@ -404,6 +408,38 @@ func TestReadCollection_TotalBudget(t *testing.T) {
 	}
 	lim.MaxTotalBytes = 1 << 20
 	if _, err := read(t, z, lim); err != nil {
+		t.Fatalf("control: %v", err)
+	}
+}
+
+// create_time is when the collection ran, in nanoseconds. Findings take it
+// as the time they were observed, so a missing or absurd value is refused.
+func TestReadCollection_CreateTime(t *testing.T) {
+	withTime := func(v string) []zentry {
+		es := sampleEntries()
+		es[eContext].body = strings.Replace(sampleContext, `"create_time":1797074254897412226`, v, 1)
+		if es[eContext].body == sampleContext {
+			t.Fatal("control: the edit did not apply")
+		}
+		return es
+	}
+	for name, v := range map[string]string{
+		"missing":   `"create_time_x":1`,
+		"zero":      `"create_time":0`,
+		"negative":  `"create_time":-1`,
+		"from 2201": `"create_time":7289654400000000000`,
+		"fraction":  `"create_time":1.5e18`,
+		"string":    `"create_time":"1797074254897412226"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := read(t, buildZip(t, withTime(v)), DefaultCollectionLimits)
+			if !errors.Is(err, ErrBadCollection) {
+				t.Fatalf("err = %v, want ErrBadCollection", err)
+			}
+		})
+	}
+	// Control: the last nanosecond before 2201 is accepted.
+	if _, err := read(t, buildZip(t, withTime(`"create_time":7289654399999999999`)), DefaultCollectionLimits); err != nil {
 		t.Fatalf("control: %v", err)
 	}
 }
