@@ -335,8 +335,12 @@ func TestVerifyCollection_Match(t *testing.T) {
 	inv := verifyInv(t)
 	// Case and a trailing dot differ; the names are the same host.
 	a := inv.VerifyCollection(zipKey, "WS-OFF-17", Observed{Hostname: "WS-OFF-17", Fqdn: "ws-off-17.CORP.example.", HostID: strings.ToUpper(hostIDB)})
-	if !a.Known || a.Unverified || a.ID != "WS-OFF-17" || a.Class != ClassIT || !a.InScope || a.HostKey != zipKey {
+	if !a.Known || !a.Verified || a.Unverified || a.ID != "WS-OFF-17" || a.Class != ClassIT || !a.InScope || a.HostKey != zipKey {
 		t.Fatalf("asset = %+v", a)
+	}
+	// Lookup finds an asset by client ID and checks no host identity.
+	if l := inv.Lookup("C.aabbccddeeff0011"); !l.Known || l.Verified {
+		t.Fatalf("Lookup = %+v, want known and not verified", l)
 	}
 }
 
@@ -364,7 +368,7 @@ func TestVerifyCollection_MismatchIsUnverified(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			a := inv.VerifyCollection(zipKey, c.claimed, c.seen)
-			if a.Known || !a.Unverified || a.Class != ClassOT || a.InScope || a.Critical {
+			if a.Known || a.Verified || !a.Unverified || a.Class != ClassOT || a.InScope || a.Critical {
 				t.Fatalf("asset = %+v, want unverified, unknown, OT, out of scope", a)
 			}
 			if a.ID != "" || a.ClientID != "" || a.FQDN != "" || a.HostID != "" || a.HostKey != zipKey || a.ClaimedID != c.claimed {

@@ -75,6 +75,10 @@ type Asset struct {
 	// Unverified marks an offline collection whose host did not match the
 	// asset the responder named. It is a separate record: it copies nothing
 	// from the claimed asset, and it is unknown, OT and out of scope.
+	// Verified is true only for an asset that VerifyCollection matched: the
+	// collection's hostname, FQDN and HostID agree with its inventory row.
+	// Lookup sets nothing here: a client ID is not a host identity check.
+	Verified   bool
 	Unverified bool
 	// ClaimedID is the asset_id the responder gave. Escape it for display.
 	ClaimedID string
@@ -136,6 +140,7 @@ func (inv *Inventory) VerifyCollection(hostKey, claimedID string, seen Observed)
 		return unverified(m...)
 	}
 	a.HostKey = hostKey
+	a.Verified = true
 	return a
 }
 
