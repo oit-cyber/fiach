@@ -211,6 +211,10 @@ else pass "action switches: a folder refused"; fi
 # author dates are fixed, so the checkout has the same commit date on every run.
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
 export GIT_AUTHOR_DATE="2026-12-01T10:20:30+00:00" GIT_COMMITTER_DATE="2026-12-01T10:20:30+00:00"
+# The scratch commits and tags below must not depend on the user's global git
+# config: a global commit.gpgsign asks a signing agent, and a locked or slow
+# agent then fails the test for no fault in the release script.
+export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false GIT_CONFIG_KEY_1=tag.gpgsign GIT_CONFIG_VALUE_1=false
 mkdir -p "$T/cve-scratch"
 make_checkout() { # DIR: a clean git checkout of the synthetic tree, top level at DIR
 	mkdir -p "$1"
