@@ -55,25 +55,70 @@ func str(b []byte) []byte {
 	return append(out, b...)
 }
 
-// blob builds a signed blob. The caller picks the hash name and reserved
-// field, so a test can make a blob that only the rules refuse.
-func blob(priv ed25519.PrivateKey, namespace, reserved, hash string, msg []byte) []byte {
+// spec names each field of a built blob. A zero value is the valid choice, so
+// a test sets only the one field that it wants the rules to refuse.
+type spec struct {
+	namespace string // signed namespace; empty means ns
+	reserved  string
+	hash      string // empty means sha512
+	version   uint32 // 0 means 1
+	keyType   string // type string in the key blob; empty means ssh-ed25519
+	sigType   string // type string in the signature blob; empty means ssh-ed25519
+	sigLen    int    // signature bytes; 0 means 64
+	keyTrail  []byte // bytes after the key blob content
+	sigTrail  []byte // bytes after the signature blob content
+}
+
+func build(priv ed25519.PrivateKey, sp spec, msg []byte) []byte {
+	or := func(v, d string) string {
+		if v == "" {
+			return d
+		}
+		return v
+	}
+	namespace, hash := or(sp.namespace, ns), or(sp.hash, "sha512")
+	version := sp.version
+	if version == 0 {
+		version = 1
+	}
 	pub := priv.Public().(ed25519.PublicKey) //nolint:errcheck // ed25519.PrivateKey.Public returns this type
-	pk := append(str([]byte("ssh-ed25519")), str(pub)...)
+	pk := append(str([]byte(or(sp.keyType, "ssh-ed25519"))), str(pub)...)
+	pk = append(pk, sp.keyTrail...)
 	sum := sha512.Sum512(msg)
 	signed := []byte("SSHSIG")
 	signed = append(signed, str([]byte(namespace))...)
-	signed = append(signed, str([]byte(reserved))...)
+	signed = append(signed, str([]byte(sp.reserved))...)
 	signed = append(signed, str([]byte(hash))...)
 	signed = append(signed, str(sum[:])...)
-	sg := append(str([]byte("ssh-ed25519")), str(ed25519.Sign(priv, signed))...)
+	raw := ed25519.Sign(priv, signed)
+	if sp.sigLen != 0 {
+		raw = append(raw, make([]byte, 64)...)[:sp.sigLen]
+	}
+	sg := append(str([]byte(or(sp.sigType, "ssh-ed25519"))), str(raw)...)
+	sg = append(sg, sp.sigTrail...)
 	out := []byte("SSHSIG")
-	out = binary.BigEndian.AppendUint32(out, 1)
+	out = binary.BigEndian.AppendUint32(out, version)
 	out = append(out, str(pk)...)
 	out = append(out, str([]byte(namespace))...)
-	out = append(out, str([]byte(reserved))...)
+	out = append(out, str([]byte(sp.reserved))...)
 	out = append(out, str([]byte(hash))...)
 	return append(out, str(sg)...)
+}
+
+// blob builds a blob in which only the namespace, reserved and hash vary.
+func blob(priv ed25519.PrivateKey, namespace, reserved, hash string, msg []byte) []byte {
+	return build(priv, spec{namespace: namespace, reserved: reserved, hash: hash}, msg)
+}
+
+// withCR puts one carriage return inside the first body line.
+func withCR(t testing.TB, sig []byte) []byte {
+	t.Helper()
+	lines := bytes.SplitN(sig, []byte("\n"), 3)
+	if len(lines) != 3 {
+		t.Fatal("golden signature has no body")
+	}
+	lines[1] = append(bytes.Clone(lines[1][:10]), append([]byte("\r"), lines[1][10:]...)...)
+	return bytes.Join(lines, []byte("\n"))
 }
 
 func armour(raw []byte) []byte {
@@ -102,6 +147,14 @@ func TestVerify_Refuses(t *testing.T) {
 	pub, priv := newKey(t)
 	flipped := bytes.Clone(msg)
 	flipped[0] ^= 1
+	long := strings.Repeat("n", MaxSignatureBytes)
+	short := strings.Repeat("n", MaxSignatureBytes/2)
+	oversize := armour(build(priv, spec{namespace: long}, msg))
+	underlimit := armour(build(priv, spec{namespace: short}, msg))
+	if len(oversize) <= MaxSignatureBytes || len(underlimit) > MaxSignatureBytes {
+		t.Fatalf("size fixtures: %d and %d bytes", len(oversize), len(underlimit))
+	}
+	crSig := withCR(t, sig)
 
 	tests := []struct {
 		name string
@@ -124,7 +177,17 @@ func TestVerify_Refuses(t *testing.T) {
 		{"bad base64", []byte("-----BEGIN SSH SIGNATURE-----\n!!!!\n-----END SSH SIGNATURE-----\n"), gpub, ns, msg, ErrMalformed},
 		{"bytes after blob", armour(append(blob(priv, ns, "", "sha512", msg), 0)), pub, ns, msg, ErrMalformed},
 		{"text after armour", append(bytes.Clone(sig), []byte("x\n")...), gpub, ns, msg, ErrMalformed},
-		{"over size limit", bytes.Repeat([]byte("A"), MaxSignatureBytes+1), gpub, ns, msg, ErrMalformed},
+		{"over size limit, otherwise valid", oversize, pub, long, msg, ErrMalformed},
+		{"just under size limit control", underlimit, pub, short, msg, nil},
+		{"trailing byte in key blob", armour(build(priv, spec{keyTrail: []byte{0}}, msg)), pub, ns, msg, ErrMalformed},
+		{"trailing byte in signature blob", armour(build(priv, spec{sigTrail: []byte{0}}, msg)), pub, ns, msg, ErrMalformed},
+		{"version 2", armour(build(priv, spec{version: 2}, msg)), pub, ns, msg, ErrMalformed},
+		{"version 2147483648", armour(build(priv, spec{version: 1 << 31}, msg)), pub, ns, msg, ErrMalformed},
+		{"key type ssh-rsa", armour(build(priv, spec{keyType: "ssh-rsa"}, msg)), pub, ns, msg, ErrMalformed},
+		{"signature type ssh-rsa", armour(build(priv, spec{sigType: "ssh-rsa"}, msg)), pub, ns, msg, ErrMalformed},
+		{"signature 63 bytes", armour(build(priv, spec{sigLen: 63}, msg)), pub, ns, msg, ErrMalformed},
+		{"signature 65 bytes", armour(build(priv, spec{sigLen: 65}, msg)), pub, ns, msg, ErrMalformed},
+		{"carriage return in body line", crSig, gpub, ns, msg, ErrMalformed},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -230,6 +293,8 @@ func FuzzVerify(f *testing.F) {
 	f.Add(sig)
 	f.Add(armour(blob(priv, ns, "", "sha256", msg)))
 	f.Add(armour(blob(priv, ns, "x", "sha512", msg)))
+	f.Add(withCR(f, sig))
+	f.Add(armour(build(priv, spec{namespace: strings.Repeat("n", MaxSignatureBytes)}, msg)))
 	f.Add([]byte("-----BEGIN SSH SIGNATURE-----\n-----END SSH SIGNATURE-----\n"))
 	want := decodeArmour(f, sig)
 	pub := goldenKey(f)

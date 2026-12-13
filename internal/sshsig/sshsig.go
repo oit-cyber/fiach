@@ -112,7 +112,7 @@ func unarmour(in []byte) ([]byte, error) {
 	}
 	var body []byte
 	for _, l := range lines[1 : len(lines)-1] {
-		if len(l) == 0 || len(l) > maxLineLen {
+		if len(l) == 0 || len(l) > maxLineLen || !isBase64(l) {
 			return nil, ErrMalformed
 		}
 		body = append(body, l...)
@@ -122,6 +122,21 @@ func unarmour(in []byte) ([]byte, error) {
 		return nil, ErrMalformed
 	}
 	return blob, nil
+}
+
+// isBase64 reports whether every byte is in the standard base64 alphabet. The
+// Go decoder skips CR and LF, so without this check it would repair a line
+// that holds one.
+func isBase64(l []byte) bool {
+	for _, c := range l {
+		switch {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9',
+			c == '+', c == '/', c == '=':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // Verify checks that armoured is a signature by pub, in namespace, over msg.
