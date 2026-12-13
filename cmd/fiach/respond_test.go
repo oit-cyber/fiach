@@ -447,6 +447,10 @@ func TestApprove_RefusesUnverifiedHost(t *testing.T) {
 		if code != exitError {
 			t.Fatalf("item %s: exit %d, stderr %s", it.RequestID, code, stderr)
 		}
+		// Name the refusal, so that another exit 1 fault cannot pass.
+		if !strings.Contains(stderr, "refused: plan: item is not class it") {
+			t.Fatalf("item %s: stderr does not name the refusal: %s", it.RequestID, stderr)
+		}
 	}
 	if len(s.Body.Items) == 0 {
 		t.Fatal("setup: the plan has no items")
@@ -529,9 +533,13 @@ func TestApprove_SecondRunRefusesExistingOut(t *testing.T) {
 	}
 	first := readFile(t, token)
 
-	code, _, _ := runCLI(append(e.approveArgs(e.out, fixtureInv, e.samKey, id, token), "-for", "2h"))
+	code, _, stderr := runCLI(append(e.approveArgs(e.out, fixtureInv, e.samKey, id, token), "-for", "2h"))
 	if code != exitError {
 		t.Fatalf("second approve: exit %d, want %d", code, exitError)
+	}
+	// The error names the existing file, so another exit 1 fault cannot pass.
+	if !strings.Contains(stderr, "create file: open "+token+": file exists") {
+		t.Fatalf("second approve: stderr does not name the existing file: %s", stderr)
 	}
 	if !bytes.Equal(first, readFile(t, token)) {
 		t.Fatal("the second approve changed the first token")
@@ -539,7 +547,8 @@ func TestApprove_SecondRunRefusesExistingOut(t *testing.T) {
 }
 
 // approve must leave the action log alone, both when it signs and with -show.
-// The log is never a file that approve reads or writes.
+// The log is never a file that approve reads or writes. approve takes no log
+// path, so the test watches the log file next to the plan as a stand-in.
 func TestApprove_LeavesLogUnchanged(t *testing.T) {
 	e := newRespondEnv(t)
 	s := e.planWith(t, fixtureInv, e.out)
