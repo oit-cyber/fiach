@@ -61,11 +61,28 @@ key_fields() {
 	awk '/^[[:space:]]*(#|$)/ { next } { n++; if (n == 1) out = $1 " " $2 } END { if (n != 1) exit 1; print out }' "$1"
 }
 
+# key_line_fault FILE: print the cause and exit 1 when a key line holds a CR
+# byte or has a space or tab at either end. Same rule, same words and same line
+# number as parseKeyFile in internal/release: reject, never repair. Blank and
+# comment lines are no key line. It stops at the second key line, as the Go
+# parser does, because that file is refused for its key count.
+key_line_fault() {
+	awk '
+	/^[[:space:]]*(#|$)/ { next }
+	{
+		n++
+		if (n > 1) exit 0
+		if (index($0, "\r") > 0) { printf "release: key line %d holds a CR byte (CRLF line ending)\n", NR; exit 1 }
+		if ($0 ~ /^[ \t]/ || $0 ~ /[ \t]$/) { printf "release: key line %d has leading or trailing space\n", NR; exit 1 }
+	}' "$1"
+}
+
 # check_release_key FILE: FILE must hold exactly one ssh-ed25519 key that
 # ssh-keygen accepts. The Go side embeds the same file, so a kit that passes
 # this check carries a key that loads.
 check_release_key() {
-	local fields
+	local fields fault
+	fault="$(key_line_fault "$1")" || die "internal/release/release.pub: ${fault#release: }"
 	fields="$(key_fields "$1" 2>/dev/null)" || die "internal/release/release.pub holds no valid release key"
 	[ "${fields%% *}" = "ssh-ed25519" ] || die "internal/release/release.pub holds no valid release key"
 	ssh-keygen -l -f /dev/stdin <<<"$fields x" >/dev/null 2>&1 || die "internal/release/release.pub holds no valid release key"

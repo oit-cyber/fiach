@@ -105,6 +105,31 @@ for f in empty two bad rsa; do
 	else fail "release key: $f refused with another error: $(cat "$T/err")"; fi
 done
 
+# CR and space faults: the same inputs as TestParseKeyFile_RefusesCRAndSpace in
+# internal/release. Each refusal names its cause and the line number, as the Go
+# parser does. A comment or blank line with CR or space is no key line.
+keyline="$(cat "$T/keya.pub")"
+printf '# c\n%s\r\n' "$keyline" >"$T/pub-crlf"
+printf '# c\n  %s\n' "$keyline" >"$T/pub-lead"
+printf '\t%s\n' "$keyline" >"$T/pub-leadtab"
+printf '# c\n%s \n' "$keyline" >"$T/pub-trail"
+printf '# c\n%s\t\n' "$keyline" >"$T/pub-trailtab"
+printf '# c\r\n\r\n  # d\n%s\n' "$keyline" >"$T/pub-crcomment"
+if (check_release_key "$T/pub-crcomment") 2>"$T/err"; then pass "release key: CR on a comment or blank line loads"
+else fail "release key: control: CR on a comment line was refused: $(cat "$T/err")"; fi
+while IFS='|' read -r f want; do
+	if (check_release_key "$T/pub-$f") 2>"$T/err"; then
+		fail "release key: $f was not refused"
+	elif grep -qF "$want" "$T/err"; then pass "release key: $f refused with its cause"
+	else fail "release key: $f refused with another error: $(cat "$T/err")"; fi
+done <<'CASES'
+crlf|key line 2 holds a CR byte (CRLF line ending)
+lead|key line 2 has leading or trailing space
+leadtab|key line 1 has leading or trailing space
+trail|key line 2 has leading or trailing space
+trailtab|key line 2 has leading or trailing space
+CASES
+
 if (verify_sign_key "$T/keya.pub" "$T/pub-good") 2>"$T/err"; then pass "sign key: the same key passes"
 else fail "sign key: control: the same key was refused: $(cat "$T/err")"; fi
 if (verify_sign_key "$T/keya-renamed.pub" "$T/pub-good") 2>"$T/err"; then pass "sign key: a different comment passes"

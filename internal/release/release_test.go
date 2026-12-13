@@ -82,3 +82,44 @@ func TestPublicKey_ShippedFile(t *testing.T) {
 		t.Fatalf("PublicKey() error = %v, want nil or ErrNoKey", err)
 	}
 }
+
+// A key line with a CR byte or space at either end is refused with its own
+// cause, never repaired. The error carries the line number and never the line.
+// The plain LF line is the positive control: the same key loads.
+func TestParseKeyFile_RefusesCRAndSpace(t *testing.T) {
+	pub := testKey(t, 0x42)
+	line := string(bytes.TrimSuffix(sshsigtest.PublicKeyLine(pub), []byte("\n")))
+	cases := []struct {
+		name string
+		in   string
+		want error
+		msg  string
+	}{
+		{"plain LF", "# c\n" + line + "\n", nil, ""},
+		{"CRLF", "# c\n" + line + "\r\n", errKeyCR, "release: key line 2 holds a CR byte (CRLF line ending)"},
+		{"CR inside", "# c\n" + line[:12] + "\r" + line[12:] + "\n", errKeyCR, "release: key line 2 holds a CR byte (CRLF line ending)"},
+		{"leading space", "# c\n  " + line + "\n", errKeySpace, "release: key line 2 has leading or trailing space"},
+		{"leading tab", "\t" + line + "\n", errKeySpace, "release: key line 1 has leading or trailing space"},
+		{"trailing space", "# c\n" + line + " \n", errKeySpace, "release: key line 2 has leading or trailing space"},
+		{"trailing tab", "# c\n" + line + "\t\n", errKeySpace, "release: key line 2 has leading or trailing space"},
+		// A comment or blank line may carry CR or space: it is no key line.
+		{"CRLF comment and blank", "# c\r\n\r\n  # d\n" + line + "\n", nil, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := parseKeyFile([]byte(c.in))
+			if c.want == nil {
+				if err != nil || !bytes.Equal(got, pub) {
+					t.Fatalf("parseKeyFile() = %v, %v, want the key", got, err)
+				}
+				return
+			}
+			if !errors.Is(err, c.want) {
+				t.Fatalf("parseKeyFile() error = %v, want %v", err, c.want)
+			}
+			if err.Error() != c.msg {
+				t.Fatalf("message %q, want %q", err.Error(), c.msg)
+			}
+		})
+	}
+}
