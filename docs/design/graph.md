@@ -78,9 +78,9 @@ Inherited from `hunter-killer.md`. This task adds three cases:
 
 | Data | Velociraptor artifact (0.77.4) | Graph |
 |---|---|---|
-| Network connections | `Windows.Network.NetstatEnriched`, `Linux.Network.NetstatEnriched` | `FLOWS_TO` Host to Host or Host to Peer |
+| Network connections | `netstat()` (Windows) and `connections()` (Linux), each with a `pslist()` name lookup, no hashing | `FLOWS_TO` Host to Host or Host to Peer |
 | Logons | `Windows.EventLogs.RDPAuth` (4624, 4625, logon types 3, 7, 10), `Linux.Sys.LastUserLogin` | `LOGGED_ON` Account to Host, `REMOTE_LOGON` Host to Host |
-| Installed software | `Windows.Sys.Programs`, `Linux.Debian.Packages`, `Linux.RHEL.Packages` | `INSTALLED` Host to Software |
+| Installed software | `Windows.Sys.Programs`, `Linux.Debian.Packages`, `rpm -qa` with a fixed argument list | `INSTALLED` Host to Software |
 | OT asset firmware | inventory v3 columns | `INSTALLED` Host to Software |
 | Zones, IPs | inventory v3, zone register | `IN_ZONE`, `CONDUIT` |
 | CVEs | signed CVE bundle | `AFFECTED_BY` Software to Vulnerability |
@@ -94,9 +94,11 @@ Limits of this data, which every report states:
 - `Windows.Sys.Programs` reads the live registry; per-user installs of users
   who are not logged on are missed.
 
-The collector specs set only read parameters. `NetstatEnriched` has
-`KillProcess` and `DumpProcess` switches: the release test fails if a spec
-sets either one.
+The collector specs set only read parameters. Fiach does not use
+`NetstatEnriched`: it hashes and verifies every process binary, and it has
+`KillProcess` and `DumpProcess` switches. The release test fails if a spec
+sets either switch. `Linux.RHEL.Packages` is out too, because `dnf` writes
+cache and log files on the host.
 
 ## Inventory version 3 and the zone register
 

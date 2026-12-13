@@ -2,19 +2,24 @@ name: Custom.Fiach.Connections
 description: |
   Fiach collection artifact, row format version 1.
 
-  Writes one row for each TCP or UDP connection and listener, with the
-  process that owns it. Fiach reads only these columns: Proto ("tcp" or
-  "udp"), LocalIP, LocalPort, RemoteIP, RemotePort, State, Pid and Process.
-  The last row is {"FiachEnd":"fiach.end.v1"}. A results file without it was
-  cut short, so Fiach marks the collection incomplete.
+  Writes one row for each TCP or UDP connection and listener, with the name
+  of the process that owns it. Fiach reads only these columns: Proto ("tcp"
+  or "udp"), LocalIP, LocalPort, RemoteIP, RemotePort, State, Pid and
+  Process. The last row is {"FiachEnd":"fiach.end.v1"}. A results file
+  without it was cut short, so Fiach marks the collection incomplete.
 
-  Sources: Windows.Network.NetstatEnriched on Windows and
-  Linux.Network.NetstatEnriched on Linux. A connection whose owner process
-  the source cannot read does not appear on Linux. Linux gives no protocol
-  column, so a row with State NONE is "udp" and any other row is "tcp".
+  Sources: the netstat() plugin on Windows and the connections() plugin on
+  Linux, with a name lookup from pslist(). The artifact does not use
+  Windows.Network.NetstatEnriched or Linux.Network.NetstatEnriched. Those
+  hash and verify every process binary, which reads every program on an OT
+  host. This artifact calls no hash, signature or token function.
 
-  The artifact reads only. It sets no switch of the source artifacts that
-  acts on a process.
+  Every connection gives a row. A process that has no name, or that the
+  collector cannot read, gives Process "" and the Pid as given (0 when the
+  source gives none). A Linux socket with State NONE is UDP in the source
+  and gives Proto "udp". Unix sockets have no IP address and give no row.
+
+  The artifact reads only. It sets no switch that acts on a process.
 
 type: CLIENT
 
@@ -22,24 +27,30 @@ sources:
   - query: |
       LET Os <= SELECT OS FROM info()
 
-      LET WindowsRows = SELECT
-          if(condition=Type =~ "^UDP$", then="udp", else="tcp") AS Proto,
-          Laddr AS LocalIP, int(int=Lport) AS LocalPort,
-          Raddr AS RemoteIP, int(int=Rport) AS RemotePort,
-          Status AS State, int(int=Pid) AS Pid,
-          if(condition=Name, then=Name, else="") AS Process
-        FROM Artifact.Windows.Network.NetstatEnriched()
+      -- One lookup for the run: Pid as text, to the process name. A Pid that
+      -- is not in it gives no name, and the row keeps its Pid.
+      LET Names <= to_dict(item={
+        SELECT str(str=Pid) AS _key, Name AS _value FROM pslist()
+      })
 
-      -- The source keeps only LISTEN and ESTAB by default and so drops UDP.
-      -- A Unix socket has no IP address, so its local address is no IP.
-      LET LinuxRows = SELECT
-          if(condition=Status = "NONE", then="udp", else="tcp") AS Proto,
-          Laddr AS LocalIP, int(int=Lport) AS LocalPort,
-          Raddr AS RemoteIP, int(int=Rport) AS RemotePort,
+      LET Owner(P) = get(item=Names, member=str(str=P))
+
+      LET WindowsRows = SELECT
+          if(condition=TypeString =~ "^UDP$", then="udp", else="tcp") AS Proto,
+          Laddr.IP AS LocalIP, int(int=Laddr.Port) AS LocalPort,
+          Raddr.IP AS RemoteIP, int(int=Raddr.Port) AS RemotePort,
           Status AS State, int(int=Pid) AS Pid,
-          if(condition=ProcInfo.Name, then=ProcInfo.Name, else="") AS Process
-        FROM Artifact.Linux.Network.NetstatEnriched(ConnectionStatusRegex=".")
-        WHERE Laddr =~ "^[0-9A-Fa-f:.]+$"
+          if(condition=Owner(P=Pid), then=Owner(P=Pid), else="") AS Process
+        FROM netstat()
+
+      LET LinuxRows = SELECT
+          if(condition=Type =~ "^TCP$", then="tcp", else="udp") AS Proto,
+          Laddr.IP AS LocalIP, int(int=Laddr.Port) AS LocalPort,
+          Raddr.IP AS RemoteIP, int(int=Raddr.Port) AS RemotePort,
+          Status AS State, int(int=Pid) AS Pid,
+          if(condition=Owner(P=Pid), then=Owner(P=Pid), else="") AS Process
+        FROM connections()
+        WHERE Family =~ "^AF_INET6?$"
 
       LET Rows = SELECT * FROM if(condition=Os[0].OS = "windows",
         then=WindowsRows, else=LinuxRows)
