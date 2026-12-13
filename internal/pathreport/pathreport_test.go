@@ -459,3 +459,21 @@ func TestPathReport_NoPathNamesTheExcludedHosts(t *testing.T) {
 		t.Error("control: a result with no excluded host lists one")
 	}
 }
+
+func TestPathReport_CoverageNamesTheInputs(t *testing.T) {
+	r := reachResult()
+	r.Inputs = graph.InputHashes{Inventory: strings.Repeat("1", 64), Zones: strings.Repeat("2", 64), Conduits: strings.Repeat("3", 64)}
+	out := md(t, r)
+	want := "- Inputs of the last load: inventory SHA-256 " + strings.Repeat("1", 64) + ", zone register SHA-256 " + strings.Repeat("2", 64) + ", conduit list SHA-256 " + strings.Repeat("3", 64) + "."
+	if !strings.Contains(out, want) || strings.Index(out, want) > strings.Index(out, "## Rules") {
+		t.Errorf("the coverage section lacks %q:\n%s", want, out)
+	}
+	var rep Report
+	if err := json.Unmarshal(js(t, r), &rep); err != nil || rep.Inputs.Zones != strings.Repeat("2", 64) {
+		t.Errorf("the JSON lacks the inputs: %+v, %v", rep.Inputs, err)
+	}
+	// Positive control: a result with no recorded input says so.
+	if !strings.Contains(md(t, reachResult()), "- Inputs of the last load: not recorded.") {
+		t.Error("control: a result with no inputs does not say so")
+	}
+}

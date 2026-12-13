@@ -45,8 +45,10 @@ type Report struct {
 	CVEUnparsed int    `json:"cve_unparsed"`
 	// Capped: the list of results was cut to ResultCap. PeersCapped: the list of
 	// unknown peers was cut. Each is stated on its own.
-	Capped       bool            `json:"capped"`
-	PeersCapped  bool            `json:"unknown_peers_capped"`
+	Capped      bool `json:"capped"`
+	PeersCapped bool `json:"unknown_peers_capped"`
+	// Inputs are the SHA-256 values of the input files of the last load.
+	Inputs       Inputs          `json:"inputs"`
 	Notes        []string        `json:"notes"`
 	Coverage     []CoverageEntry `json:"coverage"`
 	Hosts        map[string]Host `json:"hosts"`
@@ -58,6 +60,14 @@ type Report struct {
 	// Unchecked holds the host keys whose software or firmware the CVE data did
 	// not check.
 	Unchecked []string `json:"unchecked"`
+}
+
+// Inputs names the input files of the last load by SHA-256. Each is in the
+// evidence store. An empty value was not recorded.
+type Inputs struct {
+	Inventory string `json:"inventory_sha256"`
+	Zones     string `json:"zones_sha256"`
+	Conduits  string `json:"conduits_sha256"`
 }
 
 // Host is what the report knows of one host key. AssetIDClaimed is true when
@@ -182,6 +192,7 @@ func Build(r graph.Result, now time.Time, toolVersion string) Report {
 		CVELoaded: r.CVE.End != "", CVEDataAsOf: r.CVE.Date, CVECommit: r.CVE.Commit,
 		CVERecords: r.CVE.Records, CVEUnparsed: r.CVE.Unparsed,
 		Capped: r.Capped, PeersCapped: r.PeersCapped,
+		Inputs:    Inputs{Inventory: r.Inputs.Inventory, Zones: r.Inputs.Zones, Conduits: r.Inputs.Conduits},
 		Hosts:     make(map[string]Host, len(r.Hosts)),
 		Unchecked: slices.Clone(r.Unchecked),
 	}

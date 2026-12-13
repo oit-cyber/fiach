@@ -332,6 +332,9 @@ func (s *Store) dropStalePartsOf(e *storage.Edge, reloaded map[string]bool, keep
 	return nil
 }
 
+// metaInputs names the Meta node that holds the input hashes of the last load.
+const metaInputs = "inputs"
+
 // inventoryProp is the Host property that says whether the asset is in the
 // inventory of the last load. A Host from an earlier build has no such
 // property and counts as in the inventory until the next load.
@@ -469,6 +472,11 @@ func (s *Store) write(p *plan) error {
 		props := maps.Clone(cp.coverage)
 		props["status"] = storage.StringValue(statusComplete)
 		if _, err := nw.put(LabelCollection, cp.key, props); err != nil {
+			return err
+		}
+	}
+	if p.inputs != nil {
+		if _, err := nw.put(LabelMeta, Key(LabelMeta, metaInputs), p.inputs); err != nil {
 			return err
 		}
 	}

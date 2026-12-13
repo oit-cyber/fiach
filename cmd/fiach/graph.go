@@ -198,7 +198,7 @@ func readLoadInput(f graphLoadFlags, stderr io.Writer) (_ graph.LoadInput, _ fun
 	}
 	// The zones are read and checked against the inventory before the
 	// inventory goes into the evidence store, so a refused load writes nothing.
-	reg, err := readZones(f.zones, f.conduits)
+	reg, regFiles, err := readZones(f.zones, f.conduits)
 	if err != nil {
 		return graph.LoadInput{}, noClose, err
 	}
@@ -212,19 +212,26 @@ func readLoadInput(f graphLoadFlags, stderr io.Writer) (_ graph.LoadInput, _ fun
 	if err := requireHardLinks(f.evidence); err != nil {
 		return graph.LoadInput{}, noClose, err
 	}
-	// An inventory has no collector binary, so its own SHA-256 stands in as the
-	// recorded provenance: it names the file and nothing else.
-	invSHA := sha256Hex(invBytes)
-	if _, err := store.Put(bytes.NewReader(invBytes), invSHA); err != nil {
-		return graph.LoadInput{}, noClose, fmt.Errorf("store inventory: %w", err)
+	// An inventory or a register file has no collector binary, so its own
+	// SHA-256 stands in as the recorded provenance: it names the file and
+	// nothing else.
+	var hashes [3]string
+	for i, file := range []struct {
+		what string
+		body []byte
+	}{{"inventory", invBytes}, {"zone register", regFiles[0]}, {"conduit list", regFiles[1]}} {
+		hashes[i] = sha256Hex(file.body)
+		if _, err := store.Put(bytes.NewReader(file.body), hashes[i]); err != nil {
+			return graph.LoadInput{}, noClose, fmt.Errorf("store %s: %w", file.what, err)
+		}
 	}
 	refs, err := readCollections(f.collections)
 	if err != nil {
 		return graph.LoadInput{}, noClose, err
 	}
 	in := graph.LoadInput{
-		Store: store, Inventory: inv, InventorySHA256: invSHA, Zones: reg, Collections: refs,
-		Limits: velociraptor.DefaultCollectionLimits,
+		Store: store, Inventory: inv, InventorySHA256: hashes[0], ZonesSHA256: hashes[1], ConduitsSHA256: hashes[2],
+		Zones: reg, Collections: refs, Limits: velociraptor.DefaultCollectionLimits,
 	}
 	if f.cve == "" {
 		return in, noClose, nil
@@ -238,8 +245,8 @@ func readLoadInput(f graphLoadFlags, stderr io.Writer) (_ graph.LoadInput, _ fun
 	return in, in.Bundle.Close, nil
 }
 
-// withFile opens path and gives the reader to fn. The zone, conduit and alias
-// loaders bound their own input, so the file is not read whole here.
+// withFile opens path and gives the reader to fn. The alias loader bounds its
+// own input, so the file is not read whole here.
 func withFile(path, what string, fn func(io.Reader) error) (err error) {
 	f, err := os.Open(path) //nolint:gosec // G304: the operator names the file.
 	if err != nil {
@@ -249,14 +256,23 @@ func withFile(path, what string, fn func(io.Reader) error) (err error) {
 	return fn(f)
 }
 
-func readZones(zonesPath, conduitsPath string) (reg *zone.Register, err error) {
-	if err = withFile(zonesPath, "zone register", func(r io.Reader) (e error) { reg, e = zone.LoadZones(r); return e }); err != nil {
-		return nil, err
+// readZones reads and parses the zone register and the conduit list. It
+// returns their bytes too, so that the load can put them in the evidence
+// store. A file above zone.MaxBytes is refused before it is parsed.
+func readZones(zonesPath, conduitsPath string) (reg *zone.Register, files [2][]byte, err error) {
+	if files[0], err = readLimited(zonesPath, zone.MaxBytes, "zone register"); err != nil {
+		return nil, files, err
 	}
-	if err = withFile(conduitsPath, "conduit register", reg.LoadConduits); err != nil {
-		return nil, err
+	if files[1], err = readLimited(conduitsPath, zone.MaxBytes, "conduit register"); err != nil {
+		return nil, files, err
 	}
-	return reg, nil
+	if reg, err = zone.LoadZones(bytes.NewReader(files[0])); err != nil {
+		return nil, files, err
+	}
+	if err = reg.LoadConduits(bytes.NewReader(files[1])); err != nil {
+		return nil, files, err
+	}
+	return reg, files, nil
 }
 
 func readAliases(path string) (*cve.Aliases, error) {

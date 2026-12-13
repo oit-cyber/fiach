@@ -696,3 +696,34 @@ func TestGraphLoad_RefusesAnUnknownInventoryZone(t *testing.T) {
 		t.Fatalf("control: exit %d, %s", code, stderr)
 	}
 }
+
+// graph load puts the zone register and the conduit list in the evidence
+// store, and a path report names the three inputs of the load.
+func TestGraphLoad_RecordsTheRegisterFiles(t *testing.T) {
+	e := newGraphEnv(t)
+	if code, _, stderr := runCLI(e.loadArgs()); code != exitClean {
+		t.Fatalf("load: exit %d, %s", code, stderr)
+	}
+	ev, err := evidence.Open(e.evidence, 1<<30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hashes []string
+	for _, body := range []string{gInventory, gZones, gConduits} {
+		sum := sha256.Sum256([]byte(body))
+		h := hex.EncodeToString(sum[:])
+		hashes = append(hashes, h)
+		got, err := ev.Collector(h)
+		if err != nil || got != h {
+			t.Errorf("evidence record of an input = %q, %v; want its own SHA-256", got, err)
+		}
+	}
+	if code, _, stderr := runCLI(e.pathsArgs("reach-ot")); code != exitClean {
+		t.Fatalf("paths: exit %d, %s", code, stderr)
+	}
+	md := string(readFile(t, e.out+".md"))
+	want := fmt.Sprintf("- Inputs of the last load: inventory SHA-256 %s, zone register SHA-256 %s, conduit list SHA-256 %s.", hashes[0], hashes[1], hashes[2])
+	if !strings.Contains(md, want) {
+		t.Errorf("the report lacks %q:\n%s", want, md)
+	}
+}

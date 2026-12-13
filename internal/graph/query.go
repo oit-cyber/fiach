@@ -116,7 +116,14 @@ type Result struct {
 	// Limits are the limits that the query ran with, so that a report can say
 	// "within N hops".
 	Limits Limits
+	// Inputs are the SHA-256 values of the inventory, the zone register and
+	// the conduit list of the last load. Each names a file in the evidence
+	// store. An empty value was not recorded.
+	Inputs InputHashes
 }
+
+// InputHashes names the input files of one load by their SHA-256.
+type InputHashes struct{ Inventory, Zones, Conduits string }
 
 // HostRef is what a report needs to name one host. AssetID is the inventory
 // ID, or for a host that is not verified (Verified false) the ID that the
@@ -159,6 +166,7 @@ func (w *walker) finish(res Result) (Result, error) {
 	}
 	res.Coverage = cov
 	res.Limits = w.limits
+	res.Inputs = w.v.inputs
 	if res.Hosts, err = w.hostRefs(res); err != nil {
 		return Result{}, err
 	}

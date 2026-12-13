@@ -60,6 +60,12 @@ func (r Report) markdownCoverage(p printer) {
 	} else {
 		p("- The CVE data was not loaded: the software was not checked.")
 	}
+	if r.Inputs == (Inputs{}) {
+		p("- Inputs of the last load: not recorded.")
+	} else {
+		p("- Inputs of the last load: inventory SHA-256 %s, zone register SHA-256 %s, conduit list SHA-256 %s.",
+			hashText(r.Inputs.Inventory), hashText(r.Inputs.Zones), hashText(r.Inputs.Conduits))
+	}
 	p("")
 	for _, c := range r.Coverage {
 		id := "identity verified"
@@ -76,6 +82,13 @@ func (r Report) markdownCoverage(p printer) {
 			p("  - Gap: %s", text(g))
 		}
 	}
+}
+
+func hashText(sha string) string {
+	if sha == "" {
+		return "not recorded"
+	}
+	return text(sha)
 }
 
 func complete(v bool) string {

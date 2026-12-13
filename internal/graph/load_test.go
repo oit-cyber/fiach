@@ -1147,8 +1147,8 @@ func TestLoad_NoBundleWritesNoCVEData(t *testing.T) {
 	if sum.CVE {
 		t.Error("summary says a CVE pass ran")
 	}
-	if n := len(e.nodes(LabelMeta)) + len(e.nodes(LabelVulnerability)) + len(e.edges(EdgeAffectedBy)); n != 0 {
-		t.Errorf("CVE data written without a bundle: %d items", n)
+	if n := len(e.nodes(LabelVulnerability)) + len(e.edges(EdgeAffectedBy)); n != 0 || e.node(LabelMeta, "cve") != nil {
+		t.Errorf("CVE data written without a bundle: %d items, CVE Meta %v", n, e.node(LabelMeta, "cve") != nil)
 	}
 	// The software and the firmware are still stored.
 	if len(e.nodes(LabelSoftware)) != 3 {
@@ -2084,5 +2084,48 @@ func TestLoad_RefusesAnInventoryZoneTheRegisterLacks(t *testing.T) {
 	e.loadBase(nil)
 	if n, _ := e.totals(); n == 0 {
 		t.Error("control: the load wrote nothing")
+	}
+}
+
+// putText stores text in the evidence store under its own SHA-256, as graph
+// load does for the register files, and returns the hash.
+func (e *loadEnv) putText(text string) string {
+	e.t.Helper()
+	sum := sha256.Sum256([]byte(text))
+	in, err := e.ev.Put(strings.NewReader(text), hex.EncodeToString(sum[:]))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return in.SHA256
+}
+
+// A load records the SHA-256 of its inventory, zone register and conduit
+// list, and every query result names them.
+func TestLoad_RecordsTheInputHashes(t *testing.T) {
+	e := newLoadEnv(t)
+	res, err := e.s.ReachOT(DefaultLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Positive control: before a load no input is named.
+	if res.Inputs != (InputHashes{}) {
+		t.Fatalf("control: inputs before a load = %+v", res.Inputs)
+	}
+	in := e.input(e.ref(buildZip(t, wsEng1, baseRows(t)), "WS-ENG-1"))
+	in.ZonesSHA256, in.ConduitsSHA256 = e.putText("zone register bytes"), e.putText("conduit list bytes")
+	if _, err := e.s.Load(in); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if res, err = e.s.ReachOT(DefaultLimits); err != nil {
+		t.Fatal(err)
+	}
+	want := InputHashes{Inventory: e.invSHA, Zones: in.ZonesSHA256, Conduits: in.ConduitsSHA256}
+	if res.Inputs != want {
+		t.Errorf("inputs = %+v, want %+v", res.Inputs, want)
+	}
+	// A hash that names no stored file is refused.
+	in.ConduitsSHA256 = strings.Repeat("e", 64)
+	if _, err := e.s.Load(in); err == nil || !strings.Contains(err.Error(), "conduit list") {
+		t.Errorf("Load with a conduit hash that is not stored: err = %v", err)
 	}
 }

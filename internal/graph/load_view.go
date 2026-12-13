@@ -62,6 +62,8 @@ type View struct {
 	done     map[string]bool
 	// meta is the CVE Meta node, or nil when no load wrote one.
 	meta *storage.Node
+	// inputs are the input hashes of the last load that ended.
+	inputs InputHashes
 	// contradicted holds, by Host key, the sorted failed checks of each
 	// inventory asset that a complete Collection contradicts.
 	contradicted map[string][]string
@@ -86,8 +88,15 @@ func (s *Store) View() (*View, error) {
 	}
 	v := &View{s: s, gen: gen, complete: byID, done: keys, contradicted: contradicted}
 	for _, m := range metas {
-		if key, err := m.Properties[keyProperty].AsString(); err == nil && key == Key(LabelMeta, "cve") {
+		switch propString(m.Properties, keyProperty) {
+		case Key(LabelMeta, "cve"):
 			v.meta = m
+		case Key(LabelMeta, metaInputs):
+			v.inputs = InputHashes{
+				Inventory: propString(m.Properties, "inventory_sha256"),
+				Zones:     propString(m.Properties, "zones_sha256"),
+				Conduits:  propString(m.Properties, "conduits_sha256"),
+			}
 		}
 	}
 	return v, nil

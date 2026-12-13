@@ -58,6 +58,9 @@ type plan struct {
 	// AFFECTED_BY edge: a stamp says "checked", and a reader trusts it only
 	// when the edges that go with it are in the store.
 	stamps map[string]map[string]storage.Value
+	// inputs are the input hashes of this load, for the Meta node of the
+	// inputs. Write puts it last, so that it names the last load that ended.
+	inputs map[string]storage.Value
 	// meta is the CVE Meta node. Write puts it after every AFFECTED_BY edge:
 	// a Software node counts as checked only when its cve_basis equals the
 	// basis of Meta, so a stop before Meta trusts no new result.

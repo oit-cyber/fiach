@@ -44,7 +44,12 @@ type LoadInput struct {
 	// inventory row through it. It may be empty only if no asset has a
 	// firmware row.
 	InventorySHA256 string
-	Zones           *zone.Register
+	// ZonesSHA256 and ConduitsSHA256 are the evidence input SHAs of the zone
+	// register and the conduit list, which the caller puts in the evidence
+	// store. A load records them with the inventory hash, so that a report
+	// names the inputs of the last load. Empty means not recorded.
+	ZonesSHA256, ConduitsSHA256 string
+	Zones                       *zone.Register
 	// Bundle is nil for a load with no CVE pass.
 	Bundle *cve.Bundle
 	// Aliases is the alias table, or nil when there is no alias file. The
@@ -123,8 +128,19 @@ func (in LoadInput) check() error {
 		return errors.New("graph: load needs an evidence store")
 	case in.Limits.MaxEntries <= 0:
 		return errors.New("graph: load needs collection limits")
-	case in.InventorySHA256 != "" && !evidence.IsSHA256Hex(in.InventorySHA256):
-		return errors.New("graph: the inventory hash is not a lowercase hex SHA-256")
+	}
+	for _, f := range []struct{ what, sha string }{
+		{"inventory", in.InventorySHA256}, {"zone register", in.ZonesSHA256}, {"conduit list", in.ConduitsSHA256},
+	} {
+		if f.sha == "" {
+			continue
+		}
+		if !evidence.IsSHA256Hex(f.sha) {
+			return fmt.Errorf("graph: the %s hash is not a lowercase hex SHA-256", f.what)
+		}
+		if _, err := in.Store.Collectors(f.sha); err != nil {
+			return fmt.Errorf("graph: the %s hash names no file in the evidence store: %w", f.what, err)
+		}
 	}
 	if _, clash := in.Zones.ByID(unknownZone); clash {
 		return fmt.Errorf("graph: the zone register uses the reserved zone ID %q", unknownZone)
