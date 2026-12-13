@@ -88,7 +88,7 @@ func runRespond(args []string, stdout, stderr io.Writer, now func() time.Time) (
 		// A failed run may have changed the log. Print the head first, so the
 		// operator can record it.
 		if errors.Is(err, respond.ErrSinkFailed) && out.Delivery == respond.DeliveryUnknown {
-			err = errors.Join(err, printf(stdout, "The action may have reached the host: check the host before any retry.\n"))
+			err = errors.Join(err, writef(stdout, "The action may have reached the host: check the host before any retry.\n"))
 		}
 		if out.Head.Seq != 0 {
 			err = errors.Join(err, printHead(stdout, out.Head))
@@ -97,18 +97,18 @@ func runRespond(args []string, stdout, stderr io.Writer, now func() time.Time) (
 	}
 	// The same three lines that approve prints, so that the operator sees
 	// the checked hashes before anything is shown for the sink.
-	if err := printf(stdout, "People list SHA-256: %s\nInventory SHA-256: %s\nRequest: %s\n", chain.People.SHA256(), inv.SHA256(), out.RequestID); err != nil {
+	if err := writef(stdout, "People list SHA-256: %s\nInventory SHA-256: %s\nRequest: %s\n", chain.People.SHA256(), inv.SHA256(), out.RequestID); err != nil {
 		return exitError, err
 	}
 	for _, line := range out.Lines {
-		if err := printf(stdout, "%s\n", line); err != nil {
+		if err := writef(stdout, "%s\n", line); err != nil {
 			return exitError, err
 		}
 	}
 	switch out.Delivery {
 	case respond.DeliverySent:
 	case respond.DeliveryNotSent:
-		if err := printf(stdout, "Dry run: nothing was sent to any host.\n"); err != nil {
+		if err := writef(stdout, "Dry run: nothing was sent to any host.\n"); err != nil {
 			return exitError, err
 		}
 	default:
