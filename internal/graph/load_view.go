@@ -79,8 +79,8 @@ func (s *Store) View() (*View, error) {
 // visibleView returns the view of a raw edge that a query may use: the edge
 // with its readable properties (services, service_stats, accounts,
 // logon_stats, refs capped at maxEdgeRefs, ref_count) derived from the parts
-// of the collections in done. The bool is false when no complete part
-// remains. An edge with no parts, such as IN_ZONE, is always visible, and
+// of the collections in done, and the parts of those collections only. The
+// bool is false when no complete part remains. An edge with no parts, such as IN_ZONE, is always visible, and
 // the view is the edge itself. The raw edge is never changed.
 func visibleView(e *storage.Edge, done map[string]bool) (*storage.Edge, bool, error) {
 	raw, hasParts := e.Properties[partsProp]
@@ -91,20 +91,29 @@ func visibleView(e *storage.Edge, done map[string]bool) (*storage.Edge, bool, er
 	if err != nil {
 		return nil, false, err
 	}
-	visible := false
+	// The view keeps the parts of the complete collections and no other: the
+	// parts of an open collection hold its services, process names, accounts
+	// and references.
 	for coll := range parts {
-		visible = visible || done[coll]
+		if !done[coll] {
+			delete(parts, coll)
+		}
 	}
-	if !visible {
+	if len(parts) == 0 {
 		return nil, false, nil
 	}
 	derived, err := deriveProps(parts, func(coll string) bool { return done[coll] })
 	if err != nil {
 		return nil, false, err
 	}
+	complete, err := listValue(parts)
+	if err != nil {
+		return nil, false, err
+	}
 	view := *e
 	view.Properties = maps.Clone(e.Properties)
 	maps.Copy(view.Properties, derived)
+	view.Properties[partsProp] = complete
 	return &view, true, nil
 }
 

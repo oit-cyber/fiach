@@ -1803,3 +1803,69 @@ func TestView_IsOneSnapshot(t *testing.T) {
 		t.Errorf("control: the new view shows %d edges (err %v), want 1", len(out), err)
 	}
 }
+
+// The visible view of an edge carries the parts of the complete collections
+// only. The parts of an open collection hold its services, process names,
+// accounts and references, and none of them may show.
+func TestView_PartsHoldCompleteCollectionsOnly(t *testing.T) {
+	e := newLoadEnv(t)
+	refA := e.ref(buildZip(t, wsEng1, baseRows(t)), "WS-ENG-1")
+	e.load(refA)
+	// Zip B reaches the same peer by another service and another process, and
+	// has a remote logon by another account. Its load stops before it completes.
+	rows := baseRows(t)
+	rows[artifactConnections] = `{"Proto":"tcp","LocalIP":"192.0.2.10","LocalPort":49300,"RemoteIP":"198.51.100.20","RemotePort":4840,"State":"ESTABLISHED","Pid":7,"Process":"openproc.exe"}` + "\n"
+	rows[artifactLogons] = `{"Account":"mallory","Domain":"CORP","SID":"S-1-5-21-1-2-3-1666","LogonType":10,"SourceIP":"198.51.100.20","Time":"2026-12-12T10:00:00Z","EventID":4624}` + "\n"
+	refB := e.ref(buildZip(t, wsEng1, rows), "WS-ENG-1")
+	injected := errors.New("injected")
+	e.s.afterData = func() error { return injected }
+	if _, err := e.s.Load(e.input(refB)); !errors.Is(err, injected) {
+		t.Fatalf("Load error = %v", err)
+	}
+	keyA, keyB := Key(LabelCollection, refA.ZipSHA256), Key(LabelCollection, refB.ZipSHA256)
+	mallory := Key(LabelAccount, "CORP", "mallory", "S-1-5-21-1-2-3-1666") // the parts name an account by its key
+
+	v := e.view()
+	ws, plc := e.node(LabelHost, "WS-ENG-1"), e.node(LabelHost, "PLC-1")
+	flows, err := v.VisibleOutgoing(ws.ID, EdgeFlowsTo)
+	if err != nil || len(flows) != 1 {
+		t.Fatalf("FLOWS_TO edges = %d (err %v), want 1", len(flows), err)
+	}
+	logons, err := v.VisibleOutgoing(plc.ID, EdgeRemoteLogon)
+	if err != nil || len(logons) != 1 {
+		t.Fatalf("REMOTE_LOGON edges = %d (err %v), want 1", len(logons), err)
+	}
+	for _, view := range []*storage.Edge{flows[0], logons[0]} {
+		var parts map[string]*edgePart
+		if err := json.Unmarshal(view.Properties[partsProp].Data, &parts); err != nil {
+			t.Fatalf("parts of %s: %v", view.Type, err)
+		}
+		if len(parts) != 1 || parts[keyA] == nil {
+			t.Errorf("%s parts = %v, want only the complete collection", view.Type, slices.Collect(func(yield func(string) bool) {
+				for k := range parts {
+					if !yield(k) {
+						return
+					}
+				}
+			}))
+		}
+		// No byte of any property of the view names the open collection.
+		var all strings.Builder
+		for name, val := range view.Properties {
+			all.WriteString(name)
+			all.Write(val.Data)
+		}
+		for _, secret := range []string{keyB, "tcp/4840", "openproc.exe", mallory} {
+			if strings.Contains(all.String(), secret) {
+				t.Errorf("the view of %s holds %q of the open collection", view.Type, secret)
+			}
+		}
+	}
+	// Positive control: the raw edge holds the open parts, so the check can fail.
+	raw := string(e.edges(EdgeFlowsTo)[0].Properties[partsProp].Data) + string(e.edges(EdgeRemoteLogon)[0].Properties[partsProp].Data)
+	for _, secret := range []string{keyB, "tcp/4840", "openproc.exe", mallory} {
+		if !strings.Contains(raw, secret) {
+			t.Errorf("control: the raw parts do not hold %q", secret)
+		}
+	}
+}
