@@ -30,6 +30,9 @@ var (
 	ErrSamePerson    = errors.New("approval: approver and operator are the same person")
 	ErrMismatch      = errors.New("approval: token does not match the request")
 	ErrOutsideWindow = errors.New("approval: outside the token window")
+	// ErrSignerMismatch means the person that the lookup kept does not hold
+	// the key ID that signed the token.
+	ErrSignerMismatch = errors.New("approval: looked-up person is not the signer")
 	// ErrBadOperator means the caller gave no operator, or one without the
 	// operator role. Without it the two-person check cannot work.
 	ErrBadOperator = errors.New("approval: operator is empty or lacks the operator role")
@@ -151,20 +154,30 @@ func Sign(req Request, ticket string, key ed25519.PrivateKey, notBefore time.Tim
 // Order: frame and signature, approver role,
 // second person, body form, format, window, request fields, time.
 func Verify(raw []byte, people *People, want Request, operator Person, now time.Time) (Token, error) {
+	return verify(raw, people.Key, want, operator, now)
+}
+
+// verify is Verify with the person lookup passed in, so that a test can give
+// a lookup that answers differently on each call.
+func verify(raw []byte, personOf func(keyID string) (Person, bool), want Request, operator Person, now time.Time) (Token, error) {
 	if operator.Name == "" || !operator.Roles.Has(RoleOperator) {
 		return Token{}, ErrBadOperator
 	}
-	// Open calls keyOf once, with the key ID it verifies. Keep that person,
-	// so that the signer is looked up once.
+	// Open calls keyOf once, with the key ID it verifies. Keep that person
+	// and check below that the person is the signer.
 	var signer Person
 	keyOf := func(id string) (ed25519.PublicKey, bool) {
-		p, ok := people.Key(id)
+		p, ok := personOf(id)
 		signer = p
 		return p.Public, ok
 	}
 	bodyBytes, keyID, err := envelope.Open(TokenDomain, raw, MaxTokenBytes, keyOf)
 	if err != nil {
 		return Token{}, err
+	}
+	// The kept person must be the one whose key signed the token.
+	if signer.KeyID != keyID {
+		return Token{}, ErrSignerMismatch
 	}
 	if !signer.Roles.Has(RoleApprover) {
 		return Token{}, ErrNotApprover

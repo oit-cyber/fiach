@@ -521,3 +521,42 @@ func requestDifference(want, got Request) string {
 	}
 	return ""
 }
+
+// verify keeps the last person that the lookup returned and takes that
+// person as the signer. A lookup that answers one way for the key ID that
+// Open verifies and another way later would swap in a different person, so
+// verify must check that the kept person holds the signing key ID.
+func TestVerify_RefusesLookupThatSwapsSigner(t *testing.T) {
+	p := tokenPeople(t)
+	raw := signGood(t, kSam)
+	samID := envelope.KeyID(pubOf(kSam))
+	sam := personOf(t, p, kSam)
+	kim := personOf(t, p, kKim)
+
+	calls := 0
+	swap := func(id string) (Person, bool) {
+		calls++
+		if calls == 1 {
+			return sam, id == samID
+		}
+		// A later call returns another person, who holds the approver role.
+		// The key still verifies the signature, as it is Sam's key.
+		other := kim
+		other.Public = sam.Public
+		return other, true
+	}
+	// Two calls model the case that Open calls the lookup twice.
+	swapTwice := func(id string) (Person, bool) {
+		swap(id)
+		return swap(id)
+	}
+	_, err := verify(raw, swapTwice, goodRequest(), personOf(t, p, kAlex), t0.Add(time.Minute))
+	if !errors.Is(err, ErrSignerMismatch) {
+		t.Fatalf("err = %v, want ErrSignerMismatch", err)
+	}
+
+	// Positive control: a lookup that answers the same way is accepted.
+	if _, err := verify(raw, p.Key, goodRequest(), personOf(t, p, kAlex), t0.Add(time.Minute)); err != nil {
+		t.Fatalf("control: %v", err)
+	}
+}
