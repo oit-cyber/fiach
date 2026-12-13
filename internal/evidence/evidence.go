@@ -297,13 +297,6 @@ func (s *Store) Collector(inputSHA string) (string, error) {
 	return set[0], nil
 }
 
-func checkCollector(set []string, want string) error {
-	if !slices.Contains(set, want) {
-		return fmt.Errorf("%w: the stored collector record does not match", ErrCollectorMismatch)
-	}
-	return nil
-}
-
 // Read returns the record bytes that ref points at, after checking them
 // against ref.RecordSHA256 and the recorded collector.
 func (s *Store) Read(ref Ref) (_ []byte, err error) {
@@ -315,8 +308,8 @@ func (s *Store) Read(ref Ref) (_ []byte, err error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := checkCollector(recorded, ref.CollectorSHA256); err != nil {
-		return nil, err
+	if !slices.Contains(recorded, ref.CollectorSHA256) {
+		return nil, fmt.Errorf("%w: the stored collector record does not match", ErrCollectorMismatch)
 	}
 
 	f, err := os.Open(s.inputPath(ref.InputSHA256)) //nolint:gosec // G304: hash validated above, as for ReadFile.
