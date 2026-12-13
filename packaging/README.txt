@@ -25,26 +25,54 @@ Linux and macOS, in the kit folder:
     -n fiach-release@oit-cyber -s SHA256SUMS.sig < SHA256SUMS
   sha256sum -c SHA256SUMS          (macOS: shasum -a 256 -c SHA256SUMS)
 
-Windows 10 or later, in a Command Prompt in the kit folder:
+Windows 10 or later. First check the signature, in a Command Prompt in the
+kit folder (the "<" redirect works in Command Prompt, not in PowerShell):
 
   ssh-keygen -Y verify -f allowed_signers -I fiach-release -n fiach-release@oit-cyber -s SHA256SUMS.sig < SHA256SUMS
-  certutil -hashfile bin\fiach-windows-amd64.exe SHA256
-  certutil -hashfile collectors\fiach-collector-windows-amd64.exe SHA256
 
-On Windows, compare each certutil hash with its line in SHA256SUMS.
-Stop if any check fails. Do not use the kit.
+Then type "powershell" in the same folder and paste this loop. It reads
+every line of SHA256SUMS, hashes the file that the line names, compares the
+lowercase hash and prints each file that differs:
+
+  $bad = 0
+  foreach ($line in Get-Content SHA256SUMS) {
+    $hash, $file = $line -split '\s+', 2
+    $file = $file.TrimStart('*')
+    $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLower()
+    if ($got -ne $hash) { Write-Host "FAIL: $file"; $bad++ }
+  }
+  if ($bad -eq 0) { Write-Host "all files match" }
+
+"all files match" is the only good result. A missing file also stops the
+loop with an error. Stop if any check fails. Do not use the kit.
 
 2. Collect (on the customer host)
 ---------------------------------
 Run the collector for the host, as root (Linux) or Administrator (Windows).
 Without it, Fiach cannot read process memory and marks the collection as
-not admin. The collector reads only. It changes no file and no process.
+not admin. The collector reads the host and changes no file and no process.
+It writes one zip into its working folder. The kit stick is read-only, so
+copy the collector to a writable folder on the host and run it from there.
+Do not run it from the stick.
 
-  Linux:    sudo ./collectors/fiach-collector-linux-amd64
-  Windows:  collectors\fiach-collector-windows-amd64.exe
+  Linux:
+    mkdir -p /tmp/fiach-collect
+    cp -p collectors/fiach-collector-linux-amd64 /tmp/fiach-collect/
+    cd /tmp/fiach-collect
+    sudo ./fiach-collector-linux-amd64
+    ls -l *.zip
 
-Copy the zip that it writes to the laptop. Record its SHA-256. Record the
-SHA-256 of the collector from SHA256SUMS.
+  Windows (Command Prompt as Administrator, in the kit folder):
+    mkdir C:\fiach-collect
+    copy collectors\fiach-collector-windows-amd64.exe C:\fiach-collect\
+    cd /d C:\fiach-collect
+    fiach-collector-windows-amd64.exe
+    dir *.zip
+
+Check that the zip exists. Velociraptor can exit 0 and write no zip. If
+there is no zip, the collection failed: do not go on. Copy the zip to the
+laptop. Record its SHA-256. Record the SHA-256 of the collector from
+SHA256SUMS.
 
 3. Assess and respond (on the laptop, offline)
 ----------------------------------------------
@@ -57,20 +85,47 @@ The report says "end row: yes" and "identity verified" when the collection
 is complete. A missing end row means the collection was cut short.
 
 The customer's custodian gives you three files: the signed customer record,
-the signed people list and the inventory. Then:
+the signed people list and the inventory. The operator key, the approver
+key and the log key come from your team vault, not from the custodian.
+
+The action log and the signed people list live between cases in your
+team's encrypted per-customer store, not on the kit stick and not on the
+laptop. For each case:
+
+  1. Copy the customer's action.log and the signed people list (people.csv
+     and people.csv.sig) from the store into the case folder.
+  2. Verify the log with the head from the last change ticket for this
+     customer. Stop if it fails: the log was cut, changed or replaced.
+
+       fiach log verify -actionlog action.log -people people.csv -customer customer.json -head N:HASH
+
+  3. Run the case:
+
+       fiach plan -evidence store -zip-sha256 ZIP_SHA -asset-id ASSET -inventory inventory.csv \
+         -people people.csv -customer customer.json -key operator.key \
+         -actionlog action.log -logkey log.key -out plan.json
+       fiach approve -show -plan plan.json -people people.csv -customer customer.json \
+         -inventory inventory.csv -request REQ
+       fiach approve -plan plan.json -key approver.key -people people.csv -customer customer.json \
+         -inventory inventory.csv -request REQ -ticket CHG-1 -out token.json
+       fiach respond -plan plan.json -approval token.json -people people.csv -customer customer.json \
+         -inventory inventory.csv -actionlog action.log -logkey log.key
+
+  4. After each command that writes the log, copy the line "Log head: N HASH"
+     into the change ticket. Verify the log again with that head:
+
+       fiach log verify -actionlog action.log -people people.csv -customer customer.json -head N:HASH
+
+  5. Copy action.log back into the store. Keep the old log: never replace
+     it with a new one.
+
+Run "fiach log init" only for a new customer, because a new log starts a
+new head chain and the old heads in the tickets no longer match it:
 
   fiach log init -actionlog action.log -logkey log.key -people people.csv -customer customer.json
-  fiach plan -evidence store -zip-sha256 ZIP_SHA -asset-id ASSET -inventory inventory.csv \
-    -people people.csv -customer customer.json -key operator.key \
-    -actionlog action.log -logkey log.key -out plan.json
-  fiach approve -show -plan plan.json -people people.csv -customer customer.json \
-    -inventory inventory.csv -request REQ
-  fiach approve -plan plan.json -key approver.key -people people.csv -customer customer.json \
-    -inventory inventory.csv -request REQ -ticket CHG-1 -out token.json
-  fiach respond -plan plan.json -approval token.json -people people.csv -customer customer.json \
-    -inventory inventory.csv -actionlog action.log -logkey log.key
-  fiach log verify -actionlog action.log -people people.csv -customer customer.json
 
-"log init" runs once for each customer, not for each case. Copy the line
-"Log head: N HASH" into the change ticket after each write. Fiach never
-acts on an OT or unknown asset: it gives a recovery recommendation only.
+A new people list that holds a new log key cannot verify the old log. Keep
+the old people list and its .sig to verify the old log.
+
+Fiach never acts on an OT or unknown asset: it gives a recovery
+recommendation only.
