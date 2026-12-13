@@ -492,3 +492,14 @@ run covers `graph` on Windows.
   inventory edges visible until a rerun. This errs toward more data (M-6).
 - Before the first signed release: run `go mod vendor` and compare the
   result with the vendored tree.
+- A Host that left the inventory keeps its old `zone` property, so it can
+  still be an OT target in zone "unknown". This errs toward more OT paths,
+  and the extra paths count under the result cap. Clear the property when
+  the inventory drops the row.
+- The JSON coverage of a Host that left the inventory still says
+  `"verified": true` beside `"left_inventory": true`. Its class is OT, so no
+  action follows.
+- The Markdown shows "left the inventory" and not "NOT VERIFIED" for a Host
+  that is both. Show both marks.
+- The `pending_` claim properties stay on a complete Collection. They are
+  rewritten on each open, so they are never read as stale values.
