@@ -203,12 +203,18 @@ func eachLine(raw io.Reader, fn func(Record) error) (End, error) {
 			if end.End != Format || end.Records < 0 || end.Unparsed < 0 {
 				return End{}, fmt.Errorf("%w: line %d: end record names another format or a negative count", ErrFormat, n)
 			}
+			if err := checkMeta(end.Commit, end.Date); err != nil {
+				return End{}, fmt.Errorf("line %d: %w", n, err)
+			}
 			sawEnd = true
 			continue
 		}
 		var rec Record
 		if err := json.Unmarshal(line, &rec, json.RejectUnknownMembers(true)); err != nil {
 			return End{}, fmt.Errorf("%w: line %d: record invalid at byte %d", ErrFormat, n, offset(err))
+		}
+		if !idPattern.MatchString(rec.ID) {
+			return End{}, fmt.Errorf("%w: line %d: record ID is not a CVE ID", ErrFormat, n)
 		}
 		records++
 		if err := fn(rec); err != nil {

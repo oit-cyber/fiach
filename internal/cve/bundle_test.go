@@ -19,7 +19,7 @@ import (
 const (
 	recA = `{"id":"CVE-2099-0001","affected":[{"source":"cna","vendor":"Example Controls","product":"exampleplc"}]}`
 	recB = `{"id":"CVE-2099-0002","affected":[{"source":"cna","vendor":"Example Controls","product":"examplehmi"}]}`
-	endN = `{"end":"fiach.cve.v1","records":%d,"commit":"0123456789abcdef","date":"2099-04-05","unparsed":0}`
+	endN = `{"end":"fiach.cve.v1","records":%d,"commit":"0123456789abcdef0123456789abcdef01234567","date":"2099-04-05T00:00:00Z","unparsed":0}`
 )
 
 func endLine(n int) string {
@@ -88,7 +88,7 @@ func TestOpen_AcceptsGoodSignature(t *testing.T) {
 	if len(recs) != 2 || recs[0].ID != "CVE-2099-0001" || recs[1].Affected[0].Product != "examplehmi" {
 		t.Fatalf("records = %+v", recs)
 	}
-	if end.End != Format || end.Records != 2 || end.Commit != "0123456789abcdef" || end.Date != "2099-04-05" {
+	if end.End != Format || end.Records != 2 || end.Commit != "0123456789abcdef0123456789abcdef01234567" || end.Date != "2099-04-05T00:00:00Z" {
 		t.Fatalf("End = %+v", end)
 	}
 }
@@ -230,12 +230,77 @@ func TestEach_RefusesLineOverLimit(t *testing.T) {
 }
 
 func TestEach_RefusesDecompressedOverLimit(t *testing.T) {
+	// A long repeated value compresses to a few hundred bytes. Set the cap
+	// between the compressed and the decompressed size, so only the cap on
+	// the decompressed stream can fire.
+	rec := `{"id":"CVE-2099-0001","references":["` + strings.Repeat("a", 1<<20) + `"]}`
+	plain := rec + "\n" + endLine(1) + "\n"
+	path, sig, pub := signedBundle(t, plain)
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Size() > 4<<10 || len(plain) < 1<<20 {
+		t.Fatalf("fixture: compressed %d bytes, decompressed %d bytes", st.Size(), len(plain))
+	}
+	b, err := Open(path, sig, pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close() //nolint:errcheck,gosec // test cleanup
+
 	old := maxBundleBytes
 	t.Cleanup(func() { maxBundleBytes = old })
-	b := openGood(t, goodPlain()) // opens under the real limit
-	maxBundleBytes = 100          // the decompressed stream is 300+ bytes
-	if _, _, err := collect(b); !errors.Is(err, ErrLimit) {
-		t.Fatalf("Each = %v, want ErrLimit", err)
+	maxBundleBytes = 64 << 10
+	_, _, err = collect(b)
+	if !errors.Is(err, ErrLimit) || !strings.Contains(err.Error(), "decompressed") {
+		t.Fatalf("Each = %v, want ErrLimit from the decompressed cap", err)
+	}
+
+	// Positive control: with the real cap the same file reads cleanly.
+	maxBundleBytes = old
+	if _, _, err := collect(b); err != nil {
+		t.Fatalf("control: %v", err)
+	}
+}
+
+func TestEach_RefusesRecordWithoutID(t *testing.T) {
+	for name, rec := range map[string]string{
+		"empty object": `{}`,
+		"bad ID":       `{"id":"CVE-99-1"}`,
+		"lowercase":    `{"id":"cve-2099-0001"}`,
+	} {
+		called := false
+		b := openGood(t, rec+"\n"+endLine(1)+"\n")
+		_, err := b.Each(func(Record) error { called = true; return nil })
+		if !errors.Is(err, ErrFormat) || called {
+			t.Errorf("%s: Each = %v, fn called %v; want ErrFormat and no call", name, err, called)
+		}
+	}
+	if _, _, err := collect(openGood(t, recA+"\n"+endLine(1)+"\n")); err != nil {
+		t.Fatalf("control: %v", err)
+	}
+}
+
+func TestEach_RefusesBadEndMeta(t *testing.T) {
+	good := endLine(1)
+	for name, bad := range map[string]string{
+		"empty commit":     strings.Replace(good, testCommit, "", 1),
+		"short commit":     strings.Replace(good, testCommit, testCommit[:39], 1),
+		"uppercase commit": strings.Replace(good, testCommit, strings.ToUpper(testCommit), 1),
+		"empty date":       strings.Replace(good, testDate, "", 1),
+		"date only":        strings.Replace(good, testDate, "2099-04-05", 1),
+		"offset date":      strings.Replace(good, testDate, "2099-04-05T00:00:00+10:00", 1),
+	} {
+		if bad == good {
+			t.Fatalf("%s: the replacement changed nothing", name)
+		}
+		if _, _, err := collect(openGood(t, recA+"\n"+bad+"\n")); !errors.Is(err, ErrFormat) {
+			t.Errorf("%s: Each = %v, want ErrFormat", name, err)
+		}
+	}
+	if _, _, err := collect(openGood(t, recA+"\n"+good+"\n")); err != nil {
+		t.Fatalf("control: %v", err)
 	}
 }
 

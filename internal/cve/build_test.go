@@ -13,8 +13,8 @@ import (
 )
 
 const (
-	testCommit = "0123456789abcdef"
-	testDate   = "2099-04-05"
+	testCommit = "0123456789abcdef0123456789abcdef01234567"
+	testDate   = "2099-04-05T00:00:00Z"
 )
 
 func gunzip(t testing.TB, b []byte) []byte {
@@ -279,4 +279,45 @@ func FuzzParseCVERecord(f *testing.F) {
 			t.Fatalf("record changed on the round trip")
 		}
 	})
+}
+
+func TestBuild_EscapesPathsInErrors(t *testing.T) {
+	root := copyTree(t)
+	dirName := "x\u202eevil\nname"
+	dir := filepath.Join(root, "cves", "2099", dirName)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Skipf("file system refuses the name: %v", err)
+	}
+	pad := strings.Repeat("a", MaxRecordBytes)
+	doc := `{"dataType":"CVE_RECORD","x":"` + pad + `"}`
+	if err := os.WriteFile(filepath.Join(dir, "CVE-2099-0013.json"), []byte(doc), 0o600); err != nil { //nolint:gosec // test temp dir
+		t.Fatal(err)
+	}
+	_, err := Build(root, testCommit, testDate, io.Discard)
+	if !errors.Is(err, ErrLimit) {
+		t.Fatalf("Build = %v, want ErrLimit", err)
+	}
+	// Positive control: the raw name holds the bytes that the error must not.
+	for _, raw := range []string{"\u202e", "\n"} {
+		if !strings.Contains(dirName, raw) {
+			t.Fatalf("control: the raw name lacks %q", raw)
+		}
+		if strings.Contains(err.Error(), raw) {
+			t.Errorf("error holds a raw %q: %q", raw, err.Error())
+		}
+	}
+	if !strings.Contains(err.Error(), `\u202e`) {
+		t.Errorf("error does not name the escaped path: %q", err.Error())
+	}
+}
+
+func TestBuild_RefusesBadMeta(t *testing.T) {
+	for name, a := range map[string][2]string{
+		"short commit": {"abc", testDate},
+		"bad date":     {testCommit, "2099-04-05"},
+	} {
+		if _, err := Build(filepath.Join("testdata", "cvelist"), a[0], a[1], io.Discard); !errors.Is(err, ErrFormat) {
+			t.Errorf("%s: Build = %v, want ErrFormat", name, err)
+		}
+	}
 }

@@ -14,14 +14,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // idPattern is a CVE ID. The sequence number is at most nine digits, so it
 // fits an int on every platform.
 var idPattern = regexp.MustCompile(`^CVE-([0-9]{4})-([0-9]{4,9})$`)
-
-// maxMetaBytes limits the commit and date text that Build writes.
-const maxMetaBytes = 128
 
 // ErrRecord means one cvelistV5 file is not a record that Build accepts.
 var ErrRecord = errors.New("cve: invalid cvelistV5 record")
@@ -133,8 +131,8 @@ type source struct {
 // in End.Unparsed and never repaired. A file or record over MaxRecordBytes,
 // or a stream over MaxBundleBytes, is an error and never truncated.
 func Build(cvelistRoot, commit, date string, w io.Writer) (End, error) {
-	if len(commit) > maxMetaBytes || len(date) > maxMetaBytes {
-		return End{}, fmt.Errorf("%w: commit or date is longer than %d bytes", ErrLimit, maxMetaBytes)
+	if err := checkMeta(commit, date); err != nil {
+		return End{}, err
 	}
 	srcs, unparsed, err := listSources(cvelistRoot)
 	if err != nil {
@@ -196,7 +194,7 @@ func listSources(root string) (srcs []source, unparsed int, err error) {
 		}
 		rel = filepath.ToSlash(rel)
 		if !d.Type().IsRegular() {
-			return fmt.Errorf("cve: %s is not a regular file", rel)
+			return fmt.Errorf("cve: %q is not a regular file", rel)
 		}
 		name := d.Name()
 		if !strings.HasPrefix(name, "CVE-") || !strings.HasSuffix(name, ".json") {
@@ -217,7 +215,7 @@ func listSources(root string) (srcs []source, unparsed int, err error) {
 		return nil
 	})
 	if err != nil {
-		return nil, 0, fmt.Errorf("cve: walk cves: %w", err)
+		return nil, 0, fmt.Errorf("cve: walk cves: %w", bareErr(err))
 	}
 	sort.Slice(srcs, func(i, j int) bool {
 		if srcs[i].year != srcs[j].year {
@@ -227,7 +225,7 @@ func listSources(root string) (srcs []source, unparsed int, err error) {
 	})
 	for i := 1; i < len(srcs); i++ {
 		if srcs[i].year == srcs[i-1].year && srcs[i].seq == srcs[i-1].seq {
-			return nil, 0, fmt.Errorf("cve: two files for one CVE ID: %s and %s", srcs[i-1].rel, srcs[i].rel)
+			return nil, 0, fmt.Errorf("cve: two files for one CVE ID: %q and %q", srcs[i-1].rel, srcs[i].rel)
 		}
 	}
 	return srcs, unparsed, nil
@@ -238,17 +236,17 @@ func listSources(root string) (srcs []source, unparsed int, err error) {
 func readSource(root string, s source) (Record, bool, error) {
 	f, err := os.Open(filepath.Join(root, filepath.FromSlash(s.rel))) //nolint:gosec // the path comes from the walk
 	if err != nil {
-		return Record{}, false, fmt.Errorf("cve: open %s: %w", s.rel, err)
+		return Record{}, false, fmt.Errorf("cve: open %q: %w", s.rel, bareErr(err))
 	}
 	defer f.Close() //nolint:errcheck // read only: a close error loses nothing
 	// Read one byte over the limit, so a file at the limit passes and a larger
 	// file is refused whatever its size claims.
 	data, err := io.ReadAll(io.LimitReader(f, MaxRecordBytes+1))
 	if err != nil {
-		return Record{}, false, fmt.Errorf("cve: read %s: %w", s.rel, err)
+		return Record{}, false, fmt.Errorf("cve: read %q: %w", s.rel, bareErr(err))
 	}
 	if len(data) > MaxRecordBytes {
-		return Record{}, false, fmt.Errorf("%w: %s is larger than %d bytes", ErrLimit, s.rel, MaxRecordBytes)
+		return Record{}, false, fmt.Errorf("%w: %q is larger than %d bytes", ErrLimit, s.rel, MaxRecordBytes)
 	}
 	rec, keep, err := parseCVERecord(data)
 	if err != nil {
@@ -264,6 +262,26 @@ func readSource(root string, s source) (Record, bool, error) {
 type lineWriter struct {
 	w     *bufio.Writer
 	total int64
+}
+
+// bareErr drops the path that an fs error carries. The path is quoted by the
+// caller, and a raw path could hold control bytes or a right-to-left override.
+func bareErr(err error) error {
+	if pe, ok := errors.AsType[*fs.PathError](err); ok {
+		return pe.Err
+	}
+	return err
+}
+
+// checkMeta applies the commit and date rules that Build writes and Each reads.
+func checkMeta(commit, date string) error {
+	if len(commit) != 40 || strings.Trim(commit, "0123456789abcdef") != "" {
+		return fmt.Errorf("%w: commit is not 40 lowercase hex characters", ErrFormat)
+	}
+	if _, err := time.Parse(time.RFC3339, date); err != nil || !strings.HasSuffix(date, "Z") {
+		return fmt.Errorf("%w: date is not RFC 3339 UTC", ErrFormat)
+	}
+	return nil
 }
 
 func (l *lineWriter) write(v any, what string) error {
