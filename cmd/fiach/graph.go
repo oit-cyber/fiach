@@ -70,7 +70,13 @@ func openGraph(g graphFlags) (*graph.Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return graph.Open(g.store, key, tenantOf(chain))
+	st, err := graph.Open(g.store, key, tenantOf(chain))
+	if errors.Is(err, graph.ErrWrongTenant) {
+		// A plain message: it names no customer, because the folder may hold
+		// the data of another one.
+		return nil, errors.New("the store folder belongs to another customer or key, or is not a Fiach store: use the store folder and key of this customer")
+	}
+	return st, err
 }
 
 func tenantOf(c trust.Chain) string { return c.Customer.CustomerID }

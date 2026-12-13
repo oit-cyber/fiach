@@ -30,7 +30,9 @@ type Store struct {
 
 // Open opens the encrypted store in dir, creating it if absent. The tenant is
 // the customer ID. The lock file is dir+".lock", so a second Open of the same
-// folder fails with actionlog.ErrLocked.
+// folder fails with actionlog.ErrLocked. A folder belongs to one tenant and
+// one key: another tenant, or a folder with graph files and no marker, fails
+// with ErrWrongTenant (see tenant.go).
 func Open(dir string, key [32]byte, tenant string) (*Store, error) {
 	if tenant == "" {
 		return nil, errors.New("graph: tenant (customer ID) is empty")
@@ -45,6 +47,11 @@ func Open(dir string, key [32]byte, tenant string) (*Store, error) {
 	unlock, err := actionlog.Lock(dir)
 	if err != nil {
 		return nil, err
+	}
+	// The marker check runs under the lock and before graphdb opens the folder
+	// for writing, so a refused open changes nothing on disk.
+	if err := checkTenantMarker(dir, key, tenant); err != nil {
+		return nil, errors.Join(err, unlock())
 	}
 	gs, err := openStorage(storage.StorageConfig{
 		DataDir:            dir,

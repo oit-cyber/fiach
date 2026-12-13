@@ -134,9 +134,11 @@ func TestOpen_WrongKeyRefused(t *testing.T) {
 				mustClose(t, s2)
 				t.Fatal("wrong key accepted")
 			}
-			// graphdb refuses by its own key check, so no Meta key-check node is needed.
-			if !errors.Is(err, storage.ErrEncryptionKeyMismatch) {
-				t.Fatalf("error = %v, want ErrEncryptionKeyMismatch", err)
+			// The tenant marker binds the key (it is an HMAC under the key), so a
+			// wrong key is refused before graphdb opens. graphdb's own key
+			// check stays as a second guard that this path no longer reaches.
+			if !errors.Is(err, ErrWrongTenant) {
+				t.Fatalf("error = %v, want ErrWrongTenant", err)
 			}
 			// The refusal must release the lock and must not harm the data.
 			s = mustOpen(t, dir, testKey(1), "cust-a")

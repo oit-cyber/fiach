@@ -287,10 +287,91 @@ func TestGraphLoad_TenantIsCustomerID(t *testing.T) {
 	if n := hostsOf("acme-water"); n == 0 {
 		t.Error("the customer_id tenant holds no hosts")
 	}
-	// Positive control: another tenant of the same store sees nothing, so the
-	// count above came from the tenant and not from the store.
+	// Positive control: a fresh store of another tenant sees nothing, so the
+	// count above came from the tenant. A second tenant on this store is
+	// refused (TestGraphLoad_RefusesAnotherCustomersStore).
+	e.store = filepath.Join(filepath.Dir(e.store), "other-graph")
 	if n := hostsOf("other-water"); n != 0 {
 		t.Errorf("another tenant sees %d hosts", n)
+	}
+}
+
+// folderDigest hashes the names, modes and bytes of every file under dir.
+func folderDigest(t *testing.T, dir string) string {
+	t.Helper()
+	h := sha256.New()
+	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(h, "%s %v %d\n", p, info.Mode(), info.Size()); err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		b, err := os.ReadFile(p) //nolint:gosec // G304: a path under the test folder.
+		h.Write(b)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// otherCustomer makes a second environment: a valid chain for "other-water".
+func otherCustomer(t *testing.T) graphEnv {
+	t.Helper()
+	e := newGraphEnv(t)
+	for _, p := range []string{e.ob.path("custodian.key"), e.people + ".sig", e.customer + ".sig"} {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	pub := e.ob.custodian(t)
+	if err := os.Remove(e.customer); err != nil {
+		t.Fatal(err)
+	}
+	obRun(t, "customer", "make", "-id", "other-water", "-name", "Other Water", "-custodian-key", pub, "-out", e.customer)
+	e.ob.signRecord(t, e.ob.releasePrv)
+	obRun(t, "people", "sign", "-people", e.people, "-customer", e.customer, "-key", e.ob.path("custodian.key"))
+	return e
+}
+
+func TestGraphLoad_RefusesAnotherCustomersStore(t *testing.T) {
+	a := newGraphEnv(t)
+	if code, _, stderr := runCLI(a.loadArgs()); code != exitClean {
+		t.Fatalf("load as acme-water: exit %d, %s", code, stderr)
+	}
+	b := otherCustomer(t)
+	// Positive control: the chain of the other customer is valid. It loads
+	// into a store folder of its own.
+	if code, _, stderr := runCLI(b.loadArgs()); code != exitClean {
+		t.Fatalf("control: other-water into its own store: exit %d, %s", code, stderr)
+	}
+	// The store folder and the key of customer A, with the chain of customer B.
+	b.store, b.storeKey = a.store, a.storeKey
+	before := folderDigest(t, a.store)
+	for name, args := range map[string][]string{"load": b.loadArgs(), "paths": b.pathsArgs("reach-ot")} {
+		code, _, stderr := runCLI(args)
+		if code != exitError || !strings.Contains(stderr, "use the store folder and key of this customer") {
+			t.Fatalf("%s: exit %d, stderr %q", name, code, stderr)
+		}
+		if strings.Contains(stderr, "other-water") || strings.Contains(stderr, "acme-water") {
+			t.Errorf("%s: the message names a customer: %q", name, stderr)
+		}
+	}
+	if after := folderDigest(t, a.store); after != before {
+		t.Error("a refused run changed the store folder")
+	}
+	// Positive control: customer A still opens the folder.
+	if code, _, stderr := runCLI(a.pathsArgs("reach-ot")); code != exitClean {
+		t.Fatalf("control: customer A paths: exit %d, %s", code, stderr)
 	}
 }
 
