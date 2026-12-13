@@ -87,8 +87,95 @@ func TestStore_Collector_RefusesBadHash(t *testing.T) {
 			t.Errorf("Collector(%q): err = %v, want ErrInvalidHash", in, err)
 			continue
 		}
-		if len(in) > 1 && strings.Contains(err.Error(), in) { // "a" occurs in any English text
-			t.Errorf("Collector(%q): error text holds the input: %v", in, err)
+		if want := ErrInvalidHash.Error() + ": input hash"; err.Error() != want {
+			t.Errorf("Collector(%q): error text = %q, want %q", in, err.Error(), want)
 		}
+	}
+}
+
+// hostileMarker stands in for bytes an attacker picks. It is 63 characters,
+// so it is not a hash and every hash check refuses it. hostileHex is the
+// same marker padded to 64 hex characters: a valid hash that is not recorded.
+const (
+	hostileMarker = "deadbeef" + "0000000000000000000000000000000000000000000000000000000"
+	hostileHex    = "deadbeef" + "00000000000000000000000000000000000000000000000000000000"
+)
+
+// Each hash error names the rule and the field. It never echoes the value.
+func TestHashErrors_OmitInputBytes(t *testing.T) {
+	s := newStore(t, 1<<20)
+	cases := []struct {
+		name string
+		call func(v string) error
+		want string
+	}{
+		{"OpenInput", func(v string) error { _, err := s.OpenInput(v); return err }, ErrInvalidHash.Error() + ": input hash"},
+		{"Collector", func(v string) error { _, err := s.Collector(v); return err }, ErrInvalidHash.Error() + ": input hash"},
+		{"Put", func(v string) error { _, err := s.Put(strings.NewReader("x"), v); return err }, ErrInvalidHash.Error() + ": collector hash"},
+	}
+	for _, tc := range cases {
+		for _, v := range []string{"a", "", hostileMarker} {
+			err := tc.call(v)
+			if !errors.Is(err, ErrInvalidHash) {
+				t.Errorf("%s(%q): err = %v, want ErrInvalidHash", tc.name, v, err)
+				continue
+			}
+			if err.Error() != tc.want {
+				t.Errorf("%s(%q): error text = %q, want %q", tc.name, v, err.Error(), tc.want)
+			}
+			if strings.Contains(err.Error(), "deadbeef") {
+				t.Errorf("%s(%q): error text holds the marker: %v", tc.name, v, err)
+			}
+		}
+	}
+}
+
+// Read checks the reference before it reads any bytes. Its errors must not
+// echo the hash fields of the reference.
+func TestRead_ErrorsOmitReferenceBytes(t *testing.T) {
+	s := newStore(t, 1<<20)
+	in, err := s.Put(strings.NewReader("zip bytes"), collector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := strings.Repeat("ab", 32)
+
+	badHash := Ref{InputSHA256: hostileMarker, CollectorSHA256: collector, RecordSHA256: valid, Length: 1}
+	_, err = s.Read(badHash)
+	if want := ErrInvalidRef.Error() + ": " + ErrInvalidHash.Error() + ": hash"; err == nil || err.Error() != want {
+		t.Errorf("bad hash: error text = %v, want %q", err, want)
+	}
+
+	// Positive control: the same reference with a valid hash fails on the
+	// collector check, so the check below sees a real collector error.
+	wrongCollector := Ref{InputSHA256: in.SHA256, CollectorSHA256: hostileHex, RecordSHA256: valid, Length: 1}
+	_, err = s.Read(wrongCollector)
+	if !errors.Is(err, ErrCollectorMismatch) {
+		t.Fatalf("wrong collector: err = %v, want ErrCollectorMismatch", err)
+	}
+	if want := ErrCollectorMismatch.Error() + ": the stored collector record does not match"; err.Error() != want {
+		t.Errorf("wrong collector: error text = %q, want %q", err.Error(), want)
+	}
+	if strings.Contains(err.Error(), "deadbeef") {
+		t.Errorf("wrong collector: error text holds the marker: %v", err)
+	}
+}
+
+// A missing collector record is a missing input, not a corrupt one. The
+// control shows the same call succeeds while the record exists.
+func TestStore_Collector_NoRecord(t *testing.T) {
+	s := newStore(t, 1<<20)
+	in, err := s.Put(strings.NewReader("zip bytes"), collector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.Collector(in.SHA256); err != nil || got != collector {
+		t.Fatalf("control: Collector = %q, %v; want %q", got, err, collector)
+	}
+	if err := os.Remove(s.inputPath(in.SHA256) + ".collector"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Collector(in.SHA256); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("after delete: err = %v, want ErrNotFound", err)
 	}
 }
