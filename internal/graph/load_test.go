@@ -1913,6 +1913,29 @@ func TestView_PartsHoldCompleteCollectionsOnly(t *testing.T) {
 	}
 	keyA, keyB := Key(LabelCollection, refA.ZipSHA256), Key(LabelCollection, refB.ZipSHA256)
 	mallory := Key(LabelAccount, "CORP", "mallory", "S-1-5-21-1-2-3-1666") // the parts name an account by its key
+	// The EvidenceRef of the open collection names its zip and its records by
+	// SHA-256, and these are not the collection key. A record SHA-256 that the
+	// complete collection also holds is no secret, so it is left out.
+	secrets := []string{keyB, "tcp/4840", "openproc.exe", mallory, refB.ZipSHA256}
+	rawEdges := []*storage.Edge{e.edges(EdgeFlowsTo)[0], e.edges(EdgeRemoteLogon)[0]}
+	for _, raw := range rawEdges {
+		var parts map[string]*edgePart
+		if err := json.Unmarshal(raw.Properties[partsProp].Data, &parts); err != nil || parts[keyB] == nil || parts[keyA] == nil {
+			t.Fatalf("control: raw parts of %s: %v", raw.Type, err)
+		}
+		inA := map[string]bool{}
+		for _, r := range parts[keyA].Refs {
+			inA[r.RecordSHA256] = true
+		}
+		for _, r := range parts[keyB].Refs {
+			if !inA[r.RecordSHA256] {
+				secrets = append(secrets, r.RecordSHA256)
+			}
+		}
+	}
+	if len(secrets) < 6 {
+		t.Fatalf("control: the open collection gave no record SHA-256 (secrets %d)", len(secrets))
+	}
 
 	v := e.view()
 	ws, plc := e.node(LabelHost, "WS-ENG-1"), e.node(LabelHost, "PLC-1")
@@ -1944,7 +1967,7 @@ func TestView_PartsHoldCompleteCollectionsOnly(t *testing.T) {
 			all.WriteString(name)
 			all.Write(val.Data)
 		}
-		for _, secret := range []string{keyB, "tcp/4840", "openproc.exe", mallory} {
+		for _, secret := range secrets {
 			if strings.Contains(all.String(), secret) {
 				t.Errorf("the view of %s holds %q of the open collection", view.Type, secret)
 			}
@@ -1952,7 +1975,7 @@ func TestView_PartsHoldCompleteCollectionsOnly(t *testing.T) {
 	}
 	// Positive control: the raw edge holds the open parts, so the check can fail.
 	raw := string(e.edges(EdgeFlowsTo)[0].Properties[partsProp].Data) + string(e.edges(EdgeRemoteLogon)[0].Properties[partsProp].Data)
-	for _, secret := range []string{keyB, "tcp/4840", "openproc.exe", mallory} {
+	for _, secret := range secrets {
 		if !strings.Contains(raw, secret) {
 			t.Errorf("control: the raw parts do not hold %q", secret)
 		}
