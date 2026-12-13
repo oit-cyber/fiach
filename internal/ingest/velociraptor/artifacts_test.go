@@ -279,3 +279,40 @@ func TestArtifacts_NeverSetActionSwitches(t *testing.T) {
 		t.Errorf("the case set needs both verdicts: %d hit, %d ok", hits, oks)
 	}
 }
+
+// protoGaps returns the exact protocol maps that the Connections query lacks,
+// and a note when the query has another Proto column. Each source maps
+// "TCP" and "UDP" by equality and writes "" for any other value, so that
+// the parser rejects the row and never reads a guessed protocol.
+func protoGaps(text string) []string {
+	want := []string{
+		`if(condition=TypeString = "TCP", then="tcp", else=if(condition=TypeString = "UDP", then="udp", else="")) AS Proto`,
+		`if(condition=Type = "TCP", then="tcp", else=if(condition=Type = "UDP", then="udp", else="")) AS Proto`,
+	}
+	var gaps []string
+	for _, w := range want {
+		if !strings.Contains(text, w) {
+			gaps = append(gaps, w)
+		}
+	}
+	if n := strings.Count(text, " AS Proto"); n != len(want) {
+		gaps = append(gaps, "another Proto column")
+	}
+	return gaps
+}
+
+func TestConnectionsArtifact_MapsExactProtocols(t *testing.T) {
+	text := readFile(t, filepath.Join(artifactDir, "Custom.Fiach.Connections.yaml"))
+	if gaps := protoGaps(text); len(gaps) != 0 {
+		t.Fatalf("the Connections artifact lacks %q", gaps)
+	}
+	// Positive controls: a guess for another value, or a regex compare, fails.
+	for _, edit := range [][2]string{
+		{`then="udp", else="")) AS Proto`, `then="udp", else="tcp")) AS Proto`},
+		{`condition=Type = "TCP"`, `condition=Type =~ "^TCP$"`},
+	} {
+		if gaps := protoGaps(strings.Replace(text, edit[0], edit[1], 1)); len(gaps) == 0 {
+			t.Errorf("control: the edit %q passed", edit[1])
+		}
+	}
+}

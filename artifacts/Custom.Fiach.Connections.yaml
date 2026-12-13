@@ -16,8 +16,10 @@ description: |
 
   Every connection gives a row. A process that has no name, or that the
   collector cannot read, gives Process "" and the Pid as given (0 when the
-  source gives none). A Linux socket with State NONE is UDP in the source
-  and gives Proto "udp". Unix sockets have no IP address and give no row.
+  source gives none). Proto is "tcp" for the source type "TCP" and "udp"
+  for "UDP", by an exact compare. Any other type gives Proto "", and Fiach
+  rejects that row: the artifact never guesses a protocol. Unix sockets
+  have no IP address and give no row.
 
   The artifact reads only. It sets no switch that acts on a process.
 
@@ -36,7 +38,7 @@ sources:
       LET Owner(P) = get(item=Names, member=str(str=P))
 
       LET WindowsRows = SELECT
-          if(condition=TypeString =~ "^UDP$", then="udp", else="tcp") AS Proto,
+          if(condition=TypeString = "TCP", then="tcp", else=if(condition=TypeString = "UDP", then="udp", else="")) AS Proto,
           Laddr.IP AS LocalIP, int(int=Laddr.Port) AS LocalPort,
           Raddr.IP AS RemoteIP, int(int=Raddr.Port) AS RemotePort,
           Status AS State, int(int=Pid) AS Pid,
@@ -44,7 +46,7 @@ sources:
         FROM netstat()
 
       LET LinuxRows = SELECT
-          if(condition=Type =~ "^TCP$", then="tcp", else="udp") AS Proto,
+          if(condition=Type = "TCP", then="tcp", else=if(condition=Type = "UDP", then="udp", else="")) AS Proto,
           Laddr.IP AS LocalIP, int(int=Laddr.Port) AS LocalPort,
           Raddr.IP AS RemoteIP, int(int=Raddr.Port) AS RemotePort,
           Status AS State, int(int=Pid) AS Pid,
