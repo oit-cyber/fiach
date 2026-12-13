@@ -99,6 +99,9 @@ func runPlan(args []string, stdout, stderr io.Writer, now func() time.Time) (int
 	tmp := f.out + ".tmp"
 	for _, p := range []string{f.out, tmp} {
 		if _, err := os.Lstat(p); err == nil {
+			if p == tmp {
+				return exitError, fmt.Errorf("%q exists: an earlier run may have logged proposals for it; check the action log and remove this file by hand", p)
+			}
 			return exitError, fmt.Errorf("%q exists: choose a new -out file", p)
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return exitError, fmt.Errorf("check plan file: %w", err)
@@ -178,12 +181,13 @@ func publishPlan(out string, raw []byte, logPath string, key ed25519.PrivateKey,
 	if err := writeNew(tmp, raw); err != nil {
 		return err
 	}
-	before := logSeq(logPath, key)
+	before, beforeErr := logSeq(logPath, key)
 	if err := logProposals(logPath, key, s, at); err != nil {
-		logged := logSeq(logPath, key) - before
+		after, afterErr := logSeq(logPath, key)
+		count := loggedCount(before, after, errors.Join(beforeErr, afterErr), len(s.Body.Items))
 		return errors.Join(
-			fmt.Errorf("proposals not fully logged (%d of %d); no plan written: %w", logged, len(s.Body.Items), err),
-			os.Remove(tmp))
+			fmt.Errorf("proposals not fully logged (%s); no plan written: %w", count, err),
+			beforeErr, afterErr, os.Remove(tmp))
 	}
 	if err := os.Rename(tmp, out); err != nil {
 		return errors.Join(fmt.Errorf("publish plan: %w", err), os.Remove(tmp))
@@ -195,19 +199,33 @@ func publishPlan(out string, raw []byte, logPath string, key ed25519.PrivateKey,
 	return errors.Join(d.Sync(), d.Close())
 }
 
-// logSeq is the number of entries that the log holds, or 0 when it cannot be
-// read. It only counts: Open is the check.
-func logSeq(path string, key ed25519.PrivateKey) uint64 {
+// logSeq is the number of entries that the log holds. Head.Seq is that
+// number: the sequence starts at 1 and has no gaps, and Verify checks both.
+// A log file that does not exist yet holds 0 entries. It only counts: Open is
+// the check.
+func logSeq(path string, key ed25519.PrivateKey) (_ uint64, err error) {
 	f, err := os.Open(path) //nolint:gosec // G304: the operator's log path.
-	if err != nil {
-		return 0
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
 	}
-	defer f.Close() //nolint:errcheck // read-only file
+	if err != nil {
+		return 0, fmt.Errorf("count log entries: %w", err)
+	}
+	defer func() { err = errors.Join(err, f.Close()) }()
 	h, err := actionlog.Verify(f, ed25519.PublicKey(key[ed25519.SeedSize:]), actionlog.VerifyOptions{})
 	if err != nil {
-		return 0
+		return 0, fmt.Errorf("count log entries: %w", err)
 	}
-	return h.Seq
+	return h.Seq, nil
+}
+
+// loggedCount words how many of total proposals reached the log. It says
+// "count unknown" when a read failed or the log shrank, never a wrong number.
+func loggedCount(before, after uint64, readErr error, total int) string {
+	if readErr != nil || after < before {
+		return "count unknown"
+	}
+	return fmt.Sprintf("%d of %d", after-before, total)
 }
 
 func logProposals(path string, key ed25519.PrivateKey, s plan.Signed, at time.Time) (err error) {

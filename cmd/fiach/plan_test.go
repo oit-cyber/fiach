@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -299,6 +300,7 @@ func TestPlan_NoItemsExitsClean(t *testing.T) {
 // A log that cannot be written must leave no plan file: the plan is
 // published only after its proposals are logged.
 func TestPlan_LogFailureLeavesNoPlan(t *testing.T) {
+	skipIfRoot(t)
 	e := newPlanEnv(t)
 	if err := os.WriteFile(e.actionLog, nil, 0o400); err != nil {
 		t.Fatal(err)
@@ -319,7 +321,7 @@ func TestPlan_RefusesExistingTmp(t *testing.T) {
 	if err := os.WriteFile(e.out+".tmp", []byte("kept"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if code, _, stderr := runCLI(e.args()); code != exitError || !strings.Contains(stderr, "exists") {
+	if code, _, stderr := runCLI(e.args()); code != exitError || !strings.Contains(stderr, "remove this file by hand") {
 		t.Fatalf("exit %d, stderr %s", code, stderr)
 	}
 	if string(readFile(t, e.out+".tmp")) != "kept" {
@@ -369,5 +371,54 @@ func TestKeygen_RefusedRowWritesNoKey(t *testing.T) {
 	}
 	if _, err := os.Lstat(k); err == nil {
 		t.Fatal("a key file was written")
+	}
+}
+
+func skipIfRoot(t *testing.T) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores mode 0400, so the log write would not fail")
+	}
+}
+
+// The log already holds entries from an earlier plan. A read-only log then
+// fails to open: the count is 0 of 2, not an underflow.
+func TestPlan_LogFailureWithEarlierEntries(t *testing.T) {
+	skipIfRoot(t)
+	e := newPlanEnv(t)
+	first := e.args()
+	if code, _, stderr := runCLI(first); code != exitAttention {
+		t.Fatalf("first plan: exit %d, %s", code, stderr)
+	}
+	if err := os.Chmod(e.actionLog, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	second := e.args()
+	second[len(second)-1] = filepath.Join(e.dir, "plan2.json")
+	code, _, stderr := runCLI(second)
+	if code != exitError || !strings.Contains(stderr, "(0 of 2); no plan written") {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	if _, err := os.Lstat(second[len(second)-1]); err == nil {
+		t.Fatal("a plan was written")
+	}
+}
+
+func TestLoggedCount(t *testing.T) {
+	cases := []struct {
+		name          string
+		before, after uint64
+		err           error
+		want          string
+	}{
+		{"some", 3, 4, nil, "1 of 2"},
+		{"none", 3, 3, nil, "0 of 2"},
+		{"log shrank", 3, 1, nil, "count unknown"},
+		{"read error", 3, 5, errors.New("read"), "count unknown"},
+	}
+	for _, c := range cases {
+		if got := loggedCount(c.before, c.after, c.err, 2); got != c.want {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
 	}
 }
