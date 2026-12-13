@@ -105,14 +105,9 @@ func (w *edgeWriter) write(id edgeID, es *edgeSpec, from, to uint64) error {
 			}
 		}
 		maps.Copy(parts, es.parts)
-		// The readable properties cover every part, open or not. A query
-		// reads them through visibleEdges, which derives them again from the
-		// complete collections.
-		derived, err := deriveProps(parts, func(string) bool { return true })
-		if err != nil {
-			return err
-		}
-		maps.Copy(props, derived)
+		// The edge stores the parts and nothing derived from them: a derived
+		// value would cover open collections too. A reader derives the view
+		// from the complete collections only (see visibleView).
 		if props[partsProp], err = listValue(parts); err != nil {
 			return err
 		}
@@ -126,7 +121,7 @@ func (w *edgeWriter) write(id edgeID, es *edgeSpec, from, to uint64) error {
 }
 
 // write follows the import mode of hunter-killer.md: collections open, the
-// data, the host coverage, then collections complete.
+// data, then each collection complete with its coverage.
 func (s *Store) write(p *plan) error {
 	ids := map[nodeID]uint64{}
 	for _, cp := range p.collections {
@@ -162,13 +157,12 @@ func (s *Store) write(p *plan) error {
 			return err
 		}
 	}
+	// One write per Collection sets the coverage and the status together, so
+	// no reader sees coverage on an open Collection or a complete one without.
 	for _, cp := range p.collections {
-		if _, err := s.upsertNode(cp.host.label, cp.host.key, cp.hostProps); err != nil {
-			return err
-		}
-	}
-	for _, cp := range p.collections {
-		if _, err := s.upsertNode(LabelCollection, cp.key, map[string]storage.Value{"status": storage.StringValue(statusComplete)}); err != nil {
+		props := maps.Clone(cp.coverage)
+		props["status"] = storage.StringValue(statusComplete)
+		if _, err := s.upsertNode(LabelCollection, cp.key, props); err != nil {
 			return err
 		}
 	}

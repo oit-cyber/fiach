@@ -78,9 +78,10 @@ type LoadSummary struct {
 // into the store. It reads and checks everything first, including the whole
 // CVE bundle, and writes nothing if any of that fails. The writes then follow
 // hunter-killer.md: each Collection node is written open, then the data, then
-// the host coverage, then each Collection is set complete. A query ignores
-// the data of a collection that is still open (see visibleEdges), so a load
-// that stops half-way leaves nothing for a query, and a rerun finishes it.
+// each Collection is set complete in one write that also stores its coverage
+// and finding IDs. A query ignores the data of a collection that is still open
+// (see VisibleOutgoing and CoverageOf), so a load that stops half-way leaves
+// nothing for a query, and a rerun finishes it.
 func (s *Store) Load(in LoadInput) (LoadSummary, error) {
 	if err := in.check(); err != nil {
 		return LoadSummary{}, err
@@ -116,7 +117,7 @@ func (in LoadInput) check() error {
 	return nil
 }
 
-// sortedKeys is slices.Sorted over the keys of a map whose key type sorts.
+// sortedNodeIDs returns the keys of m in nodeID order.
 func sortedNodeIDs[V any](m map[nodeID]V) []nodeID {
 	ids := make([]nodeID, 0, len(m))
 	for id := range m {

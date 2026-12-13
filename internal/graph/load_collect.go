@@ -208,15 +208,13 @@ func (l *loader) addCollection(i int, ref CollectionRef) error {
 			"created_at": storage.TimestampValue(c.CreatedAt),
 		},
 		host: st.host,
-		hostProps: map[string]storage.Value{
-			"collected":       storage.BoolValue(true),
+		coverage: map[string]storage.Value{
 			"verified":        storage.BoolValue(verified),
 			"complete":        storage.BoolValue(cov.Complete),
 			"has_connections": storage.BoolValue(cov.Connections),
 			"has_logons":      storage.BoolValue(cov.Logons),
 			"has_software":    storage.BoolValue(cov.Software),
 			"gaps":            mustList(gaps),
-			"has_finding":     storage.BoolValue(len(findingIDs) > 0),
 			"finding_ids":     mustList(findingIDs),
 		},
 	})

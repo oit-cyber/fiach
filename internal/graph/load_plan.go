@@ -38,10 +38,13 @@ type edgeSpec struct {
 
 // collectionPlan is what the write step needs for one Collection node.
 type collectionPlan struct {
-	key       string
-	props     map[string]storage.Value // without status and seq
-	host      nodeID
-	hostProps map[string]storage.Value // coverage, written just before complete
+	key   string
+	props map[string]storage.Value // without status and seq
+	host  nodeID
+	// coverage and findings of this collection. They are written in the same
+	// write that sets status complete, so they exist only on a complete
+	// Collection.
+	coverage map[string]storage.Value
 }
 
 // plan is everything that one load writes. Building it touches the store

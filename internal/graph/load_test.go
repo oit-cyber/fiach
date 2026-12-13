@@ -241,6 +241,25 @@ func (e *loadEnv) endpoints(edge *storage.Edge) (from, to *storage.Node) {
 	return from, to
 }
 
+// coverage returns what the complete collections say about an inventory host.
+func (e *loadEnv) coverage(assetID string) HostCoverageView {
+	e.t.Helper()
+	n := e.node(LabelHost, assetID)
+	if n == nil {
+		e.t.Fatalf("no Host for %s", assetID)
+	}
+	return e.coverageOf(n)
+}
+
+func (e *loadEnv) coverageOf(n *storage.Node) HostCoverageView {
+	e.t.Helper()
+	cov, err := e.s.CoverageOf(n.ID)
+	if err != nil {
+		e.t.Fatalf("CoverageOf: %v", err)
+	}
+	return cov
+}
+
 func str(p map[string]storage.Value, name string) string {
 	v, ok := p[name]
 	if !ok {
@@ -455,8 +474,8 @@ func TestLoad_UnverifiedHostIsOT(t *testing.T) {
 	if h == nil {
 		t.Fatal("no Host for the unverified collection")
 	}
-	if v, ok := flag(h.Properties, "verified"); !ok || v {
-		t.Errorf("verified = %v (present %v), want false", v, ok)
+	if cov := e.coverageOf(h); !cov.Collected || cov.Verified {
+		t.Errorf("unverified host coverage = %+v, want collected and not verified", cov)
 	}
 	if str(h.Properties, "class") != "OT" {
 		t.Errorf("class = %q, want OT", str(h.Properties, "class"))
@@ -465,11 +484,7 @@ func TestLoad_UnverifiedHostIsOT(t *testing.T) {
 		t.Errorf("coverage = %+v", sum.Coverage)
 	}
 	// The contradicted asset keeps no collected data: its Host is the inventory one.
-	inv := e.node(LabelHost, "WS-ENG-1")
-	if inv == nil {
-		t.Fatal("inventory Host WS-ENG-1 missing")
-	}
-	if _, present := flag(inv.Properties, "verified"); present {
+	if cov := e.coverage("WS-ENG-1"); cov.Collected {
 		t.Error("the inventory Host took coverage from a zip that the inventory contradicts")
 	}
 
@@ -477,8 +492,8 @@ func TestLoad_UnverifiedHostIsOT(t *testing.T) {
 	e2 := newLoadEnv(t)
 	e2.loadBase(nil)
 	good := e2.node(LabelHost, "WS-ENG-1")
-	if v, _ := flag(good.Properties, "verified"); !v || str(good.Properties, "class") != "IT" {
-		t.Errorf("control: verified=%v class=%q, want true IT", v, str(good.Properties, "class"))
+	if cov := e2.coverage("WS-ENG-1"); !cov.Verified || str(good.Properties, "class") != "IT" {
+		t.Errorf("control: verified=%v class=%q, want true IT", cov.Verified, str(good.Properties, "class"))
 	}
 }
 
@@ -656,20 +671,151 @@ func TestLoad_BundleErrorWritesNothing(t *testing.T) {
 func TestLoad_FindingsMarkHost(t *testing.T) {
 	e := newLoadEnv(t)
 	e.loadBase(func(r map[string]string) { r[artifactYaraHits] = fixtureRows(t, "yarahits") })
-	h := e.node(LabelHost, "WS-ENG-1")
-	if v, ok := flag(h.Properties, "has_finding"); !ok || !v {
-		t.Errorf("has_finding = %v (present %v), want true", v, ok)
+	cov := e.coverage("WS-ENG-1")
+	if len(cov.FindingIDs) != 1 || len(cov.FindingIDs[0]) != 64 {
+		t.Errorf("finding IDs = %v", cov.FindingIDs)
 	}
-	if ids := listOf[string](t, h.Properties, "finding_ids"); len(ids) != 1 || len(ids[0]) != 64 {
-		t.Errorf("finding_ids = %v", ids)
+	// Host nodes hold no coverage and no finding flags: a later collection
+	// would overwrite them.
+	h := e.node(LabelHost, "WS-ENG-1")
+	for _, name := range []string{"has_finding", "finding_ids", "complete", "verified", "has_connections", "gaps", "collected"} {
+		if _, ok := h.Properties[name]; ok {
+			t.Errorf("Host holds %q", name)
+		}
+	}
+	// Positive control: the Collection node holds them.
+	coll := e.nodes(LabelCollection)[0]
+	if ids := listOf[string](t, coll.Properties, "finding_ids"); len(ids) != 1 {
+		t.Errorf("Collection finding_ids = %v", ids)
 	}
 
-	// Positive control: a collection with no hits sets has_finding false.
+	// Positive control: a collection with no hits has no finding.
 	e2 := newLoadEnv(t)
 	e2.loadBase(nil)
-	h2 := e2.node(LabelHost, "WS-ENG-1")
-	if v, ok := flag(h2.Properties, "has_finding"); !ok || v {
-		t.Errorf("control: has_finding = %v (present %v), want false", v, ok)
+	if cov := e2.coverage("WS-ENG-1"); !cov.Collected || len(cov.FindingIDs) != 0 {
+		t.Errorf("control: coverage = %+v, want collected with no finding", cov)
+	}
+}
+
+// loadTwo loads two verified zips for WS-ENG-1: A with a YARA hit and B with
+// no YaraHits artifact, in two loads.
+func loadTwoCollections(t *testing.T) *loadEnv {
+	t.Helper()
+	e := newLoadEnv(t)
+	withHit := baseRows(t)
+	withHit[artifactYaraHits] = fixtureRows(t, "yarahits")
+	noYara := baseRows(t)
+	delete(noYara, artifactYaraHits)
+	e.load(e.ref(buildZip(t, wsEng1, withHit), "WS-ENG-1"))
+	e.load(e.ref(buildZip(t, wsEng1, noYara), "WS-ENG-1"))
+	return e
+}
+
+func TestLoad_TwoCollectionsOneHost(t *testing.T) {
+	e := loadTwoCollections(t)
+	cov := e.coverage("WS-ENG-1")
+	if len(cov.FindingIDs) != 1 {
+		t.Errorf("finding IDs = %v, want the finding of collection A to survive collection B", cov.FindingIDs)
+	}
+	if len(cov.Collections) != 2 {
+		t.Fatalf("collections = %d, want 2", len(cov.Collections))
+	}
+	gapsByKey := map[string][]string{}
+	for _, c := range cov.Collections {
+		gapsByKey[c.CollectionKey] = c.Gaps
+	}
+	gapped := 0
+	for _, g := range gapsByKey {
+		if len(g) > 0 {
+			gapped++
+		}
+	}
+	if gapped != 1 {
+		t.Errorf("collections with gaps = %d, want 1 (B has no YaraHits artifact): %v", gapped, gapsByKey)
+	}
+	if !cov.Connections || !cov.Logons || !cov.Software || !cov.Complete {
+		t.Errorf("coverage = %+v, want the OR of the collections", cov)
+	}
+}
+
+func TestLoad_StopBeforeCompleteReadsAsNotCollected(t *testing.T) {
+	injected := errors.New("injected after the data writes")
+	rows := func(t *testing.T) map[string]string {
+		r := baseRows(t)
+		r[artifactYaraHits] = fixtureRows(t, "yarahits")
+		return r
+	}
+	t.Run("first load stops", func(t *testing.T) {
+		e := newLoadEnv(t)
+		ref := e.ref(buildZip(t, wsEng1, rows(t)), "WS-ENG-1")
+		e.s.afterData = func() error { return injected }
+		if _, err := e.s.Load(e.input(ref)); !errors.Is(err, injected) {
+			t.Fatalf("Load error = %v", err)
+		}
+		if cov := e.coverage("WS-ENG-1"); cov.Collected || len(cov.FindingIDs) != 0 || len(cov.Collections) != 0 {
+			t.Errorf("coverage = %+v, want not collected", cov)
+		}
+		// Positive control: the same load without the stop reads as collected.
+		e.s.afterData = nil
+		e.load(ref)
+		if cov := e.coverage("WS-ENG-1"); !cov.Collected || len(cov.FindingIDs) != 1 {
+			t.Errorf("control: coverage = %+v", cov)
+		}
+	})
+	t.Run("rerun of a complete zip stops", func(t *testing.T) {
+		e := newLoadEnv(t)
+		ref := e.ref(buildZip(t, wsEng1, rows(t)), "WS-ENG-1")
+		e.load(ref)
+		if cov := e.coverage("WS-ENG-1"); !cov.Collected || !cov.Complete {
+			t.Fatalf("control: coverage = %+v, want collected and complete", cov)
+		}
+		e.s.afterData = func() error { return injected }
+		if _, err := e.s.Load(e.input(ref)); !errors.Is(err, injected) {
+			t.Fatalf("Load error = %v", err)
+		}
+		if cov := e.coverage("WS-ENG-1"); cov.Collected || cov.Complete || len(cov.FindingIDs) != 0 {
+			t.Errorf("coverage = %+v, want not collected: the old coverage must not outlive the open collection", cov)
+		}
+	})
+}
+
+func TestLoad_RawEdgeCarriesPartsOnly(t *testing.T) {
+	e := newLoadEnv(t)
+	e.loadBase(nil)
+	raw := e.edges(EdgeFlowsTo)
+	if len(raw) != 1 {
+		t.Fatalf("FLOWS_TO edges = %d", len(raw))
+	}
+	if _, ok := raw[0].Properties[partsProp]; !ok {
+		t.Error("raw edge has no parts")
+	}
+	for _, name := range []string{"services", "service_stats", "refs", "ref_count", "accounts", "logon_stats"} {
+		if _, ok := raw[0].Properties[name]; ok {
+			t.Errorf("raw edge stores %q: it would show data of an open collection", name)
+		}
+	}
+	// Positive control: the visible view derives them.
+	if got := e.visible(EdgeFlowsTo)[0]; len(listOf[string](t, got.Properties, "services")) != 1 {
+		t.Error("control: the visible view has no services")
+	}
+}
+
+func TestLoad_TwoCollectionsOnOneEdge(t *testing.T) {
+	e := newLoadEnv(t)
+	a := baseRows(t)
+	b := baseRows(t)
+	b[artifactSoftware] = "" // another zip, same connection row
+	e.load(e.ref(buildZip(t, wsEng1, a), "WS-ENG-1"), e.ref(buildZip(t, wsEng1, b), "WS-ENG-1"))
+	flows := e.visible(EdgeFlowsTo)
+	if len(flows) != 1 {
+		t.Fatalf("FLOWS_TO edges = %d, want 1", len(flows))
+	}
+	if n := intProp(t, flows[0].Properties, "ref_count"); n != 2 {
+		t.Errorf("ref_count = %d, want 2 (one row from each collection)", n)
+	}
+	var parts map[string]any
+	if err := json.Unmarshal(e.edges(EdgeFlowsTo)[0].Properties[partsProp].Data, &parts); err != nil || len(parts) != 2 {
+		t.Errorf("parts = %d (err %v), want 2", len(parts), err)
 	}
 }
 
@@ -704,9 +850,36 @@ func TestLoad_RerunSameZipKeepsCounts(t *testing.T) {
 	}
 }
 
+// reachable walks the visible FLOWS_TO and REMOTE_LOGON edges from a node
+// and returns the node IDs that it reaches, as Task 11 does.
+func (e *loadEnv) reachable(start uint64) map[uint64]bool {
+	e.t.Helper()
+	seen := map[uint64]bool{start: true}
+	queue := []uint64{start}
+	for len(queue) > 0 {
+		id := queue[0]
+		queue = queue[1:]
+		out, err := e.s.VisibleOutgoing(id, EdgeFlowsTo, EdgeRemoteLogon)
+		if err != nil {
+			e.t.Fatalf("VisibleOutgoing: %v", err)
+		}
+		for _, ed := range out {
+			if !seen[ed.ToNodeID] {
+				seen[ed.ToNodeID] = true
+				queue = append(queue, ed.ToNodeID)
+			}
+		}
+	}
+	return seen
+}
+
 func TestLoad_OpenCollectionIsIgnored(t *testing.T) {
 	e := newLoadEnv(t)
-	ref := e.ref(buildZip(t, wsEng1, baseRows(t)), "WS-ENG-1")
+	rows := baseRows(t)
+	// A peer that no inventory row or zone prefix holds: only this
+	// collection's flow leads to it.
+	rows[artifactConnections] += `{"Proto":"tcp","LocalIP":"192.0.2.10","LocalPort":49200,"RemoteIP":"2001:db8::99","RemotePort":443,"State":"ESTABLISHED","Pid":1,"Process":"a.exe"}` + "\n"
+	ref := e.ref(buildZip(t, wsEng1, rows), "WS-ENG-1")
 	injected := errors.New("injected after the data writes")
 	e.s.afterData = func() error { return injected }
 	if _, err := e.s.Load(e.input(ref)); !errors.Is(err, injected) {
@@ -722,6 +895,17 @@ func TestLoad_OpenCollectionIsIgnored(t *testing.T) {
 	if n := len(e.visible(EdgeFlowsTo)); n != 0 {
 		t.Errorf("visible FLOWS_TO edges = %d, want 0 from an open collection", n)
 	}
+	ws := e.node(LabelHost, "WS-ENG-1")
+	peer := e.node(LabelHost, "unknown", "2001:db8::99")
+	if peer == nil {
+		t.Fatal("control: the data writes did not write the peer Host")
+	}
+	if got := e.reachable(ws.ID); got[peer.ID] || len(got) != 1 {
+		t.Errorf("reachable from WS-ENG-1 = %v, want only itself: the peer Host of an open collection is not reachable", got)
+	}
+	if cov := e.coverageOf(ws); cov.Collected || cov.Connections {
+		t.Errorf("coverage of an open collection counted: %+v", cov)
+	}
 
 	e.s.afterData = nil
 	e.load(ref)
@@ -729,8 +913,11 @@ func TestLoad_OpenCollectionIsIgnored(t *testing.T) {
 	if len(coll) != 1 || str(coll[0].Properties, "status") != "complete" {
 		t.Fatalf("Collection nodes after the rerun = %v, want one complete", coll)
 	}
-	if n := len(e.visible(EdgeFlowsTo)); n != 1 {
-		t.Errorf("visible FLOWS_TO edges after the rerun = %d, want 1", n)
+	if n := len(e.visible(EdgeFlowsTo)); n != 2 {
+		t.Errorf("visible FLOWS_TO edges after the rerun = %d, want 2", n)
+	}
+	if got := e.reachable(ws.ID); !got[peer.ID] {
+		t.Errorf("control: after the rerun the peer is not reachable: %v", got)
 	}
 }
 
@@ -815,7 +1002,7 @@ func TestLoad_HostileNamesStoredByteExact(t *testing.T) {
 	}
 }
 
-func TestLoad_CoverageStoredOnHost(t *testing.T) {
+func TestLoad_CoverageStoredOnCollection(t *testing.T) {
 	t.Run("empty connections with an end row", func(t *testing.T) {
 		e := newLoadEnv(t)
 		sum := e.loadBase(func(r map[string]string) { r[artifactConnections] = "" })
@@ -823,12 +1010,15 @@ func TestLoad_CoverageStoredOnHost(t *testing.T) {
 		if !c.Verified || !c.Complete || c.Connections || !c.Logons || !c.Software || len(c.Gaps) != 0 {
 			t.Errorf("coverage = %+v", c)
 		}
-		h := e.node(LabelHost, "WS-ENG-1")
-		if v, ok := flag(h.Properties, "has_connections"); !ok || v {
+		coll := e.nodes(LabelCollection)[0]
+		if v, ok := flag(coll.Properties, "has_connections"); !ok || v {
 			t.Errorf("has_connections = %v (present %v), want false", v, ok)
 		}
-		if v, _ := flag(h.Properties, "complete"); !v {
+		if v, _ := flag(coll.Properties, "complete"); !v {
 			t.Error("complete = false, want true")
+		}
+		if cov := e.coverage("WS-ENG-1"); cov.Connections || !cov.Complete {
+			t.Errorf("host coverage = %+v", cov)
 		}
 	})
 	t.Run("missing connections artifact", func(t *testing.T) {
@@ -838,9 +1028,9 @@ func TestLoad_CoverageStoredOnHost(t *testing.T) {
 		if c.Complete || c.Connections || len(c.Gaps) == 0 {
 			t.Errorf("coverage = %+v, want incomplete with a gap", c)
 		}
-		h := e.node(LabelHost, "WS-ENG-1")
-		if gaps := listOf[string](t, h.Properties, "gaps"); len(gaps) == 0 {
-			t.Error("the Host stores no gaps")
+		cov := e.coverage("WS-ENG-1")
+		if len(cov.Collections) != 1 || len(cov.Collections[0].Gaps) == 0 {
+			t.Errorf("the host view keeps no gaps with the collection key: %+v", cov)
 		}
 	})
 	t.Run("rejected rows make the host incomplete", func(t *testing.T) {

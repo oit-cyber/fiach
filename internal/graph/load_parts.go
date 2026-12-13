@@ -24,9 +24,6 @@ const (
 	maxProcesses = 16
 )
 
-// derivedProps are the edge properties that deriveProps writes.
-var derivedProps = []string{"services", "service_stats", "accounts", "logon_stats", "refs", "ref_count"}
-
 // serviceStat is what one collection saw for one proto/port on a FLOWS_TO edge.
 type serviceStat struct {
 	Count     int       `json:"count"`
@@ -125,6 +122,15 @@ func listValue(v any) (storage.Value, error) {
 	return storage.BytesValue(b), nil
 }
 
+// decodeStrings reads a list property that listValue wrote.
+func decodeStrings(v storage.Value) ([]string, error) {
+	var out []string
+	if err := json.Unmarshal(v.Data, &out); err != nil {
+		return nil, errors.New("graph: a stored list property is not valid")
+	}
+	return out, nil
+}
+
 func decodeParts(v storage.Value) (map[string]*edgePart, error) {
 	var parts map[string]*edgePart
 	if err := json.Unmarshal(v.Data, &parts); err != nil {
@@ -149,7 +155,7 @@ type logonView struct {
 	Types     []int     `json:"types"`
 }
 
-// deriveProps builds the readable properties of an edge from the parts whose
+// deriveProps builds the readable view of an edge from the parts whose
 // collection key keep accepts: services and service_stats (FLOWS_TO),
 // accounts and logon_stats (logon edges), refs and ref_count. Collections
 // merge in key order, so the result does not depend on load order.
@@ -228,73 +234,6 @@ func deriveProps(parts map[string]*edgePart, keep func(collection string) bool) 
 		if err := errors.Join(set("accounts", names), set("logon_stats", stats)); err != nil {
 			return nil, err
 		}
-	}
-	return out, nil
-}
-
-// completeCollections returns the keys of the Collection nodes whose status
-// is complete.
-func (s *Store) completeCollections() (map[string]bool, error) {
-	nodes, err := s.gs.GetNodesByLabelForTenant(s.tenant, LabelCollection)
-	if err != nil {
-		return nil, errors.New("graph: read collections")
-	}
-	done := map[string]bool{}
-	for _, n := range nodes {
-		status, err := n.Properties["status"].AsString()
-		if err != nil {
-			return nil, errors.New("graph: a Collection node has no status")
-		}
-		key, err := n.Properties[keyProperty].AsString()
-		if err != nil {
-			return nil, errors.New("graph: a Collection node has no key")
-		}
-		if status == statusComplete {
-			done[key] = true
-		}
-	}
-	return done, nil
-}
-
-// visibleEdges returns the edges of one type that a query may use. An edge
-// that a collection supplied counts only through its complete collections,
-// and its readable properties are derived from those parts alone, so an open
-// collection (a load that stopped before it finished) leaves no trace. An
-// edge with no parts, such as IN_ZONE, is always visible.
-func (s *Store) visibleEdges(edgeType string) ([]*storage.Edge, error) {
-	done, err := s.completeCollections()
-	if err != nil {
-		return nil, err
-	}
-	var out []*storage.Edge
-	for _, e := range s.gs.GetEdgesByTypeForTenant(s.tenant, edgeType) {
-		raw, hasParts := e.Properties[partsProp]
-		if !hasParts {
-			out = append(out, e)
-			continue
-		}
-		parts, err := decodeParts(raw)
-		if err != nil {
-			return nil, err
-		}
-		visible := false
-		for coll := range parts {
-			visible = visible || done[coll]
-		}
-		if !visible {
-			continue
-		}
-		derived, err := deriveProps(parts, func(coll string) bool { return done[coll] })
-		if err != nil {
-			return nil, err
-		}
-		clone := *e
-		clone.Properties = maps.Clone(e.Properties)
-		for _, name := range derivedProps {
-			delete(clone.Properties, name)
-		}
-		maps.Copy(clone.Properties, derived)
-		out = append(out, &clone)
 	}
 	return out, nil
 }
