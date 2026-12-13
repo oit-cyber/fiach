@@ -1,7 +1,7 @@
 GO ?= go
 FUZZTIME ?= 60s
 
-.PHONY: all build test race lint fmt fuzz check
+.PHONY: all build test race lint fmt fuzz check release release-check sign
 
 all: check
 
@@ -33,3 +33,18 @@ fuzz:
 	done
 
 check: fmt build lint test
+
+# VERSION is a tag at HEAD, RULES a YARA rule file, VR_CACHE a folder outside
+# the repo with the pinned Velociraptor binaries. Make passes these to the
+# scripts through the environment.
+release:
+	scripts/release.sh
+
+release-check:
+	scripts/release-check.sh
+
+# RELEASE_KEY names the release public key file. The 1Password agent signs.
+sign:
+	@test -n "$$RELEASE_KEY" || { echo "make sign: set RELEASE_KEY to the release public key file" >&2; exit 1; }
+	@test -n "$$VERSION" || { echo "make sign: set VERSION" >&2; exit 1; }
+	ssh-keygen -Y sign -f "$$RELEASE_KEY" -n fiach-release@oit-cyber "dist/fiach-kit-$$VERSION/SHA256SUMS"

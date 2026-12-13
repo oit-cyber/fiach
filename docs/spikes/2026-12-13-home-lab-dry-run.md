@@ -91,13 +91,13 @@ result is a finding: record it and stop.
 
 ### Before the run
 
-- The `fiach` binary from a clean `go build ./cmd/fiach`, with its SHA-256
-  recorded.
-- The Velociraptor 0.77.4 binary, with its SHA-256 recorded (the collector
-  hash for step 4).
-- The `artifacts/` folder from the repo, which holds
-  `Custom.Fiach.YaraHits.yaml`.
+- The release kit (`fiach-kit-vX.Y.Z/`), verified as `README.txt` says:
+  the `SHA256SUMS.sig` check and `sha256sum -c SHA256SUMS`. It holds the
+  `fiach` binaries, both collectors, the artifact and the rules. For a
+  lab run without a signed kit, `make release` builds one and
+  `make release-check` proves that the build is reproducible.
 - Three people or three key files: operator, approver, log.
+- A custodian key and a signed customer record (step 5).
 
 ### 1. Plant the benign sample (lab host)
 
@@ -122,20 +122,26 @@ match.
 
 ### 2. Collect (lab host, as root)
 
+Copy `collectors/fiach-collector-linux-amd64` from the kit to the lab host.
+It holds the artifact and the rules, so it needs no other file.
+
 ```sh
-velociraptor --definitions /abs/path/artifacts artifacts collect \
-  Custom.Fiach.YaraHits --args Rules="$(cat rules.yar)" \
-  --args PathGlobs="Glob
-/home/**" --output /abs/path/collection.zip
+sudo ./fiach-collector-linux-amd64
 ```
 
-The `--output` path must be absolute. Check that the zip exists: a bad
-path gives exit 0 and no zip.
+The collector scans `/home`, `/root` and `/tmp`, so put the sample from
+step 1 under one of them. It writes a zip in its working folder. Check that
+the zip exists: Velociraptor can exit 0 and write nothing.
+
+The Windows collector (`fiach-collector-windows-amd64.exe`, run as
+Administrator) is built by the release and checked by hash, but it is **not
+verified on a Windows host**. The lab run must cover it.
 
 ### 3. Move the zip
 
 Copy the zip to the responder laptop. Record the zip SHA-256 with
-`sha256sum`, and the Velociraptor binary SHA-256 for `-collector-sha256`.
+`sha256sum`. The collector SHA-256 for `-collector-sha256` is in
+`SHA256SUMS`.
 
 ### 4. Assess
 
@@ -148,23 +154,31 @@ Expect exit 3, "N findings. Fiach took no action." `report/report.md`
 lists the zip SHA-256 and shows "end row: yes". A missing end row means the
 artifact is wrong.
 
-### 5. Make the keys and the people list
+### 5. Onboard: keys, customer record, people list, log
+
+The release holder and the customer's custodian do this once for each
+customer. The responder only receives the files.
 
 ```sh
+fiach keygen -out custodian.key -custodian      # prints custodian_key,HEX,KEY_ID
+fiach customer make -id lab-1 -name "Home Lab" -custodian-key HEX -out customer.json
+ssh-keygen -Y sign -f RELEASE_KEY -n fiach-customer@oit-cyber customer.json
+fiach keygen -out log.key -log                  # prints log_key,HEX
 fiach keygen -out alex.key -person "Alex Operator" -roles operator
 fiach keygen -out sam.key  -person "Sam Approver"  -roles approver
-fiach keygen -out log.key  -log
+fiach people init -customer customer.json -log-key HEX -out people.csv
+fiach people add -people people.csv -key-id ID -person "Alex Operator" \
+  -roles operator -public-key HEX
+fiach people add -people people.csv -key-id ID -person "Sam Approver" \
+  -roles approver -public-key HEX
+fiach people sign -people people.csv -customer customer.json -key custodian.key
+fiach log init -actionlog action.log -logkey log.key -people people.csv \
+  -customer customer.json
 ```
 
-Write `people.csv` by hand, in this order:
-
-```
-format,fiach.people.v1
-log_key,<hex from the -log line>
-key_id,person,roles,public_key_hex
-<row from alex>
-<row from sam>
-```
+`keygen -person` prints the values that `people add` needs. Expect
+`people sign` to write `people.csv.sig`, and `log init` to create a log with
+one signed `init` entry. `log init` runs once for each customer.
 
 ### 6. Make two inventories
 
@@ -175,22 +189,24 @@ key_id,person,roles,public_key_hex
 
 ```sh
 fiach plan -evidence store -zip-sha256 ZIP_SHA -asset-id ASSET \
-  -inventory inventory-it.csv -people people.csv -key alex.key \
-  -actionlog action.log -logkey log.key -out plan-it.json
+  -inventory inventory-it.csv -people people.csv -customer customer.json \
+  -key alex.key -actionlog action.log -logkey log.key -out plan-it.json
 ```
 
 Expect exit 3, one `needs-approval` item for each finding, with the line
-`approval: required by the triage policy; Fiach takes no automatic action`.
-Run it again with `inventory-ot.csv` and `-out plan-ot.json`. Expect each
-item `refused ("ot-or-unknown-asset")` with the recovery text.
+`approval: required by the triage policy; Fiach takes no automatic action`,
+and a `Log head: N HASH` line. Copy that line into the change ticket. Run
+it again with `inventory-ot.csv` and `-out plan-ot.json`. Expect each item
+`refused ("ot-or-unknown-asset")` with the recovery text.
 
 ### 8. Approver reads, then signs
 
 ```sh
 fiach approve -show -plan plan-it.json -people people.csv \
-  -inventory inventory-it.csv -request REQ
+  -customer customer.json -inventory inventory-it.csv -request REQ
 fiach approve -plan plan-it.json -key sam.key -people people.csv \
-  -inventory inventory-it.csv -request REQ -ticket CHG-1 -out token.json
+  -customer customer.json -inventory inventory-it.csv -request REQ \
+  -ticket CHG-1 -out token.json
 ```
 
 Expect `-show` to print the item and write nothing. Expect the second
@@ -204,15 +220,24 @@ exit 1 and no token.
 
 ```sh
 fiach respond -plan plan-it.json -approval token.json -people people.csv \
-  -inventory inventory-it.csv -actionlog action.log -logkey log.key
+  -customer customer.json -inventory inventory-it.csv \
+  -actionlog action.log -logkey log.key
 ```
 
-Expect exit 0 and "Dry run: nothing was sent to any host." The benign
-sample on the lab host must not change: check its SHA-256 again.
+Expect exit 0, "Dry run: nothing was sent to any host." and a
+`Log head: N HASH` line. The benign sample on the lab host must not
+change: check its SHA-256 again.
 
-### 10. Replay and log
+### 10. Replay and verify the log
 
 Run step 9 again. Expect exit 1, "the request already has an intent in the
-action log", and the same `action.log` SHA-256 before and after. The log
-holds one proposal for each item of both plans, then one intent and one
-result.
+action log", and the same `action.log` SHA-256 before and after. Then:
+
+```sh
+fiach log verify -actionlog action.log -people people.csv \
+  -customer customer.json -head N:HASH
+```
+
+Use the head from the change ticket. Expect the count of each kind and the
+head. The log holds one `init`, one proposal for each item of both plans,
+then one intent and one result.
