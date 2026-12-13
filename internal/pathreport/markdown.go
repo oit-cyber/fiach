@@ -2,6 +2,7 @@ package pathreport
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -106,6 +107,9 @@ func (r Report) markdownPaths(p printer) {
 	p("")
 	if len(r.Paths) == 0 {
 		p("No path in the collected connections and logons, within %d hops.", r.HopLimit)
+		if r.Query == "reach-ot" {
+			r.markdownExcluded(p)
+		}
 	}
 	for i, path := range r.Paths {
 		r.markdownPath(p, fmt.Sprintf("Path %d", i+1), path)
@@ -119,6 +123,32 @@ func (r Report) markdownPaths(p printer) {
 	p("An unknown peer is an address in no inventory row and no zone. It is not an OT target. The report lists it so that no connection is dropped.")
 	for i, path := range r.UnknownPeers {
 		r.markdownPath(p, fmt.Sprintf("Peer path %d", i+1), path)
+	}
+}
+
+// markdownExcluded names each host that is not a source of query 1 because
+// no collection verifies it as IT: a contradicted inventory asset, or the host
+// of a zip that the inventory does not confirm. "No path" must not hide them.
+func (r Report) markdownExcluded(p printer) {
+	var keys []string
+	for key, h := range r.Hosts {
+		if h.Contradicted || h.AssetIDClaimed {
+			keys = append(keys, key)
+		}
+	}
+	if len(keys) == 0 {
+		return
+	}
+	slices.Sort(keys)
+	p("")
+	p("These hosts are not sources of this query, because no collection verifies them as IT:")
+	p("")
+	for _, key := range keys {
+		why := "not verified: the inventory does not confirm the collection"
+		if r.Hosts[key].Contradicted {
+			why = "contradicted: a collection that claims the asset failed the identity check"
+		}
+		p("- %s: %s.", r.label(key), why)
 	}
 }
 

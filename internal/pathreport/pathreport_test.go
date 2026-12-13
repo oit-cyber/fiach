@@ -432,3 +432,30 @@ func TestPathReport_StatesAContradiction(t *testing.T) {
 		t.Error("control: a report with no contradiction states one")
 	}
 }
+
+func TestPathReport_NoPathNamesTheExcludedHosts(t *testing.T) {
+	r := reachResult()
+	r.Paths = nil
+	ws := r.Hosts[keyWS]
+	ws.Class, ws.Contradicted, ws.Mismatches = "OT", true, []string{"HostID differs from the inventory"}
+	r.Hosts[keyWS] = ws
+	r.Hosts["k-claim"] = graph.HostRef{AssetID: "WS-ENG-9", Class: "OT", Zones: []string{"unknown"}}
+	out := md(t, r)
+	for _, want := range []string{
+		"These hosts are not sources of this query, because no collection verifies them as IT:",
+		"- asset `\"WS-ENG-1\"`",
+		"contradicted: a collection that claims the asset failed the identity check",
+		"- claimed asset ID `\"WS-ENG-9\"`",
+		"not verified: the inventory does not confirm the collection",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the no-path section lacks %q:\n%s", want, out)
+		}
+	}
+	// Positive control: with no excluded host the list is absent.
+	r = reachResult()
+	r.Paths = nil
+	if strings.Contains(md(t, r), "are not sources of this query") {
+		t.Error("control: a result with no excluded host lists one")
+	}
+}
