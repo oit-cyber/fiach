@@ -92,7 +92,9 @@ type Host struct {
 
 // CoverageEntry says what the collection gave for one host.
 type CoverageEntry struct {
-	Host           string   `json:"host"`
+	Host string `json:"host"`
+	// Collected is true when a complete collection supplied the host.
+	Collected      bool     `json:"collected"`
 	Verified       bool     `json:"verified"`
 	Complete       bool     `json:"complete"`
 	ConnectionRows bool     `json:"connection_rows"`
@@ -230,7 +232,7 @@ func Build(r graph.Result, now time.Time, toolVersion string) Report {
 	}
 	for _, c := range r.Coverage {
 		rep.Coverage = append(rep.Coverage, CoverageEntry{
-			Host: c.HostKey, Verified: c.Verified, Complete: c.Complete,
+			Host: c.HostKey, Collected: c.Collected, Verified: c.Verified, Complete: c.Complete,
 			ConnectionRows: c.Connections, LogonRows: c.Logons, SoftwareRows: c.Software, Gaps: slices.Clone(c.Gaps),
 			Contradicted: c.Contradicted, Mismatches: slices.Clone(c.Mismatches),
 		})

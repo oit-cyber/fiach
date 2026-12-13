@@ -70,7 +70,10 @@ type CollectionRef struct{ ZipSHA256, AssetID string }
 // every result.
 type HostCoverage struct {
 	HostKey, AssetID string
-	Verified         bool
+	// Collected is true when a complete Collection supplied the host. A
+	// query fills it.
+	Collected bool
+	Verified  bool
 	// Complete is true only for a verified host whose collection has no gap
 	// and no rejected row.
 	Complete                      bool

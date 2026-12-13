@@ -2,6 +2,7 @@ package pathreport
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -70,14 +71,28 @@ func (r Report) markdownCoverage(p printer) {
 			hashText(r.Inputs.Inventory), hashText(r.Inputs.Zones), hashText(r.Inputs.Conduits))
 	}
 	p("")
+	// A peer is a host that is not in the inventory and that no collection
+	// supplied. A query can touch many, so they are a count for each zone.
+	// The JSON keeps one entry for each peer.
+	peers := map[string]int{}
 	for _, c := range r.Coverage {
-		id := "identity verified"
-		if !c.Verified {
-			id = "**NOT VERIFIED**"
+		if h, ok := r.Hosts[c.Host]; ok && !c.Collected && h.AssetID == "" {
+			peers[zoneText(h.Zones)]++
+			continue
 		}
-		p("- %s: %s, collection %s. Connections: %s. Logons: %s. Software: %s.",
-			r.label(c.Host), id, complete(c.Complete),
-			rows(c.ConnectionRows, "no connection rows"), rows(c.LogonRows, "no logon rows"), rows(c.SoftwareRows, "no software rows"))
+		if !c.Collected {
+			// No collection is no failed identity check: NOT VERIFIED is
+			// for a collection that failed it.
+			p("- %s: not collected.", r.label(c.Host))
+		} else {
+			id := "identity verified"
+			if !c.Verified {
+				id = "**NOT VERIFIED**"
+			}
+			p("- %s: %s, collection %s. Connections: %s. Logons: %s. Software: %s.",
+				r.label(c.Host), id, complete(c.Complete),
+				rows(c.ConnectionRows, "no connection rows"), rows(c.LogonRows, "no logon rows"), rows(c.SoftwareRows, "no software rows"))
+		}
 		if c.Contradicted {
 			p("  - CONTRADICTED: a collection that claims this asset failed the identity check (%s). The host counts as OT.", codes(c.Mismatches))
 		}
@@ -85,6 +100,23 @@ func (r Report) markdownCoverage(p printer) {
 			p("  - Gap: %s", text(g))
 		}
 	}
+	for _, zones := range slices.Sorted(maps.Keys(peers)) {
+		n, noun := peers[zones], "peers"
+		if n == 1 {
+			noun = "peer"
+		}
+		p("- %d %s %s: not in the inventory and not collected.", n, noun, zones)
+	}
+}
+
+func zoneText(zones []string) string {
+	switch len(zones) {
+	case 0:
+		return "with no zone"
+	case 1:
+		return "in zone " + code(zones[0])
+	}
+	return "in zones " + codes(zones)
 }
 
 func hashText(sha string) string {

@@ -473,7 +473,7 @@ func (w *walker) coverage() ([]HostCoverage, error) {
 			return nil, err
 		}
 		hc := HostCoverage{
-			HostKey: h.key, AssetID: h.assetID, Verified: cov.Verified, Complete: cov.Complete,
+			HostKey: h.key, AssetID: h.assetID, Collected: cov.Collected, Verified: cov.Verified, Complete: cov.Complete,
 			Connections: cov.Connections, Logons: cov.Logons, Software: cov.Software,
 			Contradicted: cov.Contradicted, Mismatches: cov.Mismatches,
 		}

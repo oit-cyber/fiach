@@ -395,7 +395,8 @@ when a collected host is not verified or has a gap, with one
 host. Read those lines before you trust the paths. Exit 1 is an error and
 exit 2 is a usage error. A host that no zip covers (the OT host here)
 does not change the exit code. The coverage section of every report
-still marks it NOT VERIFIED.
+marks it `not collected`. NOT VERIFIED is for a collection that failed the
+identity check.
 
 Run `graph load` again after a new `assess`. The same zip gives the same
 keys, so a second load is safe.
@@ -429,13 +430,14 @@ that exists. Options: `-hops N` (1 to 10, default 6) and `-max N` (default
 | `blast` | One path from each host that has a YARA finding (step 4 gave a finding), to the OT host. With no finding, `No path in the collected connections and logons, within 6 hops.` |
 | `vuln` | With the kit CVE bundle, any CVE that matches the OT host, with the CNA text labelled and the date of the CVE data. With no `-cve`, the section says that the software was not checked. |
 
-The `Coverage` section lists every host. The lab host reads
-`identity verified, collection complete`. The OT host reads
-`NOT VERIFIED, collection incomplete` with the gap that no complete
-collection of it is in the graph: the lab did not collect it. A peer that
-the inventory does not list (an address in a zone only) is marked as a
-peer. A path that joins at such a peer is flagged, because two hosts can
-share one address.
+The `Coverage` section lists every inventory host and every collected
+host. The lab host reads `identity verified, collection complete`. The OT
+host reads `not collected` with the gap that no complete collection of it
+is in the graph: the lab did not collect it. The peers that the inventory
+does not list (an address in a zone only) are a count for each zone, for
+example `3 peers in zone "unknown"`. The JSON report keeps one coverage
+entry for each peer. A path that joins at such a peer is flagged, because
+two hosts can share one address.
 
 Rules for the vulnerability text:
 

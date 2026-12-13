@@ -862,11 +862,11 @@ func TestCoverage_HostWithoutConnections(t *testing.T) {
 	if !ok {
 		t.Fatalf("no coverage note for WS-ENG-2: %+v", res.Coverage)
 	}
-	if not.Connections || not.Verified || not.Complete || len(not.Gaps) == 0 || not.AssetID != "WS-ENG-2" {
+	if not.Collected || not.Connections || not.Verified || not.Complete || len(not.Gaps) == 0 || not.AssetID != "WS-ENG-2" {
 		t.Errorf("WS-ENG-2 coverage = %+v, want not collected with a gap", not)
 	}
 	empty, ok := byKey[hk("WS-ENG-1")]
-	if !ok || empty.Connections || !empty.Verified {
+	if !ok || !empty.Collected || empty.Connections || !empty.Verified {
 		t.Errorf("WS-ENG-1 coverage = %+v (found %v), want verified with no connections", empty, ok)
 	}
 

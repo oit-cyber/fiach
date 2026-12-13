@@ -3,6 +3,7 @@ package pathreport
 import (
 	"bytes"
 	"encoding/json/v2"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -56,8 +57,8 @@ func samplePath() graph.Path {
 
 func coverage() []graph.HostCoverage {
 	return []graph.HostCoverage{
-		{HostKey: keyWS, AssetID: "WS-ENG-1", Verified: true, Complete: true, Connections: true, Logons: true, Software: true, Gaps: []string{}},
-		{HostKey: keyJump, AssetID: "JUMP-1", Verified: false, Gaps: []string{"the collection is missing"}},
+		{HostKey: keyWS, AssetID: "WS-ENG-1", Collected: true, Verified: true, Complete: true, Connections: true, Logons: true, Software: true, Gaps: []string{}},
+		{HostKey: keyJump, AssetID: "JUMP-1", Collected: true, Verified: false, Gaps: []string{"the collection is missing"}},
 	}
 }
 
@@ -537,5 +538,69 @@ func TestPathReport_UnknownZoneFlowsHaveTheirOwnList(t *testing.T) {
 	r.UnknownZoneFlows, r.UnknownZoneFlowsCapped = nil, false
 	if out := md(t, r); !strings.Contains(out, "No undeclared flow has an end in no known zone.") || strings.Contains(out, "tcp/443") {
 		t.Errorf("control: the empty section is wrong:\n%s", out)
+	}
+}
+
+// coverageSection returns the Markdown between the Coverage heading and the
+// next section.
+func coverageSection(t *testing.T, r graph.Result) string {
+	t.Helper()
+	out := md(t, r)
+	start := strings.Index(out, "## Coverage")
+	end := strings.Index(out, "## Rules")
+	if start < 0 || end < start {
+		t.Fatalf("no coverage section:\n%s", out)
+	}
+	return out[start:end]
+}
+
+// The coverage section lists the inventory and the collected hosts. The
+// peers that the query touched are a count per zone. The JSON keeps every
+// peer.
+func TestPathReport_CoverageCountsPeersByZone(t *testing.T) {
+	r := reachResult()
+	for i := 1; i <= 3; i++ {
+		key := fmt.Sprintf("k-peer-%d", i)
+		r.Hosts[key] = graph.HostRef{Addrs: []string{fmt.Sprintf("2001:db8::%d", i)}, Class: "OT", Zones: []string{"unknown"}}
+		r.Coverage = append(r.Coverage, graph.HostCoverage{HostKey: key, Gaps: []string{"no complete collection"}})
+	}
+	r.Coverage = append(r.Coverage, graph.HostCoverage{HostKey: keyPeer, Gaps: []string{"no complete collection"}})
+	r.Hosts["k-cell-peer"] = graph.HostRef{Addrs: []string{"198.51.100.99"}, Class: "OT", Zones: []string{"ot-cell"}}
+	r.Coverage = append(r.Coverage, graph.HostCoverage{HostKey: "k-cell-peer", Gaps: []string{"no complete collection"}})
+	cov := coverageSection(t, r)
+	for _, want := range []string{"- 4 peers in zone `\"unknown\"`", "- 1 peer in zone `\"ot-cell\"`", "asset `\"WS-ENG-1\"`", "asset `\"JUMP-1\"`"} {
+		if !strings.Contains(cov, want) {
+			t.Errorf("coverage lacks %q:\n%s", want, cov)
+		}
+	}
+	for _, peerAddr := range []string{"2001:db8::1", "2001:db8::99", "198.51.100.99"} {
+		if strings.Contains(cov, peerAddr) {
+			t.Errorf("coverage names the peer %s on its own line:\n%s", peerAddr, cov)
+		}
+	}
+	var rep Report
+	if err := json.Unmarshal(js(t, r), &rep); err != nil || len(rep.Coverage) != 7 {
+		t.Errorf("JSON coverage has %d entries, want 7 (err %v)", len(rep.Coverage), err)
+	}
+}
+
+// An inventory host with no collection reads "not collected". NOT VERIFIED
+// is for a collection that failed the identity check.
+func TestPathReport_UncollectedTargetIsNotCollected(t *testing.T) {
+	r := reachResult()
+	r.Coverage = append(r.Coverage, graph.HostCoverage{HostKey: keyPLC, AssetID: "PLC-1", Gaps: []string{"no complete collection"}})
+	cov := coverageSection(t, r)
+	plcLine := ""
+	for _, line := range strings.Split(cov, "\n") {
+		if strings.Contains(line, "PLC-1") {
+			plcLine = line
+		}
+	}
+	if !strings.Contains(plcLine, ": not collected.") || strings.Contains(plcLine, "NOT VERIFIED") {
+		t.Errorf("PLC-1 line = %q, want not collected", plcLine)
+	}
+	// Control: the collected host that failed the identity check is NOT VERIFIED.
+	if !strings.Contains(cov, "asset `\"JUMP-1\"` at `\"203.0.113.5\"` (IT, zones `\"dmz\"`): **NOT VERIFIED**") {
+		t.Errorf("control: JUMP-1 is not NOT VERIFIED:\n%s", cov)
 	}
 }
