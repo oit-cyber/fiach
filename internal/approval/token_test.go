@@ -258,8 +258,8 @@ func TestVerify_RefusesNonCanonicalBody(t *testing.T) {
 	}
 	cases := map[string][]byte{
 		"extra space":    bytes.Replace(canon, []byte(`"format":`), []byte(`"format": `), 1),
-		"unknown member": append(bytes.TrimSuffix(canon, []byte("}")), []byte(`,"extra":1}`)...),
-		"duplicate":      append(bytes.TrimSuffix(canon, []byte("}")), []byte(`,"action":"kill-process"}`)...),
+		"unknown member": []byte(string(canon[:len(canon)-1]) + `,"extra":1}`),
+		"duplicate":      []byte(string(canon[:len(canon)-1]) + `,"action":"kill-process"}`),
 		"missing member": bytes.Replace(canon, []byte(`"change_ticket":"CHG-1",`), nil, 1),
 	}
 	for name, body := range cases {
@@ -284,7 +284,7 @@ func TestVerify_RefusesBodyKeyMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = Verify(raw, p, goodRequest(), personOf(t, p, kAlex), t0.Add(time.Minute))
-	if !errors.Is(err, ErrMismatch) || !strings.Contains(err.Error(), "approver_key_id") {
+	if !errors.Is(err, envelope.ErrMalformed) || !strings.Contains(err.Error(), "approver_key_id") {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -298,8 +298,73 @@ func TestVerify_RefusesWrongFormat(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = Verify(raw, p, goodRequest(), personOf(t, p, kAlex), t0.Add(time.Minute))
-	if !errors.Is(err, ErrMismatch) || !strings.Contains(err.Error(), "format") {
+	if !errors.Is(err, envelope.ErrMalformed) || !strings.Contains(err.Error(), "format") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestVerify_RefusesBadOperator(t *testing.T) {
+	p := tokenPeople(t)
+	raw := signGood(t, kSam)
+	now := t0.Add(time.Minute)
+	// Positive control: a real operator is accepted with the same token.
+	if _, err := Verify(raw, p, goodRequest(), personOf(t, p, kAlex), now); err != nil {
+		t.Fatalf("control refused: %v", err)
+	}
+	approverOnly := personOf(t, p, kAlex2)
+	for name, op := range map[string]Person{"empty person": {}, "approver only": approverOnly, "no name": {Roles: RoleOperator}} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Verify(raw, p, goodRequest(), op, now); !errors.Is(err, ErrBadOperator) {
+				t.Fatalf("err = %v", err)
+			}
+		})
+	}
+}
+
+func TestVerify_WindowEdges(t *testing.T) {
+	p := tokenPeople(t)
+	alex := personOf(t, p, kAlex)
+	raw := signGood(t, kSam)
+	if _, err := Verify(raw, p, goodRequest(), alex, t0); err != nil {
+		t.Errorf("now = not_before refused: %v", err)
+	}
+	if _, err := Verify(raw, p, goodRequest(), alex, t0.Add(time.Hour-time.Nanosecond)); err != nil {
+		t.Errorf("now just before not_after refused: %v", err)
+	}
+	_, err := Verify(raw, p, goodRequest(), alex, t0.Add(time.Hour))
+	if !errors.Is(err, ErrOutsideWindow) || !strings.Contains(err.Error(), "not_after") {
+		t.Errorf("now = not_after: err = %v", err)
+	}
+}
+
+func TestVerify_RefusesBadBodyFields(t *testing.T) {
+	p := tokenPeople(t)
+	alex := personOf(t, p, kAlex)
+	now := t0.Add(time.Minute)
+	cases := []struct {
+		name string
+		edit func(*tokenBody)
+		err  error
+		text string
+	}{
+		{"empty ticket", func(b *tokenBody) { b.ChangeTicket = "" }, envelope.ErrMalformed, "change_ticket"},
+		{"control byte ticket", func(b *tokenBody) { b.ChangeTicket = "a\nb" }, envelope.ErrMalformed, "change_ticket"},
+		{"not_after equals not_before", func(b *tokenBody) { b.NotAfter = b.NotBefore }, ErrOutsideWindow, ""},
+		{"not_after before not_before", func(b *tokenBody) { b.NotAfter = b.NotBefore.Add(-time.Hour) }, ErrOutsideWindow, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			b := goodBody()
+			c.edit(&b)
+			raw, err := envelope.Seal(TokenDomain, kSam, b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = Verify(raw, p, goodRequest(), alex, now)
+			if !errors.Is(err, c.err) || !strings.Contains(err.Error(), c.text) {
+				t.Fatalf("err = %v", err)
+			}
+		})
 	}
 }
 
@@ -325,6 +390,31 @@ func FuzzVerify(f *testing.F) {
 		})
 		if oerr != nil || tok.ApproverKeyID != keyID {
 			t.Fatalf("accepted token key %q, envelope key %q, err %v", tok.ApproverKeyID, keyID, oerr)
+		}
+	})
+}
+
+// FuzzVerifyBody signs every fuzzed body, so the fuzzer reaches the body
+// parser that FuzzVerify cannot reach through the signature.
+func FuzzVerifyBody(f *testing.F) {
+	p := tokenPeople(f)
+	alex, _ := p.Key(envelope.KeyID(pubOf(kAlex)))
+	canon, err := json.Marshal(goodBody(), json.Deterministic(true))
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(canon)
+	f.Add([]byte("{}"))
+	f.Add([]byte("null"))
+	want := goodRequest()
+	now := t0.Add(time.Minute)
+	f.Fuzz(func(t *testing.T, body []byte) {
+		tok, err := Verify(frame(body, kSam), p, want, alex, now)
+		if err != nil {
+			return
+		}
+		if tok.Request != want || tok.ApproverKeyID != envelope.KeyID(pubOf(kSam)) {
+			t.Fatalf("accepted token differs: %+v", tok)
 		}
 	})
 }

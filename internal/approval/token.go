@@ -30,6 +30,9 @@ var (
 	ErrSamePerson    = errors.New("approval: approver and operator are the same person")
 	ErrMismatch      = errors.New("approval: token does not match the request")
 	ErrOutsideWindow = errors.New("approval: outside the token window")
+	// ErrBadOperator means the caller gave no operator, or one without the
+	// operator role. Without it the two-person check cannot work.
+	ErrBadOperator = errors.New("approval: operator is empty or lacks the operator role")
 )
 
 // Target names the one thing that an action touches.
@@ -134,9 +137,15 @@ func Sign(req Request, ticket string, key ed25519.PrivateKey, notBefore time.Tim
 
 // Verify checks raw against the people list, the expected request and the
 // time. The operator is the person who proposed the plan. It never repairs:
-// any difference is an error. Order: frame and signature, approver role,
+// any difference is an error. The window is half open: now equal to
+// not_before is valid, and now equal to not_after is refused. The operator
+// must have a name and the operator role, or the result is ErrBadOperator.
+// Order: frame and signature, approver role,
 // second person, body form, format, window, request fields, time.
 func Verify(raw []byte, people *People, want Request, operator Person, now time.Time) (Token, error) {
+	if operator.Name == "" || !operator.Roles.Has(RoleOperator) {
+		return Token{}, ErrBadOperator
+	}
 	keyOf := func(id string) (ed25519.PublicKey, bool) {
 		p, ok := people.Key(id)
 		return p.Public, ok
@@ -164,13 +173,13 @@ func Verify(raw []byte, people *People, want Request, operator Person, now time.
 		return Token{}, fmt.Errorf("%w: token body is not in canonical form", envelope.ErrMalformed)
 	}
 	if b.Format != tokenFormat {
-		return Token{}, fmt.Errorf("%w: format", ErrMismatch)
+		return Token{}, fmt.Errorf("%w: format is wrong", envelope.ErrMalformed)
 	}
 	if b.ApproverKeyID != keyID {
-		return Token{}, fmt.Errorf("%w: approver_key_id", ErrMismatch)
+		return Token{}, fmt.Errorf("%w: approver_key_id is not the signing key", envelope.ErrMalformed)
 	}
 	if !validTicket(b.ChangeTicket) {
-		return Token{}, fmt.Errorf("%w: change_ticket", ErrMismatch)
+		return Token{}, fmt.Errorf("%w: change_ticket is not 1 to 64 printable ASCII bytes", envelope.ErrMalformed)
 	}
 	// The window is read from the signed body, so a long window is refused
 	// even when a valid approver key signed it.
@@ -183,8 +192,8 @@ func Verify(raw []byte, people *People, want Request, operator Person, now time.
 	if now.Before(b.NotBefore) {
 		return Token{}, fmt.Errorf("%w: now is before not_before", ErrOutsideWindow)
 	}
-	if now.After(b.NotAfter) {
-		return Token{}, fmt.Errorf("%w: now is after not_after", ErrOutsideWindow)
+	if !now.Before(b.NotAfter) {
+		return Token{}, fmt.Errorf("%w: now is at or after not_after", ErrOutsideWindow)
 	}
 	return Token{
 		Request: b.request(), Format: b.Format, ChangeTicket: b.ChangeTicket,
