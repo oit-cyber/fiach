@@ -11,6 +11,10 @@ import (
 func Render(it Item) []string {
 	switch it.Verdict {
 	case "needs-approval":
+		// The diff says IT, so it needs a verified IT class.
+		if it.AssetClass != "it" {
+			break
+		}
 		return renderDiff(it)
 	case "refuse":
 		return renderRefusal(it)
@@ -18,6 +22,9 @@ func Render(it Item) []string {
 	return []string{fmt.Sprintf("host %q: no action", it.AssetID)}
 }
 
+// The guard lines describe what the host must enforce. This package only
+// renders them. The later delivery task must enforce and test each guard on
+// the host.
 func renderDiff(it Item) []string {
 	head := fmt.Sprintf("host %q (IT)", it.AssetID)
 	switch it.Action {
@@ -78,6 +85,7 @@ func otRecommendation(action string) []string {
 		"1. Isolate at the zone conduit, not on the asset.",
 		"2. Decide under site change control, with the asset vendor.",
 		"3. Restore to known-good from a verified backup or a signed vendor image, in a planned outage.",
-		"Never stop a process on the asset. Never power-cycle the asset.",
+		"Never stop a process on the asset.",
+		"Never power-cycle the asset.",
 	}
 }

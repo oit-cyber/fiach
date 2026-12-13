@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -57,11 +58,25 @@ func TestRender_QuarantineEscapesPath(t *testing.T) {
 }
 
 func TestRender_EscapesAssetID(t *testing.T) {
-	it := renderItem("isolate-host")
-	it.AssetID = "H\u202e\n"
-	for _, l := range Render(it) {
-		if strings.ContainsAny(l, "\u202e") || strings.Count(l, "\n") > 0 {
-			t.Errorf("raw hostile byte in line %q", l)
+	const id = "H\u202e\n"
+	want := fmt.Sprintf("%q", id)
+	for name, mod := range map[string]func(*Item){
+		"diff":    func(*Item) {},
+		"refusal": func(it *Item) { it.Verdict, it.Reason = "refuse", "out-of-scope" },
+		"unknown": func(it *Item) { it.Action = "nope" },
+		"auto":    func(it *Item) { it.Verdict = "auto" },
+	} {
+		it := renderItem("isolate-host")
+		it.AssetID = id
+		mod(&it)
+		lines := Render(it)
+		if !strings.Contains(joined(lines), want) {
+			t.Errorf("%s: %s missing in %q", name, want, lines)
+		}
+		for _, l := range lines {
+			if strings.ContainsAny(l, "\u202e\n") {
+				t.Errorf("%s: raw hostile byte in %q", name, l)
+			}
 		}
 	}
 }
@@ -87,13 +102,30 @@ func TestRender_OTRecommendation(t *testing.T) {
 	}
 }
 
+// exemptLine reports a line that starts with "never" or "do not" and holds
+// no other clause. A colon or semicolon, or a full stop before the last
+// character, makes it a line with more than one clause.
+func exemptLine(l string) bool {
+	if !strings.HasPrefix(l, "never") && !strings.HasPrefix(l, "do not") {
+		return false
+	}
+	if strings.ContainsAny(l, ":;") {
+		return false
+	}
+	return !strings.Contains(strings.TrimSuffix(l, "."), ".")
+}
+
 // violatesOT reports a line that tells a person to stop or restart.
 func violatesOT(line string) bool {
 	l := strings.ToLower(strings.TrimSpace(line))
-	if strings.HasPrefix(l, "never") || strings.HasPrefix(l, "do not") {
+	if exemptLine(l) {
 		return false
 	}
-	for _, w := range []string{"kill", "stop the process", "terminate", "reboot", "restart"} {
+	for _, w := range []string{
+		"kill", "stop the", "terminate", "reboot", "restart",
+		"power-cycle", "power cycle", "power off", "shut down", "shutdown",
+		"reset", "halt",
+	} {
 		if strings.Contains(l, w) {
 			return true
 		}
@@ -102,11 +134,23 @@ func violatesOT(line string) bool {
 }
 
 func TestRender_OTNeverSaysStopOrReboot(t *testing.T) {
-	if !violatesOT("stop the process") || !violatesOT("Reboot the PLC") {
-		t.Fatal("positive control: checker must flag a stop or reboot line")
+	for _, bad := range []string{
+		"stop the process", "Reboot the PLC", "Kill it", "Terminate it", "Restart it",
+		"Power-cycle the asset", "Power cycle the asset", "Power off the asset",
+		"Shut down the asset", "Shutdown the asset", "Reset the asset", "Halt the asset",
+		"Stop the controller",
+		"Never delay: reboot the asset.",
+		"Never wait. Reboot the asset.",
+		"Do not wait; reboot the asset.",
+	} {
+		if !violatesOT(bad) {
+			t.Errorf("positive control: checker must flag %q", bad)
+		}
 	}
-	if violatesOT("never reboot the asset") {
-		t.Fatal("checker must allow a never line")
+	for _, ok := range []string{"never reboot the asset", "Do not reset the asset."} {
+		if violatesOT(ok) {
+			t.Errorf("checker must allow %q", ok)
+		}
 	}
 	for _, a := range actions {
 		for _, l := range Render(otItem(a)) {
@@ -117,18 +161,52 @@ func TestRender_OTNeverSaysStopOrReboot(t *testing.T) {
 	}
 }
 
+func refusalText(reason string) string {
+	it := renderItem("kill-process")
+	it.Verdict, it.Reason = "refuse", reason
+	lines := Render(it)
+	return joined(lines[1:]) // the head line holds the reason
+}
+
 func TestRender_OtherRefusals(t *testing.T) {
-	for _, r := range []string{"out-of-scope", "asset-mismatch", "target-not-exact", "stop-switch"} {
-		it := renderItem("kill-process")
-		it.Verdict, it.Reason = "refuse", r
-		if len(Render(it)) == 0 {
-			t.Errorf("%s: no text", r)
+	def := refusalText("something-new")
+	for reason, phrase := range map[string]string{
+		"out-of-scope":     "authority scope",
+		"asset-mismatch":   "inventory record",
+		"target-not-exact": "not exact",
+		"stop-switch":      "stop switch",
+	} {
+		got := refusalText(reason)
+		if got == def {
+			t.Errorf("%s: same text as the default refusal", reason)
 		}
-		for _, l := range Render(it) {
-			if l == "" {
-				t.Errorf("%s: empty line", r)
-			}
+		if !strings.Contains(got, phrase) {
+			t.Errorf("%s: missing %q in %q", reason, phrase, got)
 		}
+	}
+}
+
+func TestRender_DefaultRefusal(t *testing.T) {
+	if got := refusalText("something-new"); !strings.Contains(got, "Policy refused this item") {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestRender_UnknownAction(t *testing.T) {
+	it := renderItem("kill-process")
+	it.Action = "evil\u202e"
+	got := joined(Render(it))
+	if !strings.Contains(got, fmt.Sprintf("%q", it.Action)) || !strings.Contains(got, "take no action") {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestRender_NonITDiffIsNoAction(t *testing.T) {
+	it := renderItem("kill-process")
+	it.AssetClass = "ot"
+	got := Render(it)
+	if len(got) != 1 || !strings.Contains(got[0], "no action") {
+		t.Errorf("got %q", got)
 	}
 }
 
