@@ -13,6 +13,18 @@ VR_BUILDER="velociraptor-${VR_VERSION}-linux-amd64"
 
 die() { echo "release: $*" >&2; exit 1; }
 
+# Every private work folder (it holds throwaway keys) goes in WORK_DIRS and is
+# removed on any exit, a failed step or a signal. INT and TERM call exit, so
+# the EXIT trap runs for them too.
+WORK_DIRS=()
+cleanup() {
+	local d
+	for d in "${WORK_DIRS[@]}"; do rm -rf "$d"; done
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 # Absolute path of an existing file, so a later cd cannot break it.
 abs_file() {
 	[ -f "$1" ] || die "not a file: $1"
@@ -43,6 +55,15 @@ build_bins() {
 	done
 }
 
+# render_spec TEMPLATE OUT: the rule text goes under "Rules: |2", indented by
+# five spaces. The indicator fixes the indent, so no rule text can change it.
+render_spec() {
+	local tmpl="$1" out="$2"
+	grep -q '[^[:space:]]' "$RULES" || die "RULES is empty or holds only white space"
+	awk 'FNR == NR { r[++n] = $0; next } /^@@RULES@@$/ { for (i = 1; i <= n; i++) print "     " r[i]; next } { print }' \
+		"$RULES" "$ROOT/packaging/$tmpl" >"$out"
+}
+
 # build_collector OS TOOL BASE TEMPLATE OUTNAME OUTDIR
 # Velociraptor repacks BASE (a file in VR_CACHE) into a collector. The tool
 # upload and the build share one private datastore in a fresh folder.
@@ -50,33 +71,31 @@ build_collector() {
 	local os="$1" tool="$2" base="$3" tmpl="$4" outname="$5" outdir="$6"
 	local work vr cfg ds spec built
 	work="$(mktemp -d)"
+	WORK_DIRS+=("$work")
 	vr="$VR_CACHE/$VR_BUILDER"
 	cfg="$work/cfg.yaml"
 	ds="$work/ds"
 	spec="$work/spec.yaml"
 	mkdir "$ds"
 
-	"$vr" config generate >"$cfg" 2>"$work/config.log" || { cat "$work/config.log" >&2; rm -rf "$work"; die "config generate failed ($os)"; }
+	"$vr" config generate >"$cfg" 2>"$work/config.log" || { cat "$work/config.log" >&2; die "config generate failed ($os)"; }
 	sed -i -e "s#^  location: .*#  location: $ds#" -e "s#^  filestore_directory: .*#  filestore_directory: $ds#" "$cfg"
-	grep -q "^  location: $ds\$" "$cfg" || { rm -rf "$work"; die "could not set the datastore location ($os)"; }
+	grep -q "^  location: $ds\$" "$cfg" || { die "could not set the datastore location ($os)"; }
 
-	# The rule text goes under "Rules: |", indented by five spaces.
-	awk 'FNR == NR { r[++n] = $0; next } /^@@RULES@@$/ { for (i = 1; i <= n; i++) print "     " r[i]; next } { print }' \
-		"$RULES" "$ROOT/packaging/$tmpl" >"$spec"
+	render_spec "$tmpl" "$spec"
 
 	if ! "$vr" -c "$cfg" tools upload --name "$tool" "$VR_CACHE/$base" >"$work/upload.log" 2>&1; then
-		cat "$work/upload.log" >&2; rm -rf "$work"; die "tools upload failed ($os)"
+		cat "$work/upload.log" >&2; die "tools upload failed ($os)"
 	fi
 	if ! "$vr" -c "$cfg" --definitions "$ROOT/artifacts" collector --datastore "$ds" "$spec" >"$work/collector.log" 2>&1; then
-		cat "$work/collector.log" >&2; rm -rf "$work"; die "collector build failed ($os)"
+		cat "$work/collector.log" >&2; die "collector build failed ($os)"
 	fi
 	# Velociraptor exits 0 on some failures, so check that the file exists.
 	built="$ds/Collector_$base"
-	[ -s "$built" ] || { cat "$work/collector.log" >&2; rm -rf "$work"; die "no collector written ($os)"; }
+	[ -s "$built" ] || { cat "$work/collector.log" >&2; die "no collector written ($os)"; }
 	mkdir -p "$outdir"
 	cp "$built" "$outdir/$outname"
 	chmod 0755 "$outdir/$outname"
-	rm -rf "$work"
 }
 
 build_collectors() {
@@ -85,10 +104,6 @@ build_collectors() {
 	[ -d "$VR_CACHE" ] || die "VR_CACHE is not a folder: $VR_CACHE"
 	[ -n "${RULES:-}" ] || die "set RULES to the YARA rule file"
 	RULES="$(abs_file "$RULES")"
-	# A first line that starts with a space would change the YAML indent.
-	case "$(head -n 1 "$RULES")" in
-	[[:space:]]*) die "the first line of RULES must not start with a space or tab" ;;
-	esac
 	local f
 	for f in "$VR_BUILDER" "$VR_BUILDER-musl" "velociraptor-${VR_VERSION}-windows-amd64.exe"; do
 		check_vr_binary "$f"
@@ -125,5 +140,6 @@ case "${1:-}" in
 "") build_kit ;;
 bins) [ -n "${2:-}" ] || die "usage: release.sh bins OUTDIR"; build_bins "$2" ;;
 collectors) [ -n "${2:-}" ] || die "usage: release.sh collectors OUTDIR"; build_collectors "$2" ;;
+render) RULES="$(abs_file "${RULES:-}")"; render_spec "${2:?usage: release.sh render TEMPLATE OUT}" "${3:?usage: release.sh render TEMPLATE OUT}" ;;
 *) die "unknown mode: $1" ;;
 esac
