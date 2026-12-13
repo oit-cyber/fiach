@@ -536,3 +536,32 @@ func TestLoadKey_RejectsDirectory(t *testing.T) {
 		t.Fatal("LoadKey accepted a directory")
 	}
 }
+
+func TestAppend_AcceptsProposal(t *testing.T) {
+	k := key(1)
+	path := filepath.Join(t.TempDir(), "a.jsonl")
+	l, err := Open(path, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []Kind{KindProposal, KindIntent, KindResult} {
+		if _, err := l.Append(kind, t0, payload{"quarantine", 1}); err != nil {
+			t.Fatalf("append %s: %v", kind, err)
+		}
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var kinds []Kind
+	_, err = Verify(bytes.NewReader(readFile(t, path)), pub(k), VerifyOptions{Visit: func(e Entry) error {
+		kinds = append(kinds, e.Kind)
+		return nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Kind{KindProposal, KindIntent, KindResult}
+	if fmt.Sprint(kinds) != fmt.Sprint(want) {
+		t.Fatalf("kinds = %v, want %v", kinds, want)
+	}
+}

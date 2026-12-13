@@ -48,9 +48,15 @@ type Kind string
 
 // Kinds.
 const (
-	KindIntent Kind = "intent"
-	KindResult Kind = "result"
+	KindProposal Kind = "proposal"
+	KindIntent   Kind = "intent"
+	KindResult   Kind = "result"
 )
+
+// valid reports whether k is a kind Append writes and Verify accepts.
+func (k Kind) valid() bool {
+	return k == KindProposal || k == KindIntent || k == KindResult
+}
 
 // MaxEntryBytes is the longest line, newline excluded.
 const MaxEntryBytes = 64 << 10
@@ -151,7 +157,7 @@ func Open(path string, key ed25519.PrivateKey) (*Log, error) {
 // Append signs and writes one entry, then syncs the file. It returns the new
 // head. at is the time of the event; payload is encoded as JSON.
 func (l *Log) Append(kind Kind, at time.Time, payload any) (Head, error) {
-	if kind != KindIntent && kind != KindResult {
+	if !kind.valid() {
 		return Head{}, errors.New("actionlog: unknown entry kind")
 	}
 	if at.IsZero() {
@@ -293,7 +299,7 @@ func verifyLine(raw []byte, pub ed25519.PublicKey) (Entry, error) {
 		return Entry{}, fmt.Errorf("%w: body", ErrMalformed)
 	}
 	if b.Seq == 0 || (b.Prev != genesis && !evidence.IsSHA256Hex(b.Prev)) || b.Time.IsZero() ||
-		(b.Kind != KindIntent && b.Kind != KindResult) || len(b.Payload) == 0 {
+		!b.Kind.valid() || len(b.Payload) == 0 {
 		return Entry{}, fmt.Errorf("%w: body field missing or invalid", ErrMalformed)
 	}
 	return Entry{Seq: b.Seq, Prev: b.Prev, Hash: hash, Time: b.Time, Kind: b.Kind, Payload: b.Payload}, nil
