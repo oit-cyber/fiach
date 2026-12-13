@@ -965,3 +965,20 @@ func TestResult_HostsNamesEveryHostOfTheResult(t *testing.T) {
 		t.Errorf("hosts with asset ID WS-ENG-2 = %+v, want one verified and one claimed", claimed)
 	}
 }
+
+func TestResult_CarriesTheLimits(t *testing.T) {
+	s := wsToPLCViaJump(t)
+	l := Limits{Hops: 3, Max: 7}
+	for name, q := range map[string]func(Limits) (Result, error){
+		"ReachOT": s.s.ReachOT, "Blast": s.s.Blast, "CredentialBridge": s.s.CredentialBridge,
+		"UndeclaredConduits": s.s.UndeclaredConduits, "VulnerableSteppingStones": s.s.VulnerableSteppingStones,
+	} {
+		res, err := q(l)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if res.Limits != l {
+			t.Errorf("%s: Limits = %+v, want %+v", name, res.Limits, l)
+		}
+	}
+}

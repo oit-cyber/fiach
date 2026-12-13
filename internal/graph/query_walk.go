@@ -82,6 +82,7 @@ type walker struct {
 	// touched holds every host that the query looked at: a source, or a host
 	// that a walk reached. Its coverage goes with the result.
 	touched map[uint64]bool
+	limits  Limits
 }
 
 func newWalker(v *View) *walker {

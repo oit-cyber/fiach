@@ -113,6 +113,9 @@ type Result struct {
 	// Hosts describes each host that the other fields name, by Host key, so
 	// that a report can name a peer by its address.
 	Hosts map[string]HostRef
+	// Limits are the limits that the query ran with, so that a report can say
+	// "within N hops".
+	Limits Limits
 }
 
 // HostRef is what a report needs to name one host. AssetID is the inventory
@@ -137,7 +140,9 @@ func (s *Store) begin(l Limits) (*walker, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newWalker(v), nil
+	w := newWalker(v)
+	w.limits = l
+	return w, nil
 }
 
 // finish adds the coverage and the CVE data to a result. It runs last, so
@@ -148,6 +153,7 @@ func (w *walker) finish(res Result) (Result, error) {
 		return Result{}, err
 	}
 	res.Coverage = cov
+	res.Limits = w.limits
 	if res.Hosts, err = w.hostRefs(res); err != nil {
 		return Result{}, err
 	}
