@@ -154,15 +154,18 @@ func Verify(raw []byte, people *People, want Request, operator Person, now time.
 	if operator.Name == "" || !operator.Roles.Has(RoleOperator) {
 		return Token{}, ErrBadOperator
 	}
+	// Open calls keyOf once, with the key ID it verifies. Keep that person,
+	// so that the signer is looked up once.
+	var signer Person
 	keyOf := func(id string) (ed25519.PublicKey, bool) {
 		p, ok := people.Key(id)
+		signer = p
 		return p.Public, ok
 	}
 	bodyBytes, keyID, err := envelope.Open(TokenDomain, raw, MaxTokenBytes, keyOf)
 	if err != nil {
 		return Token{}, err
 	}
-	signer, _ := people.Key(keyID) // Open found it
 	if !signer.Roles.Has(RoleApprover) {
 		return Token{}, ErrNotApprover
 	}
