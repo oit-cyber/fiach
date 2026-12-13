@@ -186,7 +186,7 @@ func verifyStored(path, wantSHA string) (err error) {
 // file and published with Link, so a crash or a concurrent Put can never
 // observe an empty or partial record at the final path.
 func (s *Store) recordCollector(inputSHA, collectorSHA string) (err error) {
-	recorded, err := s.collectorOf(inputSHA)
+	recorded, err := s.Collector(inputSHA)
 	if err == nil {
 		return checkCollector(inputSHA, recorded, collectorSHA)
 	}
@@ -216,16 +216,16 @@ func (s *Store) recordCollector(inputSHA, collectorSHA string) (err error) {
 	}
 	// A concurrent Put published first. Its record is complete, so one
 	// comparison settles it.
-	recorded, err = s.collectorOf(inputSHA)
+	recorded, err = s.Collector(inputSHA)
 	if err != nil {
 		return err
 	}
 	return checkCollector(inputSHA, recorded, collectorSHA)
 }
 
-// collectorOf returns the collector hash recorded for an input, or
+// Collector returns the collector hash recorded for an input, or
 // ErrNotFound when the input has no record.
-func (s *Store) collectorOf(inputSHA string) (string, error) {
+func (s *Store) Collector(inputSHA string) (string, error) {
 	//nolint:gosec // G304: inputSHA is 64 lowercase hex (computed by Put or
 	// checked by Ref.validate), so the path cannot leave the store.
 	b, err := os.ReadFile(s.inputPath(inputSHA) + ".collector")
@@ -252,7 +252,7 @@ func (s *Store) Read(ref Ref) (_ []byte, err error) {
 		return nil, err
 	}
 
-	recorded, err := s.collectorOf(ref.InputSHA256)
+	recorded, err := s.Collector(ref.InputSHA256)
 	if err != nil {
 		return nil, err
 	}

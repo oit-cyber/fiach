@@ -406,3 +406,19 @@ func TestVerifyCollection_InventoryTrailingDot(t *testing.T) {
 		t.Fatalf("asset = %+v", a)
 	}
 }
+
+func TestInventory_ByID(t *testing.T) {
+	inv, _ := load(t, header+"WS-OFF-17,C.aabbccddeeff0011,ws-off-17.example.test,IT,no,yes,\n")
+	a := inv.ByID("WS-OFF-17")
+	if !a.Known || a.ID != "WS-OFF-17" || a.Class != ClassIT || !a.InScope {
+		t.Fatalf("ByID(known) = %+v", a)
+	}
+	for name, got := range map[string]Asset{
+		"missing": inv.ByID("NOPE"),
+		"nil":     (*Inventory)(nil).ByID("NOPE"),
+	} {
+		if got.Known || got.Class != ClassOT || got.InScope || got.ID != "NOPE" {
+			t.Errorf("%s: ByID = %+v, want unknown OT out of scope with ID NOPE", name, got)
+		}
+	}
+}

@@ -265,6 +265,18 @@ func (inv *Inventory) Lookup(clientID string) Asset {
 	return Asset{HostKey: ClientHostKey(clientID), ClientID: clientID}
 }
 
+// ByID returns a copy of the asset with the given inventory ID. A missing
+// ID, or a nil Inventory, gives an unknown asset: OT and out of scope.
+func (inv *Inventory) ByID(id string) Asset {
+	if inv == nil {
+		return Asset{ID: id}
+	}
+	if a, ok := inv.byID[id]; ok {
+		return a
+	}
+	return Asset{ID: id}
+}
+
 func parseRow(rec []string) (Asset, error) {
 	id, client, fqdn, zone, critical, inScope, hostID := rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6]
 	if !assetIDPattern.MatchString(id) {

@@ -50,21 +50,37 @@ type Config struct {
 	ToolVersion string
 }
 
+// Analysis is the result of one assessment: the report and the data that
+// the report was built from.
+type Analysis struct {
+	Report    report.Report
+	Findings  []detect.Finding
+	Host      asset.Asset
+	ZipSHA256 string
+}
+
 // Run assesses the zip that r holds. It stores the zip first and reads only
 // the stored copy, so the report's hash names the bytes that were analysed.
 // A zip that breaks the collection rules fails whole; a bad row in a good
 // zip is listed in the report and makes it incomplete.
 func Run(r io.Reader, cfg Config) (report.Report, error) {
+	a, err := Analyse(r, cfg)
+	return a.Report, err
+}
+
+// Analyse does the work of Run and also returns the findings, the host asset
+// and the zip hash, so a caller can act on what the report describes.
+func Analyse(r io.Reader, cfg Config) (Analysis, error) {
 	if err := cfg.check(); err != nil {
-		return report.Report{}, err
+		return Analysis{}, err
 	}
 	zipIn, err := cfg.Store.Put(r, cfg.CollectorSHA256)
 	if err != nil {
-		return report.Report{}, fmt.Errorf("assess: store zip: %w", err)
+		return Analysis{}, fmt.Errorf("assess: store zip: %w", err)
 	}
 	c, err := readStored(cfg, zipIn)
 	if err != nil {
-		return report.Report{}, err
+		return Analysis{}, err
 	}
 
 	hostKey := asset.CollectionHostKey(zipIn.SHA256)
@@ -74,7 +90,7 @@ func Run(r io.Reader, cfg Config) (report.Report, error) {
 
 	hits, rejected, stopped, err := parseHits(cfg, c, hostKey)
 	if err != nil {
-		return report.Report{}, err
+		return Analysis{}, err
 	}
 	gaps := c.Gaps()
 	if stopped {
@@ -82,10 +98,10 @@ func Run(r io.Reader, cfg Config) (report.Report, error) {
 	}
 	findings, err := detect.FromYARAHits(hits, cfg.Confidence, c.CreatedAt)
 	if err != nil {
-		return report.Report{}, fmt.Errorf("assess: findings: %w", err)
+		return Analysis{}, fmt.Errorf("assess: findings: %w", err)
 	}
 
-	return report.Build(report.Input{
+	rep, err := report.Build(report.Input{
 		GeneratedAt:     cfg.Now,
 		ToolVersion:     cfg.ToolVersion,
 		ZipSHA256:       zipIn.SHA256,
@@ -101,6 +117,10 @@ func Run(r io.Reader, cfg Config) (report.Report, error) {
 		Findings:        findings,
 		Rejected:        rejected,
 	})
+	if err != nil {
+		return Analysis{}, err
+	}
+	return Analysis{Report: rep, Findings: findings, Host: host, ZipSHA256: zipIn.SHA256}, nil
 }
 
 func (cfg Config) check() error {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -239,5 +240,26 @@ func TestRun_NamesOtherArtifacts(t *testing.T) {
 	r := run(t, zip, config(t, "WS-OFF-17"))
 	if !slices.Equal(r.Collection.NotAnalysed, []string{"Windows.Memory.Acquisition"}) {
 		t.Fatalf("not analysed = %q", r.Collection.NotAnalysed)
+	}
+}
+
+func TestAnalyse_MatchesRun(t *testing.T) {
+	zip := readFixture(t)
+	want := run(t, zip, config(t, "WS-OFF-17"))
+	got, err := Analyse(bytes.NewReader(zip), config(t, "WS-OFF-17"))
+	if err != nil {
+		t.Fatalf("Analyse: %v", err)
+	}
+	if !reflect.DeepEqual(got.Report, want) {
+		t.Errorf("Analyse report differs from Run")
+	}
+	if len(got.Findings) != len(want.Findings) || len(got.Findings) == 0 {
+		t.Errorf("findings = %d, report findings = %d", len(got.Findings), len(want.Findings))
+	}
+	if !got.Host.Verified || got.Host.ID != "WS-OFF-17" {
+		t.Errorf("host = %+v", got.Host)
+	}
+	if got.ZipSHA256 != want.Collection.ZipSHA256 {
+		t.Errorf("zip sha %q, report %q", got.ZipSHA256, want.Collection.ZipSHA256)
 	}
 }

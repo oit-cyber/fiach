@@ -61,3 +61,18 @@ func TestOpenInput_RefusesBadOrUnknownHash(t *testing.T) {
 		t.Fatalf("unknown hash: err = %v", err)
 	}
 }
+
+func TestStore_Collector(t *testing.T) {
+	s := newStore(t, 1<<20)
+	in, err := s.Put(strings.NewReader("zip bytes"), collector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Collector(in.SHA256)
+	if err != nil || got != collector {
+		t.Fatalf("Collector = %q, %v; want %q", got, err, collector)
+	}
+	if _, err := s.Collector(strings.Repeat("a", 64)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown input: err = %v, want ErrNotFound", err)
+	}
+}
