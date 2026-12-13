@@ -159,10 +159,21 @@ that silently drops the tag fails.
 
 `fiach plan` uses a fixed `policy.Policy` value built in `cmd/fiach`: not
 live, no stop, no confidence minimums, `MaxEvidenceAge` 24 h,
-`WindowLimit` 0. Every IT item therefore gets NeedsApproval. The reason the
-plan shows for an IT item is whichever check matched first (for example
-`low-confidence`, because every rule is confidence 0 today); the approver sees
-it as information.
+`WindowLimit` 0. Every IT item therefore gets NeedsApproval. Under this
+policy the `reason` that Decide returns is not a fact about the finding (it is
+`low-confidence` because no minimum is set), so the approver's view does not
+show it. The view shows this line:
+
+```
+approval: required by the triage policy; Fiach takes no automatic action
+```
+
+Then it shows one `concern: <reason> (<fixed text>)` line for each fact that
+`policy.Concerns` reports, or `concern: none found`. The concerns are
+`critical-asset`, `low-confidence` (only when the policy sets a minimum),
+`isolate-needs-two-sources`, `evidence-in-future` and `stale-evidence`, in
+check order. The plan keeps `reason` as Decide returned it, and the action
+log records that.
 
 ### People list (`internal/approval`)
 
@@ -208,6 +219,9 @@ Body fields:
   - `request_id`: 128-bit random, hex
   - `finding_id`, `asset_id`, `host_key`, `asset_class`
   - `verdict`, `reason`, `action`
+  - `concerns`: for a needs-approval item only, the `policy.Concerns` reasons
+    in check order; omitted when empty. `Read` refuses an unknown name, a
+    repeat, a list out of order, or concerns on another verdict.
   - `target`: kind, PID, process start, file path (byte-exact), file SHA-256
   - `evidence_hash`, `observed_at`
 
@@ -282,6 +296,9 @@ from the files given, and an item whose asset is not class IT, known and in
 scope in the given inventory. `-for` is at most 4 h. `not_before` is the
 current time. `approve` does not touch the action log; it may run on the
 approver's own laptop.
+
+`fiach approve -show` prints the item's diff and the file hashes and signs
+nothing.
 
 ### Respond (`internal/respond`)
 

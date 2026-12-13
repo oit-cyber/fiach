@@ -293,6 +293,7 @@ func TestRead_Refuses(t *testing.T) {
 		{"second item has another asset_class", func(b Body) []byte {
 			b.Items[1].AssetClass = "ot"
 			b.Items[1].Verdict = "refuse"
+			b.Items[1].Concerns = nil // a refused item has none
 			return sealBody(t, kOp, b)
 		}, envelope.ErrMalformed, "differs from item 0"},
 		{"over MaxItems", func(b Body) []byte {
@@ -617,5 +618,99 @@ func TestBuild_KeepsRefusedItemWithInexactTarget(t *testing.T) {
 	b.Items[1].Target.FileSHA256 = "not-hex"
 	if _, err := Read(sealBody(t, kOp, b), in.People); err == nil || !strings.Contains(err.Error(), "file_sha256") {
 		t.Errorf("bad sha256 on a refused item: err = %v", err)
+	}
+}
+
+// The IT test host is critical and the test policy sets no evidence age, so
+// a needs-approval item carries critical-asset and stale-evidence.
+func TestBuild_FillsConcernsForNeedsApprovalOnly(t *testing.T) {
+	hk := asset.CollectionHostKey(hex64("1"))
+	_, s, err := Build(testInput(t, itHost(t), finding(hex64("a"), hk)), kOp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := s.Body.Items[0].Concerns, []string{"critical-asset", "stale-evidence"}; !slices.Equal(got, want) {
+		t.Errorf("Concerns = %v, want %v", got, want)
+	}
+
+	// An OT item is refused and carries no concerns, though the finding is
+	// stale (a positive control: the same finding on an IT host has them).
+	_, sOT, err := Build(testInput(t, otHost(t), finding(hex64("c"), hk)), kOp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := sOT.Body.Items[0].Concerns; got != nil {
+		t.Errorf("OT item Concerns = %v, want nil", got)
+	}
+
+	// A clean needs-approval item has none, and Read keeps nil.
+	in := testInput(t, itHost(t), finding(hex64("d"), hk))
+	in.Host.Critical = false
+	in.Policy.MaxEvidenceAge = time.Hour
+	in.Policy.MinConfidence = map[detect.ActionKind]int{detect.ActionKillProcess: 50}
+	in.Policy.WindowLimit = 0
+	_, sClean, err := Build(in, kOp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if it := sClean.Body.Items[0]; it.Verdict != "needs-approval" || it.Concerns != nil {
+		t.Errorf("clean item = %+v", it)
+	}
+}
+
+func TestRead_RefusesBadConcerns(t *testing.T) {
+	people := testPeople(t)
+	cases := []struct {
+		name     string
+		concerns []string
+		verdict  string // "" keeps needs-approval
+		rule     string
+	}{
+		{"unknown concern", []string{"window-limit"}, "", "concerns"},
+		{"hostile concern", []string{"critical-asset\u202e"}, "", "concerns"},
+		{"duplicate", []string{"critical-asset", "critical-asset"}, "", "concerns"},
+		{"out of check order", []string{"stale-evidence", "critical-asset"}, "", "concerns"},
+		{"on a refused item", []string{"critical-asset"}, "refuse", "concerns"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			b := goodBody(t)
+			b.Items[0].Concerns = c.concerns
+			if c.verdict != "" {
+				b.Items[0].Verdict = c.verdict
+			}
+			_, err := Read(sealBody(t, kOp, b), people)
+			if !errors.Is(err, envelope.ErrMalformed) || !strings.Contains(err.Error(), c.rule) {
+				t.Fatalf("err = %v, want ErrMalformed with %q", err, c.rule)
+			}
+			if strings.ContainsRune(err.Error(), '\u202e') {
+				t.Errorf("error carries input bytes: %q", err)
+			}
+		})
+	}
+
+	// An empty list written out is not the canonical form (omitempty drops
+	// it). The envelope layer refuses it before checkBody runs.
+	compact, err := json.Marshal(goodBody(t), json.Deterministic(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	spelled := bytes.Replace(compact, []byte(`"reason":"critical-asset",`), []byte(`"reason":"critical-asset","concerns":[],`), 1)
+	if bytes.Equal(spelled, compact) {
+		t.Fatal("instrument: the empty list was not inserted")
+	}
+	if _, err := Read(resign(kOp, spelled), people); !errors.Is(err, envelope.ErrMalformed) {
+		t.Errorf("empty concerns list: err = %v", err)
+	}
+
+	// Positive controls: every valid list reads, so the cases above fail for
+	// their own defect only.
+	all := []string{"critical-asset", "low-confidence", "isolate-needs-two-sources", "evidence-in-future", "stale-evidence"}
+	for _, ok := range [][]string{nil, {"critical-asset"}, {"stale-evidence"}, all} {
+		b := goodBody(t)
+		b.Items[0].Concerns = ok
+		if _, err := Read(sealBody(t, kOp, b), people); err != nil {
+			t.Errorf("control %v: %v", ok, err)
+		}
 	}
 }

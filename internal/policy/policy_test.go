@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -179,5 +180,80 @@ func TestPolicyHash_ChangesWithEveryField(t *testing.T) {
 		if p.Hash() == base {
 			t.Errorf("changing %s keeps the policy hash", name)
 		}
+	}
+}
+
+func TestConcerns(t *testing.T) {
+	isolate := func(f *detect.Finding) { f.Proposed = detect.ActionIsolateHost; f.Confidence = 99 }
+	future := func(f *detect.Finding) { f.ObservedAt = now.Add(time.Minute) }
+	stale := func(f *detect.Finding) { f.ObservedAt = now.Add(-time.Hour) }
+	cases := []struct {
+		name string
+		f    func(*detect.Finding)
+		a    func(*asset.Asset)
+		p    func(*Policy)
+		want []Reason
+	}{
+		{name: "clean finding", want: nil},
+		{name: "critical asset", a: func(a *asset.Asset) { a.Critical = true }, want: []Reason{ReasonCriticalAsset}},
+		{name: "low confidence", f: func(f *detect.Finding) { f.Confidence = 79 }, want: []Reason{ReasonLowConfidence}},
+		{name: "confidence with a minimum, at minimum", f: func(f *detect.Finding) { f.Confidence = 80 }, want: nil},
+		{name: "confidence with no entry is not a concern", f: func(f *detect.Finding) { f.Confidence = 0 },
+			p: func(p *Policy) { delete(p.MinConfidence, detect.ActionKillProcess) }, want: nil},
+		{name: "confidence with a nil map is not a concern", f: func(f *detect.Finding) { f.Confidence = 0 },
+			p: func(p *Policy) { p.MinConfidence = nil }, want: nil},
+		{name: "confidence with a minimum below 1 is not a concern", f: func(f *detect.Finding) { f.Confidence = 0 },
+			p: func(p *Policy) { p.MinConfidence[detect.ActionKillProcess] = 0 }, want: nil},
+		{name: "single source", f: isolate, p: func(p *Policy) { p.MinConfidence[detect.ActionIsolateHost] = 95 }, want: []Reason{ReasonSingleSource}},
+		{name: "evidence in the future", f: future, want: []Reason{ReasonEvidenceInFuture}},
+		{name: "stale evidence", f: stale, want: []Reason{ReasonStaleEvidence}},
+		// A negative max age makes future evidence also stale, so all five match.
+		{name: "all five, in check order",
+			a:    func(a *asset.Asset) { a.Critical = true },
+			f:    func(f *detect.Finding) { isolate(f); f.Confidence = 1; future(f) },
+			p:    func(p *Policy) { p.MaxEvidenceAge = -time.Hour },
+			want: []Reason{ReasonCriticalAsset, ReasonLowConfidence, ReasonSingleSource, ReasonEvidenceInFuture, ReasonStaleEvidence}},
+		{name: "critical, low confidence, single source and stale",
+			a:    func(a *asset.Asset) { a.Critical = true },
+			f:    func(f *detect.Finding) { isolate(f); f.Confidence = 1; stale(f) },
+			want: []Reason{ReasonCriticalAsset, ReasonLowConfidence, ReasonSingleSource, ReasonStaleEvidence}},
+		{name: "no window, build or refuse reason",
+			a: func(a *asset.Asset) { a.Class = asset.ClassOT; a.InScope = false },
+			p: func(p *Policy) { p.Stop = true; p.WindowLimit = 0 }, want: nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f, a, p := baseFinding(), baseAsset(), basePolicy()
+			if c.f != nil {
+				c.f(&f)
+			}
+			if c.a != nil {
+				c.a(&a)
+			}
+			if c.p != nil {
+				c.p(&p)
+			}
+			got := Concerns(f, a, p, now)
+			if !slices.Equal(got, c.want) {
+				t.Fatalf("Concerns = %v, want %v", got, c.want)
+			}
+			if c.want == nil && got != nil {
+				t.Fatalf("Concerns = %#v, want nil", got)
+			}
+		})
+	}
+}
+
+// The triage policy has no minimum, so confidence 0 is no concern, while
+// Decide still reports low-confidence for it. The two answer different questions.
+func TestConcerns_TriagePolicyHasNoConfidenceConcern(t *testing.T) {
+	f, a := baseFinding(), baseAsset()
+	f.Confidence = 0
+	p := Policy{MaxEvidenceAge: 24 * time.Hour}
+	if got := Concerns(f, a, p, now); got != nil {
+		t.Fatalf("Concerns = %v, want nil", got)
+	}
+	if d := Decide(f, a, p, WindowState{}, now); d.Reason != ReasonLowConfidence {
+		t.Fatalf("Decide reason = %s, want low-confidence", d.Reason)
 	}
 }

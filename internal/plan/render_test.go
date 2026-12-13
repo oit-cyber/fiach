@@ -234,32 +234,93 @@ func TestRender_AutoSaysNoAction(t *testing.T) {
 	}
 }
 
-// The approver must see why the item exists and how old the evidence is.
-func TestRender_DiffShowsReasonAndEvidenceTime(t *testing.T) {
+const wantApprovalLine = "approval: required by the triage policy; Fiach takes no automatic action"
+
+// The approver must see the approval line, the concerns and how old the
+// evidence is. The line that said "reason" is gone: it named a check that
+// said nothing about the finding.
+func TestRender_DiffShowsApprovalConcernsAndEvidenceTime(t *testing.T) {
 	for _, a := range actions {
 		it := renderItem(a)
 		it.Reason = "odd\u202e reason"
+		it.Concerns = []string{"critical-asset", "stale-evidence"}
 		got := Render(it)
 		text := joined(got)
 		for _, want := range []string{
-			fmt.Sprintf("reason: %q", it.Reason),
+			wantApprovalLine,
+			"concern: critical-asset (the asset is marked critical)",
+			"concern: stale-evidence (the evidence is older than 24 hours)",
 			"evidence observed: 2026-12-12T09:02:11Z",
 		} {
 			if !strings.Contains(text, want) {
 				t.Errorf("%s: missing %q in:\n%s", a, want, text)
 			}
 		}
-		if got[0] != `host "WS-OFF-17" (IT)` {
-			t.Errorf("%s: head line moved: %q", a, got[0])
+		if strings.Contains(text, "reason:") || strings.Contains(text, "odd") {
+			t.Errorf("%s: the reason is still shown:\n%s", a, text)
+		}
+		if got[0] != `host "WS-OFF-17" (IT)` || got[1] != wantApprovalLine {
+			t.Errorf("%s: head lines moved: %q", a, got[:2])
 		}
 		for _, l := range got {
-			if strings.ContainsRune(l, '\u202e') {
-				t.Errorf("%s: raw U+202E in %q", a, l)
-			}
 			// IT diffs say "kill" by design. Only the new lines must pass.
-			if (strings.HasPrefix(l, "reason:") || strings.HasPrefix(l, "evidence observed:")) && violatesOT(l) {
+			if (strings.HasPrefix(l, "approval:") || strings.HasPrefix(l, "concern:") || strings.HasPrefix(l, "evidence observed:")) && violatesOT(l) {
 				t.Errorf("%s: OT checker flags %q", a, l)
 			}
+		}
+	}
+}
+
+func TestRender_ConcernText(t *testing.T) {
+	want := map[string]string{
+		"critical-asset":            "the asset is marked critical",
+		"low-confidence":            "the finding confidence is below the policy minimum",
+		"isolate-needs-two-sources": "only one source supports isolation",
+		"evidence-in-future":        "the evidence time is after the plan time",
+		"stale-evidence":            "the evidence is older than 24 hours",
+	}
+	for reason, text := range want {
+		it := renderItem("isolate-host")
+		it.Concerns = []string{reason}
+		line := "concern: " + reason + " (" + text + ")"
+		if !slices.Contains(Render(it), line) {
+			t.Errorf("missing %q in %q", line, Render(it))
+		}
+		if violatesOT(line) {
+			t.Errorf("OT checker flags %q", line)
+		}
+	}
+}
+
+func TestRender_NoConcernsSaysNone(t *testing.T) {
+	for _, c := range [][]string{nil, {}} {
+		it := renderItem("kill-process")
+		it.Concerns = c
+		if !slices.Contains(Render(it), "concern: none found") {
+			t.Errorf("Concerns %#v: missing none line in %q", c, Render(it))
+		}
+	}
+	// Positive control: a real concern removes the none line.
+	it := renderItem("kill-process")
+	it.Concerns = []string{"critical-asset"}
+	if slices.Contains(Render(it), "concern: none found") {
+		t.Error("none line shown with a concern")
+	}
+}
+
+// Render must not trust Read: an unknown concern shows escaped, with no text
+// from the input other than its %q form.
+func TestRender_UnknownConcernIsEscaped(t *testing.T) {
+	it := renderItem("kill-process")
+	it.Concerns = []string{"evil\u202e\n"}
+	lines := Render(it)
+	want := fmt.Sprintf("concern: unknown %q", "evil\u202e\n")
+	if !slices.Contains(lines, want) {
+		t.Fatalf("missing %q in %q", want, lines)
+	}
+	for _, l := range lines {
+		if strings.ContainsAny(l, "\u202e\n") {
+			t.Errorf("raw hostile byte in %q", l)
 		}
 	}
 }

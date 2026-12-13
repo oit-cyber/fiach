@@ -357,7 +357,7 @@ func TestApprove_ShowPrintsAndWritesNothing(t *testing.T) {
 	if code != exitClean {
 		t.Fatalf("exit %d, %s", code, stderr)
 	}
-	for _, want := range []string{"People list SHA-256:", "Inventory SHA-256:", "Request: " + item.RequestID, "reason:", "evidence observed:"} {
+	for _, want := range []string{"People list SHA-256:", "Inventory SHA-256:", "Request: " + item.RequestID, "approval: required by the triage policy", "concern: ", "evidence observed:"} {
 		if !strings.Contains(stdout, want) {
 			t.Errorf("stdout lacks %q:\n%s", want, stdout)
 		}

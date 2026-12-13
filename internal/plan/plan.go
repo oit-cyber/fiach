@@ -52,7 +52,11 @@ type Item struct {
 	AssetClass string `json:"asset_class"` // "it" or "ot"
 	Verdict    string `json:"verdict"`
 	Reason     string `json:"reason"`
-	Action     string `json:"action"`
+	// Concerns lists every check that policy.Concerns reports, in check
+	// order. Only a needs-approval item has any. Reason keeps what Decide
+	// returned, and the action log records that.
+	Concerns []string `json:"concerns,omitempty"`
+	Action   string   `json:"action"`
 	// Target keeps the file path byte-exact.
 	Target       approval.Target `json:"target"`
 	EvidenceHash string          `json:"evidence_hash"`
@@ -205,10 +209,16 @@ func decide(in Input, f detect.Finding, rnd io.Reader) (Item, error) {
 	if in.Host.Class == asset.ClassIT {
 		class = "it"
 	}
+	var concerns []string
+	if d.Verdict == policy.NeedsApproval {
+		for _, r := range policy.Concerns(f, in.Host, in.Policy, in.Now) {
+			concerns = append(concerns, string(r))
+		}
+	}
 	t := f.Target
 	return Item{
 		RequestID: id, FindingID: f.ID, AssetID: assetID, HostKey: f.HostKey, AssetClass: class,
-		Verdict: d.Verdict.String(), Reason: string(d.Reason), Action: action,
+		Verdict: d.Verdict.String(), Reason: string(d.Reason), Concerns: concerns, Action: action,
 		Target: approval.Target{
 			Kind: kind, PID: t.PID, ProcessStart: t.ProcessStart.UTC(),
 			FilePath: t.FilePath, FileSHA256: t.FileSHA256,
@@ -317,6 +327,8 @@ func checkItem(it Item) string {
 		return "an ot item must be refused"
 	case !printableLower(it.Reason, maxReasonBytes):
 		return "reason is not 1 to 64 lowercase letters and hyphens"
+	case !concernsValid(it.Concerns, it.Verdict):
+		return "concerns are not a subset of the five concern reasons in check order, on a needs-approval item"
 	case it.Action != "kill-process" && it.Action != "quarantine-file" && it.Action != "isolate-host":
 		return "action is unknown"
 	case it.Target.Kind != "process" && it.Target.Kind != "file":
@@ -333,6 +345,32 @@ func checkItem(it Item) string {
 		return "observed_at is missing"
 	}
 	return ""
+}
+
+// concernOrder is the order of the checks that policy.Concerns reports.
+var concernOrder = []policy.Reason{
+	policy.ReasonCriticalAsset, policy.ReasonLowConfidence, policy.ReasonSingleSource,
+	policy.ReasonEvidenceInFuture, policy.ReasonStaleEvidence,
+}
+
+// concernsValid reports whether concerns is empty, or the item needs
+// approval and the list holds known names with no repeat, in check order.
+func concernsValid(concerns []string, verdict string) bool {
+	if len(concerns) == 0 {
+		return true
+	}
+	if verdict != policy.NeedsApproval.String() {
+		return false
+	}
+	next := 0 // index in concernOrder where the next name may start
+	for _, c := range concerns {
+		i := slices.IndexFunc(concernOrder[next:], func(r policy.Reason) bool { return string(r) == c })
+		if i < 0 {
+			return false // unknown, repeated or out of order
+		}
+		next += i + 1
+	}
+	return true
 }
 
 // targetFits reports whether t is an exact target for action. The action and

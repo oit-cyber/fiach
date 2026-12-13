@@ -150,11 +150,11 @@ func decideVerdict(f detect.Finding, a asset.Asset, p Policy, s WindowState, now
 		return NeedsApproval, ReasonCriticalAsset
 	case !meetsConfidence(f, p):
 		return NeedsApproval, ReasonLowConfidence
-	case f.Proposed == detect.ActionIsolateHost && sourceCount(f) < 2:
+	case singleSource(f):
 		return NeedsApproval, ReasonSingleSource
-	case f.ObservedAt.After(now):
+	case evidenceInFuture(f, now):
 		return NeedsApproval, ReasonEvidenceInFuture
-	case now.Sub(f.ObservedAt) > p.MaxEvidenceAge:
+	case staleEvidence(f, p, now):
 		return NeedsApproval, ReasonStaleEvidence
 	case s.AutoActions < 0 || s.AutoActions >= p.WindowLimit:
 		return NeedsApproval, ReasonWindowLimit
@@ -183,12 +183,64 @@ func exactTarget(f detect.Finding) bool {
 	return false
 }
 
+// Concerns returns, in check order, every fact about f and a that checks 5 to
+// 8 would report: the asset is critical, the confidence is below a minimum
+// that the policy sets, one source backs an isolate, the evidence is dated
+// after now, or the evidence is older than the policy allows. It never
+// returns a Refuse, window or build reason, and it returns nil when nothing
+// matches. Decide stops at the first match, so an approver who reads only
+// the Decide reason misses the others.
+//
+// With no minimum set for the action, confidence is not a concern: Decide
+// reports ReasonLowConfidence then because nothing may act alone, and that
+// says nothing about this finding.
+func Concerns(f detect.Finding, a asset.Asset, p Policy, now time.Time) []Reason {
+	var out []Reason
+	if a.Critical {
+		out = append(out, ReasonCriticalAsset)
+	}
+	if belowMinimum(f, p) {
+		out = append(out, ReasonLowConfidence)
+	}
+	if singleSource(f) {
+		out = append(out, ReasonSingleSource)
+	}
+	if evidenceInFuture(f, now) {
+		out = append(out, ReasonEvidenceInFuture)
+	}
+	if staleEvidence(f, p, now) {
+		out = append(out, ReasonStaleEvidence)
+	}
+	return out
+}
+
 // meetsConfidence reports whether f's confidence reaches p's minimum for its
 // action. A minimum below 1 never passes, and a missing entry reads as 0: an
 // unrated rule has confidence 0 and must not act alone.
 func meetsConfidence(f detect.Finding, p Policy) bool {
 	minimum := p.MinConfidence[f.Proposed]
 	return minimum >= 1 && f.Confidence >= minimum
+}
+
+// belowMinimum reports whether the policy sets a minimum for f's action and
+// f's confidence is under it. It is false when no minimum is set, which
+// meetsConfidence also treats as a failure to pass.
+func belowMinimum(f detect.Finding, p Policy) bool {
+	minimum := p.MinConfidence[f.Proposed]
+	return minimum >= 1 && f.Confidence < minimum
+}
+
+// singleSource reports an isolate that fewer than two sources back.
+func singleSource(f detect.Finding) bool {
+	return f.Proposed == detect.ActionIsolateHost && sourceCount(f) < 2
+}
+
+func evidenceInFuture(f detect.Finding, now time.Time) bool {
+	return f.ObservedAt.After(now)
+}
+
+func staleEvidence(f detect.Finding, p Policy, now time.Time) bool {
+	return now.Sub(f.ObservedAt) > p.MaxEvidenceAge
 }
 
 // sourceCount is the number of distinct sources behind f. A source listed
