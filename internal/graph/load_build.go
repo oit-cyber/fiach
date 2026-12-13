@@ -152,6 +152,7 @@ func (l *loader) unverifiedHost(zipSHA, claimedID string) nodeID {
 		"class":      storage.StringValue("OT"),
 		"zone":       storage.StringValue(unknownZone),
 		"claimed_id": storage.StringValue(claimedID),
+		"in_scope":   storage.BoolValue(false), // the inventory does not hold it
 	})
 	l.p.plainEdge(EdgeInZone, id, l.zoneNode(unknownZone, unknownZone), nil)
 	return id
@@ -203,9 +204,10 @@ func (l *loader) peerHost(addr netip.Addr) nodeID {
 		zoneID, class, zoneClass = z.ID, classText(z.Class), classText(z.Class)
 	}
 	id := l.p.node(LabelHost, Key(LabelHost, zoneID, text), map[string]storage.Value{
-		"class": storage.StringValue(class),
-		"zone":  storage.StringValue(zoneID),
-		"ips":   mustList([]string{text}),
+		"class":    storage.StringValue(class),
+		"zone":     storage.StringValue(zoneID),
+		"ips":      mustList([]string{text}),
+		"in_scope": storage.BoolValue(false), // no inventory row: outside the authority scope
 	})
 	l.p.plainEdge(EdgeInZone, id, l.zoneNode(zoneID, zoneClass), nil)
 	return id

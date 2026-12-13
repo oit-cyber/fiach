@@ -222,11 +222,14 @@ func (l *loader) addCollection(i int, ref CollectionRef) error {
 	return nil
 }
 
-// addFlow adds the edge of one connection row. A listener gives none. A row
+// addFlow adds the edge of one connection row. A LISTEN row gives none. A row
 // on a port that this host listens on is a flow from the peer to this host.
 // Any other row is a flow from this host to the peer.
 func (l *loader) addFlow(st collectionState, cn velociraptor.Connection, listeners map[string]bool) {
-	if isListener(cn) {
+	// A LISTEN row is no flow and is not a skipped peer. Any other row with
+	// no usable remote address (an unspecified one) reaches skipPeer below
+	// and is counted.
+	if strings.EqualFold(cn.State, "LISTEN") {
 		return
 	}
 	remote := cn.Remote.Addr().Unmap()

@@ -1410,6 +1410,106 @@ func fixtureZones(t *testing.T) string {
 	return string(b)
 }
 
+func TestLoad_UnspecifiedRemoteIsCountedAsSkipped(t *testing.T) {
+	// A UDP row with no state and an unspecified remote is not a listener
+	// row: it gives no edge and the summary counts it.
+	udp := `{"Proto":"udp","LocalIP":"192.0.2.10","LocalPort":5353,"RemoteIP":"0.0.0.0","RemotePort":0,"State":"","Pid":2,"Process":"mdns.exe"}` + "\n"
+	listen := `{"Proto":"tcp","LocalIP":"0.0.0.0","LocalPort":445,"RemoteIP":"0.0.0.0","RemotePort":0,"State":"LISTEN","Pid":4,"Process":"System"}` + "\n"
+	e := newLoadEnv(t)
+	sum := e.loadBase(func(r map[string]string) { r[artifactConnections] = udp + listen })
+	if sum.SkippedPeers != 1 {
+		t.Errorf("SkippedPeers = %d, want 1 (the UDP row, not the LISTEN row)", sum.SkippedPeers)
+	}
+	if n := len(e.visible(EdgeFlowsTo)); n != 0 {
+		t.Errorf("FLOWS_TO edges = %d, want 0", n)
+	}
+	// Positive control: the LISTEN row alone counts nothing.
+	e2 := newLoadEnv(t)
+	if sum := e2.loadBase(func(r map[string]string) { r[artifactConnections] = listen }); sum.SkippedPeers != 0 {
+		t.Errorf("control: SkippedPeers = %d, want 0", sum.SkippedPeers)
+	}
+}
+
+func TestLoad_PeerAndUnverifiedHostsAreOutOfScope(t *testing.T) {
+	e := newLoadEnv(t)
+	conn := func(remote string) string {
+		return `{"Proto":"tcp","LocalIP":"192.0.2.10","LocalPort":49152,"RemoteIP":"` + remote + `","RemotePort":443,"State":"ESTABLISHED","Pid":1,"Process":"a.exe"}` + "\n"
+	}
+	rows := baseRows(t)
+	rows[artifactConnections] = conn("2001:db8::99") + conn("203.0.113.9") + conn("198.51.100.99")
+	wrong := zipHost{wsEng1.hostname, wsEng1.fqdn, "11111111-2222-3333-4444-555555555555"}
+	ref := e.ref(buildZip(t, wrong, rows), "WS-ENG-1")
+	e.load(ref)
+	hosts := []*storage.Node{
+		e.node(LabelHost, "unknown", "2001:db8::99"),
+		e.node(LabelHost, "dmz", "203.0.113.9"),
+		e.node(LabelHost, "ot-cell", "198.51.100.99"),
+		e.node(LabelHost, asset.CollectionHostKey(ref.ZipSHA256)),
+	}
+	for i, h := range hosts {
+		if h == nil {
+			t.Fatalf("host %d is missing", i)
+		}
+		if v, ok := flag(h.Properties, "in_scope"); !ok || v {
+			t.Errorf("host %d: in_scope = %v (present %v), want false: the inventory does not hold it", i, v, ok)
+		}
+	}
+	// Positive control: an inventory host keeps the inventory's scope.
+	if v, ok := flag(e.node(LabelHost, "PLC-1").Properties, "in_scope"); !ok || !v {
+		t.Errorf("control: PLC-1 in_scope = %v (present %v), want true", v, ok)
+	}
+}
+
+func TestLoad_OnEncryptedStore(t *testing.T) {
+	e := newLoadEnv(t)
+	dir := filepath.Join(t.TempDir(), "graph")
+	key := testKey(9)
+	s, err := Open(dir, key, "cust-a")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	e.s = s
+	bundle, _, _ := bundleFile(t, recEditor, recPLC)
+	rows := baseRows(t)
+	rows[artifactYaraHits] = fixtureRows(t, "yarahits")
+	in := e.input(e.ref(buildZip(t, wsEng1, rows), "WS-ENG-1"))
+	in.Bundle = bundle
+	if _, err := s.Load(in); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	n1, ed1 := e.totals()
+	if _, err := s.Load(in); err != nil {
+		t.Fatalf("rerun: %v", err)
+	}
+	if n2, ed2 := e.totals(); n1 != n2 || ed1 != ed2 || n1 == 0 {
+		t.Fatalf("counts changed on rerun: nodes %d -> %d, edges %d -> %d", n1, n2, ed1, ed2)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Reopen: what the load wrote is what a later query reads.
+	s, err = Open(dir, key, "cust-a")
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	e.s = s
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
+	if cov := e.coverage("WS-ENG-1"); !cov.Collected || len(cov.FindingIDs) != 1 {
+		t.Errorf("coverage after reopen = %+v", cov)
+	}
+	if n := len(e.visible(EdgeFlowsTo)); n != 1 {
+		t.Errorf("visible FLOWS_TO edges after reopen = %d, want 1", n)
+	}
+	if r := e.cveOf("Example Editor", "1.5.0"); !r.Checked || !slices.Equal(cveIDs(r), []string{"CVE-2099-0100"}) {
+		t.Errorf("CVE result after reopen = %+v", r)
+	}
+}
+
 func TestLoad_RefusesBadInput(t *testing.T) {
 	e := newLoadEnv(t)
 	in := e.input(CollectionRef{ZipSHA256: "not-a-hash", AssetID: "WS-ENG-1"})
