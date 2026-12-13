@@ -1093,6 +1093,89 @@ func TestLoad_CoverageStoredOnCollection(t *testing.T) {
 	})
 }
 
+const conduitRows = "from_zone,to_zone,protocol,port,description\n" +
+	"it-lan,ot-cell,tcp,443,Synthetic historian sync\n" +
+	"it-lan,ot-cell,tcp,102,Synthetic engineering\n" +
+	"ot-cell,it-lan,udp,514,Synthetic log feed\n" +
+	"dmz,ot-cell,tcp,80,Synthetic second source into one zone\n"
+
+// conduitServices returns the CONDUIT edges as "from -> to" to services.
+func (e *loadEnv) conduitServices() map[string][]string {
+	e.t.Helper()
+	got := map[string][]string{}
+	for _, ed := range e.edges(EdgeConduit) {
+		from, to := e.endpoints(ed)
+		got[str(from.Properties, "id")+" -> "+str(to.Properties, "id")] = listOf[string](e.t, ed.Properties, "services")
+	}
+	return got
+}
+
+func TestLoad_ConduitsAndZonesInStore(t *testing.T) {
+	e := newLoadEnv(t)
+	if err := e.zones.LoadConduits(strings.NewReader(conduitRows)); err != nil {
+		t.Fatal(err)
+	}
+	// No collection: the register is not per collection, so a load with none
+	// still writes it.
+	e.load()
+
+	classes := map[string]string{}
+	for _, z := range e.nodes(LabelZone) {
+		classes[str(z.Properties, "id")] = str(z.Properties, "class")
+	}
+	if want := map[string]string{"it-lan": "IT", "ot-cell": "OT", "dmz": "IT"}; fmt.Sprint(classes) != fmt.Sprint(want) {
+		t.Errorf("Zone nodes = %v, want every register zone: %v", classes, want)
+	}
+	want := map[string][]string{
+		"it-lan -> ot-cell": {"tcp/102", "tcp/443"},
+		"ot-cell -> it-lan": {"udp/514"},
+		"dmz -> ot-cell":    {"tcp/80"},
+	}
+	if got := e.conduitServices(); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("CONDUIT edges = %v, want %v", got, want)
+	}
+
+	// A load replaces the whole conduit set: a conduit that the register no
+	// longer holds leaves the store.
+	reg, err := zone.LoadZones(strings.NewReader(fixtureZones(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.LoadConduits(strings.NewReader("from_zone,to_zone,protocol,port,description\nit-lan,ot-cell,tcp,443,Synthetic historian sync\n")); err != nil {
+		t.Fatal(err)
+	}
+	in := e.input()
+	in.Zones = reg
+	if _, err := e.s.Load(in); err != nil {
+		t.Fatal(err)
+	}
+	want = map[string][]string{"it-lan -> ot-cell": {"tcp/443"}}
+	if got := e.conduitServices(); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("CONDUIT edges after a smaller register = %v, want %v", got, want)
+	}
+
+	// A register with no conduit clears them all.
+	in.Zones, err = zone.LoadZones(strings.NewReader(fixtureZones(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.Load(in); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.conduitServices(); len(got) != 0 {
+		t.Errorf("CONDUIT edges after a register with none = %v", got)
+	}
+}
+
+func fixtureZones(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile("testdata/zones.csv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
 func TestLoad_RefusesBadInput(t *testing.T) {
 	e := newLoadEnv(t)
 	in := e.input(CollectionRef{ZipSHA256: "not-a-hash", AssetID: "WS-ENG-1"})

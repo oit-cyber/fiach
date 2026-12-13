@@ -231,6 +231,21 @@ func (w *edgeWriter) write(id edgeID, es *edgeSpec, from, to uint64) error {
 	return nil
 }
 
+// dropOtherConduits deletes every stored CONDUIT edge that this load did not
+// write. The zone register is not per collection, so a load replaces the
+// whole conduit set: a conduit that the site removed must not stay.
+func (s *Store) dropOtherConduits(kept map[[2]uint64]bool) error {
+	for _, e := range s.gs.GetEdgesByTypeForTenant(s.tenant, EdgeConduit) {
+		if kept[[2]uint64{e.FromNodeID, e.ToNodeID}] {
+			continue
+		}
+		if err := s.gs.DeleteEdgeForTenant(e.ID, s.tenant); err != nil {
+			return errors.New("graph: delete a stale CONDUIT edge")
+		}
+	}
+	return nil
+}
+
 // write follows the import mode of hunter-killer.md: collections open, the
 // data, then each collection complete with its coverage.
 func (s *Store) write(p *plan) error {
@@ -259,6 +274,7 @@ func (s *Store) write(p *plan) error {
 	}
 
 	w := &edgeWriter{s: s, byFrom: map[uint64]map[edgeSlot]*storage.Edge{}}
+	conduits := map[[2]uint64]bool{} // CONDUIT edges of this load, by (from, to)
 	edgeIDs := slices.SortedFunc(maps.Keys(p.edges), edgeID.compare)
 	for _, id := range edgeIDs {
 		from, okFrom := ids[id.from]
@@ -269,6 +285,12 @@ func (s *Store) write(p *plan) error {
 		if err := w.write(id, p.edges[id], from, to); err != nil {
 			return err
 		}
+		if id.typ == EdgeConduit {
+			conduits[[2]uint64{from, to}] = true
+		}
+	}
+	if err := s.dropOtherConduits(conduits); err != nil {
+		return err
 	}
 
 	if s.afterData != nil {

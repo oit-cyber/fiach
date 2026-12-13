@@ -37,6 +37,7 @@ func newLoader(in LoadInput) *loader {
 
 // build reads every input and the bundle. It writes nothing to the graph.
 func (l *loader) build() (*plan, LoadSummary, error) {
+	l.addZones()
 	l.addInventory()
 	for i, ref := range l.in.Collections {
 		if err := l.addCollection(i, ref); err != nil {
@@ -216,6 +217,29 @@ func (l *loader) softwareNode(source, vendor, name, version string) nodeID {
 		"name":    storage.StringValue(name),
 		"version": storage.StringValue(version),
 	})
+}
+
+// addZones adds a Zone node for every zone of the register, and one CONDUIT
+// edge for each (from zone, to zone) with the sorted set of proto/port
+// services that the register declares. The register is not per collection,
+// so nothing here depends on a Collection. Write replaces the whole stored
+// conduit set with this one.
+func (l *loader) addZones() {
+	for _, z := range l.in.Zones.Zones() {
+		l.zoneNode(z.ID, classText(z.Class))
+	}
+	type pair struct{ from, to string }
+	services := map[pair][]string{}
+	for _, c := range l.in.Zones.Conduits() {
+		k := pair{c.From, c.To}
+		services[k] = append(services[k], portKey(c.Proto, c.Port))
+	}
+	for k, svc := range services {
+		slices.Sort(svc)
+		l.p.plainEdge(EdgeConduit, nodeID{LabelZone, Key(LabelZone, k.from)}, nodeID{LabelZone, Key(LabelZone, k.to)}, map[string]storage.Value{
+			"services": mustList(svc),
+		})
+	}
 }
 
 // addInventory adds every inventory asset, and the firmware of each asset
