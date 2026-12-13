@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"errors"
 	"slices"
 	"testing"
 
@@ -96,4 +97,79 @@ func TestContradiction_TwoZipsOneAsset(t *testing.T) {
 	if p := res.Hosts[hk("PLC-1")]; p.Contradicted {
 		t.Errorf("control: PLC-1 = %+v is contradicted", p)
 	}
+}
+
+// stoppedLoad runs a load of these refs that stops after the data writes, so
+// the Collections of the refs stay open.
+func (s *site) stoppedLoad(refs ...CollectionRef) {
+	s.t.Helper()
+	injected := errors.New("injected after the data")
+	s.s.afterData = func() error { return injected }
+	defer func() { s.s.afterData = nil }()
+	if _, err := s.s.Load(s.input(refs...)); !errors.Is(err, injected) {
+		s.t.Fatalf("stopped Load error = %v, want the injected stop", err)
+	}
+}
+
+// A reload that stops leaves its Collection open. An open Collection must not
+// clear a contradiction: the stop must not turn an OT answer into IT.
+func TestContradiction_StoppedReloadKeepsIt(t *testing.T) {
+	t.Run("a stopped reload of the contradicting zip", func(t *testing.T) {
+		s := newSite(t, invWS, invP1)
+		s.collect("WS-ENG-1", wsEng1, wsToPLC())
+		s.collect("WS-ENG-1", wrongID, nil)
+		s.load()
+		res := s.reach(DefaultLimits)
+		if h := res.Hosts[hk("WS-ENG-1")]; h.Class != "OT" || !h.Contradicted || len(res.Paths) != 0 {
+			t.Fatalf("control: load 1 WS-ENG-1 = %+v, paths %d, want OT, contradicted, 0 paths", h, len(res.Paths))
+		}
+		s.stoppedLoad(s.refs[1])
+		res = s.reach(DefaultLimits)
+		h := res.Hosts[hk("WS-ENG-1")]
+		if h.Class != "OT" || !h.Contradicted || !slices.Equal(h.Mismatches, []string{asset.MismatchHostID}) {
+			t.Errorf("after the stop WS-ENG-1 = %+v, want OT, contradicted, mismatch %q", h, asset.MismatchHostID)
+		}
+		if len(res.Paths) != 0 {
+			t.Errorf("after the stop paths = %d, want 0", len(res.Paths))
+		}
+		// Positive control: the reload that completes still contradicts.
+		s.loadEnv.load(s.refs[1])
+		if h := s.reach(DefaultLimits).Hosts[hk("WS-ENG-1")]; !h.Contradicted {
+			t.Errorf("control: after the completed reload WS-ENG-1 = %+v, want contradicted", h)
+		}
+	})
+	t.Run("a stopped reload of a zip that now verifies", func(t *testing.T) {
+		s := newSite(t, invWSNotEnrolled, invP1)
+		s.collect("WS-ENG-1", wsEng1, wsToPLC())
+		s.load()
+		if h := s.reach(DefaultLimits).Hosts[hk("WS-ENG-1")]; !h.Contradicted {
+			t.Fatalf("control: load 1 WS-ENG-1 = %+v, want contradicted", h)
+		}
+		// The inventory is corrected, and the reload stops before it ends.
+		s.setInventory(invWS, invP1)
+		s.stoppedLoad(s.refs...)
+		res := s.reach(DefaultLimits)
+		if h := res.Hosts[hk("WS-ENG-1")]; h.Class != "OT" || !h.Contradicted {
+			t.Errorf("after the stop WS-ENG-1 = %+v, want OT and contradicted until the reload completes", h)
+		}
+		// Positive control: the completed reload clears it (case C1).
+		s.load()
+		res = s.reach(DefaultLimits)
+		if h := res.Hosts[hk("WS-ENG-1")]; h.Class != "IT" || h.Contradicted || len(res.Paths) != 1 {
+			t.Errorf("control: after the completed reload WS-ENG-1 = %+v, paths %d, want IT, clear, 1 path", h, len(res.Paths))
+		}
+	})
+	t.Run("a stopped reload of a zip that now contradicts", func(t *testing.T) {
+		s := newSite(t, invWS, invP1)
+		s.collect("WS-ENG-1", wsEng1, wsToPLC())
+		s.load()
+		if h := s.reach(DefaultLimits).Hosts[hk("WS-ENG-1")]; h.Contradicted || h.Class != "IT" {
+			t.Fatalf("control: load 1 WS-ENG-1 = %+v, want IT and clear", h)
+		}
+		s.setInventory(invWSNotEnrolled, invP1)
+		s.stoppedLoad(s.refs...)
+		if h := s.reach(DefaultLimits).Hosts[hk("WS-ENG-1")]; h.Class != "OT" || !h.Contradicted {
+			t.Errorf("after the stop WS-ENG-1 = %+v, want OT and contradicted: the new claim contradicts", h)
+		}
+	})
 }

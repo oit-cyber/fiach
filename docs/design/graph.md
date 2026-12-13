@@ -170,6 +170,13 @@ reports identity mismatches. The View derives this from the Collection
 nodes on each read, so a second load that verifies the same zip clears it. A
 contradicted Host counts as OT.
 
+An open Collection (a reload that has not completed) counts only to set a
+contradiction, never to clear one. The Collection node keeps the claim of the
+last complete load in `claimed_id`, `host` and `mismatches`. The claim of the
+load in progress goes to the `pending_` copies. The stored claim and the
+pending claim each contradict, so a reload that stops keeps the earlier
+answer. Only a reload that completes and verifies clears it.
+
 The key recipe follows `hunter-killer.md`: SHA-256 of the natural-key fields
 joined by byte 0x1f, versioned.
 

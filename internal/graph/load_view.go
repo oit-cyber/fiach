@@ -14,26 +14,35 @@ import (
 // completeCollectionNodes returns the Collection nodes whose status is
 // complete, by node ID, and the set of their keys.
 func (s *Store) completeCollectionNodes() (byID map[uint64]*storage.Node, keys map[string]bool, err error) {
+	byID, keys, _, err = s.collectionNodes()
+	return byID, keys, err
+}
+
+// collectionNodes is completeCollectionNodes that also returns the Collection
+// nodes whose status is open.
+func (s *Store) collectionNodes() (byID map[uint64]*storage.Node, keys map[string]bool, open []*storage.Node, err error) {
 	nodes, err := s.gs.GetNodesByLabelForTenant(s.tenant, LabelCollection)
 	if err != nil {
-		return nil, nil, errors.New("graph: read collections")
+		return nil, nil, nil, errors.New("graph: read collections")
 	}
 	byID, keys = map[uint64]*storage.Node{}, map[string]bool{}
 	for _, n := range nodes {
 		status, err := n.Properties["status"].AsString()
 		if err != nil {
-			return nil, nil, errors.New("graph: a Collection node has no status")
+			return nil, nil, nil, errors.New("graph: a Collection node has no status")
 		}
 		key, err := n.Properties[keyProperty].AsString()
 		if err != nil {
-			return nil, nil, errors.New("graph: a Collection node has no key")
+			return nil, nil, nil, errors.New("graph: a Collection node has no key")
 		}
 		if status == statusComplete {
 			byID[n.ID] = n
 			keys[key] = true
+		} else {
+			open = append(open, n)
 		}
 	}
-	return byID, keys, nil
+	return byID, keys, open, nil
 }
 
 // completeCollections returns the keys of the Collection nodes whose status
@@ -82,7 +91,7 @@ func (s *Store) View() (*View, error) {
 	// The generation is read before the data, so a Load that begins during
 	// the reads makes the View stale and not silently mixed.
 	gen := s.loadGen.Load()
-	byID, keys, err := s.completeCollectionNodes()
+	byID, keys, open, err := s.collectionNodes()
 	if err != nil {
 		return nil, err
 	}
@@ -90,7 +99,7 @@ func (s *Store) View() (*View, error) {
 	if err != nil {
 		return nil, errors.New("graph: read the Meta node")
 	}
-	contradicted, err := contradictions(byID)
+	contradicted, err := contradictions(byID, open)
 	if err != nil {
 		return nil, err
 	}
@@ -120,36 +129,58 @@ func (s *Store) View() (*View, error) {
 	return v, nil
 }
 
-// contradictions derives, from the complete Collections, the inventory
-// assets that a collection contradicts. An asset is contradicted while a
-// complete Collection claims it and either names another Host as its own or
-// reports a failed identity check. Nothing on the Host node records it, so a
-// rerun that verifies the same zip clears it: the Collection then names the
-// asset's Host and reports no failed check. The result holds, by Host key,
-// the sorted union of the failed checks.
-func contradictions(complete map[uint64]*storage.Node) (map[string][]string, error) {
+// contradictions derives, from the Collections, the inventory assets that a
+// Collection contradicts. An asset is contradicted while a Collection claims
+// it and either names another Host as its own or reports a failed identity
+// check. Nothing on the Host node records it, so a rerun that verifies the
+// same zip clears it: the Collection then names the asset's Host and reports
+// no failed check. The result holds, by Host key, the sorted union of the
+// failed checks.
+//
+// An open Collection counts only to set a contradiction, never to clear one.
+// Its stored claim is the claim of the last complete load, and its pending
+// claim is the claim of the load that is not yet complete. Either one
+// contradicts. A stopped reload therefore keeps the earlier answer, and only
+// a reload that completes and verifies clears it.
+func contradictions(complete map[uint64]*storage.Node, open []*storage.Node) (map[string][]string, error) {
 	sets := map[string]map[string]bool{}
-	for _, n := range complete {
-		claimed := propString(n.Properties, "claimed_id")
+	add := func(n *storage.Node, prefix string) error {
+		claimed := propString(n.Properties, prefix+"claimed_id")
 		if claimed == "" {
-			return nil, errors.New("graph: a complete Collection node has no claimed_id")
+			return errors.New("graph: a Collection node has no claimed_id")
 		}
 		var failed []string
-		if raw, ok := n.Properties["mismatches"]; ok {
+		if raw, ok := n.Properties[prefix+"mismatches"]; ok {
 			var err error
 			if failed, err = decodeStrings(raw); err != nil {
-				return nil, err
+				return err
 			}
 		}
 		key := Key(LabelHost, claimed)
-		if propString(n.Properties, "host") == key && len(failed) == 0 {
-			continue
+		if propString(n.Properties, prefix+"host") == key && len(failed) == 0 {
+			return nil
 		}
 		if sets[key] == nil {
 			sets[key] = map[string]bool{}
 		}
 		for _, m := range failed {
 			sets[key][m] = true
+		}
+		return nil
+	}
+	for _, n := range complete {
+		if err := add(n, ""); err != nil {
+			return nil, err
+		}
+	}
+	for _, n := range open {
+		if err := add(n, ""); err != nil {
+			return nil, err
+		}
+		if _, ok := n.Properties[pendingPrefix+"claimed_id"]; ok {
+			if err := add(n, pendingPrefix); err != nil {
+				return nil, err
+			}
 		}
 	}
 	out := make(map[string][]string, len(sets))

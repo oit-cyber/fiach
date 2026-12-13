@@ -137,8 +137,19 @@ func (w *nodeWriter) dropOtherBases(basis string) error {
 	return nil
 }
 
+// claimProps are the properties that say whom a Collection claims to be and
+// which identity checks failed. A reader derives the contradiction of an
+// inventory asset from them (see contradictions).
+var claimProps = []string{"claimed_id", "host", "mismatches"}
+
+// pendingPrefix names the copy of a claim that an open Collection holds for
+// the load in progress. The stored claim stays the claim of the last complete
+// load until this one completes, so a stop never erases a contradiction.
+const pendingPrefix = "pending_"
+
 // openCollection writes the Collection node with status open. A Collection
-// that the store holds keeps its seq. A new one takes the next number.
+// that the store holds keeps its seq and its stored claim, and a new claim
+// goes to the pending_ properties. A new one takes the next number.
 func (w *nodeWriter) openCollection(cp *collectionPlan) (uint64, error) {
 	idx, err := w.index(LabelCollection)
 	if err != nil {
@@ -161,6 +172,13 @@ func (w *nodeWriter) openCollection(cp *collectionPlan) (uint64, error) {
 	props := maps.Clone(cp.props)
 	props["status"] = storage.StringValue(statusOpen)
 	props["seq"] = storage.IntValue(seq)
+	_, stored := idx[cp.key]
+	for _, name := range claimProps {
+		props[pendingPrefix+name] = props[name]
+		if stored {
+			delete(props, name)
+		}
+	}
 	return w.put(LabelCollection, cp.key, props)
 }
 
@@ -470,6 +488,9 @@ func (s *Store) write(p *plan) error {
 	}
 	for _, cp := range p.collections {
 		props := maps.Clone(cp.coverage)
+		for _, name := range claimProps {
+			props[name] = cp.props[name]
+		}
 		props["status"] = storage.StringValue(statusComplete)
 		if _, err := nw.put(LabelCollection, cp.key, props); err != nil {
 			return err
