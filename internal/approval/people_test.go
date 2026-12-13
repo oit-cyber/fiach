@@ -1,0 +1,149 @@
+package approval
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/oit-cyber/fiach/internal/envelope"
+)
+
+// seedKey makes a deterministic key, so the fixture never changes.
+func seedKey(b byte) ed25519.PublicKey {
+	priv := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{b}, ed25519.SeedSize))
+	return ed25519.PublicKey(priv[ed25519.SeedSize:])
+}
+
+func row(name, roles string, pub ed25519.PublicKey) string {
+	return fmt.Sprintf("%s,%s,%s,%s\n", envelope.KeyID(pub), name, roles, hex.EncodeToString(pub))
+}
+
+const head = "format,fiach.people.v1\nkey_id,person,roles,public_key_hex\n"
+
+var logKey = seedKey(0x7f)
+
+func TestLoadPeople_ReadsFixture(t *testing.T) {
+	data, err := os.ReadFile("testdata/people_v1.csv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := LoadPeople(bytes.NewReader(data), logKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alex, ok := p.Key(envelope.KeyID(seedKey(1)))
+	if !ok || alex.Name != "Alex Operator" || alex.Roles != RoleOperator || !alex.Public.Equal(seedKey(1)) {
+		t.Errorf("alex = %+v ok=%v", alex, ok)
+	}
+	sam, ok := p.Key(envelope.KeyID(seedKey(2)))
+	if !ok || sam.Name != "Sam Approver" || sam.Roles != RoleApprover {
+		t.Errorf("sam = %+v ok=%v", sam, ok)
+	}
+	if !alex.Roles.Has(RoleOperator) || alex.Roles.Has(RoleApprover) {
+		t.Error("Has is wrong for operator")
+	}
+	if _, ok := p.Key("nope"); ok {
+		t.Error("unknown key found")
+	}
+	sum := sha256.Sum256(data)
+	if p.SHA256() != hex.EncodeToString(sum[:]) {
+		t.Errorf("SHA256 = %s", p.SHA256())
+	}
+}
+
+func TestLoadPeople_AcceptsBothRoles(t *testing.T) {
+	// Positive control for the reject table: a good list loads.
+	p, err := LoadPeople(strings.NewReader(head+row("Both", "operator+approver", seedKey(3))), logKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := p.Key(envelope.KeyID(seedKey(3))); !got.Roles.Has(RoleOperator | RoleApprover) {
+		t.Errorf("roles = %v", got.Roles)
+	}
+}
+
+func TestLoadPeople_RejectsWholeFile(t *testing.T) {
+	good := row("Alex Operator", "operator", seedKey(1))
+	k2 := seedKey(2)
+	many := head
+	for i := 0; i < MaxPeople+1; i++ {
+		seed := make([]byte, ed25519.SeedSize)
+		seed[0], seed[1] = byte(i), byte(i>>8)
+		pub := ed25519.PublicKey(ed25519.NewKeyFromSeed(seed)[ed25519.SeedSize:])
+		many += row("P", "operator", pub)
+	}
+	badID := fmt.Sprintf("%s,Sam,operator,%s\n", strings.Repeat("0", 64), hex.EncodeToString(k2))
+	upper := fmt.Sprintf("%s,Sam,operator,%s\n", envelope.KeyID(k2), strings.ToUpper(hex.EncodeToString(k2)))
+	cases := map[string]string{
+		"over size":       head + good + "#" + strings.Repeat("x", MaxPeopleBytes),
+		"over MaxPeople":  many,
+		"wrong format":    "format,fiach.people.v2\nkey_id,person,roles,public_key_hex\n" + good,
+		"wrong header":    "format,fiach.people.v1\nkey_id,name,roles,public_key_hex\n" + good,
+		"key_id mismatch": head + good + badID,
+		"duplicate":       head + good + good,
+		"empty name":      head + good + row("", "operator", k2),
+		"long name":       head + good + row(strings.Repeat("a", 65), "operator", k2),
+		"rlo name":        head + good + row("Sam\u202e", "operator", k2),
+		"control name":    head + good + row("Sam\x01", "operator", k2),
+		"unknown role":    head + good + row("Sam", "admin", k2),
+		"repeated role":   head + good + row("Sam", "operator+operator", k2),
+		"uppercase key":   head + good + upper,
+		"short key":       head + good + fmt.Sprintf("%s,Sam,operator,abcd\n", envelope.KeyID(k2)),
+		"log key listed":  head + good + row("Sam", "approver", logKey),
+		"extra column":    head + good + strings.TrimSuffix(row("Sam", "approver", k2), "\n") + ",x\n",
+		"bare quote":      head + good + "a,b\"c,d,e\n",
+		"empty list":      head,
+	}
+	for name, in := range cases {
+		t.Run(name, func(t *testing.T) {
+			p, err := LoadPeople(strings.NewReader(in), logKey)
+			if err == nil || p != nil {
+				t.Fatalf("accepted: p=%v err=%v", p, err)
+			}
+		})
+	}
+}
+
+func TestLoadPeople_ErrorsDoNotCopyInput(t *testing.T) {
+	in := head + row("SECRET\u202e", "operator", seedKey(1))
+	_, err := LoadPeople(strings.NewReader(in), logKey)
+	if err == nil {
+		t.Fatal("accepted a bad name")
+	}
+	if strings.Contains(err.Error(), "SECRET") || strings.Contains(err.Error(), "\u202e") {
+		t.Errorf("error copies input: %q", err)
+	}
+	// Positive control: the error does name the line.
+	if !strings.Contains(err.Error(), "line 3") {
+		t.Errorf("error does not name the line: %q", err)
+	}
+}
+
+func FuzzLoadPeople(f *testing.F) {
+	seed, err := os.ReadFile("testdata/people_v1.csv")
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(seed)
+	f.Fuzz(func(t *testing.T, data []byte) {
+		p, err := LoadPeople(bytes.NewReader(data), logKey)
+		if err != nil {
+			if p != nil {
+				t.Fatal("partial list with error")
+			}
+			return
+		}
+		for id, person := range p.byKey {
+			got, ok := p.Key(id)
+			if !ok || got.KeyID != id || envelope.KeyID(got.Public) != id {
+				t.Fatalf("key %q inconsistent", id)
+			}
+			_ = person
+		}
+	})
+}

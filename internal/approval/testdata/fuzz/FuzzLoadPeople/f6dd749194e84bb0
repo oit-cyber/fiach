@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("format,fiach.people.v1\nkey_id,person,roles,public_key_hex\n\"0000000000000000000000000000000000000000000000000000000000000000000000")
