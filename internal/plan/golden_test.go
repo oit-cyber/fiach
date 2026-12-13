@@ -1,3 +1,9 @@
+//go:build !fiach_auto
+
+// The fixtures pin the release-build plan format. Policy.Hash includes
+// whether the build has the fiach_auto tag, so a tagged build writes a
+// different policy_hash by design and cannot match these bytes.
+
 package plan
 
 import (
