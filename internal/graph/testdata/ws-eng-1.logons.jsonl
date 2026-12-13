@@ -1,0 +1,2 @@
+{"Account":"alice","Domain":"CORP","SID":"S-1-5-21-1-2-3-1001","LogonType":10,"SourceIP":"198.51.100.20","Time":"2026-12-12T08:30:00Z","EventID":4624}
+{"Account":"alice","Domain":"CORP","SID":"S-1-5-21-1-2-3-1001","LogonType":2,"SourceIP":"","Time":"2026-12-12T09:00:00Z","EventID":4624}

@@ -1,0 +1,127 @@
+package graph
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+
+	"github.com/oit-cyber/fiach/internal/asset"
+	"github.com/oit-cyber/fiach/internal/cve"
+	"github.com/oit-cyber/fiach/internal/evidence"
+	"github.com/oit-cyber/fiach/internal/ingest/velociraptor"
+	"github.com/oit-cyber/fiach/internal/report"
+	"github.com/oit-cyber/fiach/internal/zone"
+)
+
+// The Fiach artifacts that a collection holds.
+const (
+	artifactConnections = "Custom.Fiach.Connections"
+	artifactLogons      = "Custom.Fiach.Logons"
+	artifactSoftware    = "Custom.Fiach.Software"
+	artifactYaraHits    = "Custom.Fiach.YaraHits"
+)
+
+// Collection status values.
+const (
+	statusOpen     = "open"
+	statusComplete = "complete"
+)
+
+// gapRowsRejected is a coverage gap that Load adds: the parser refused rows,
+// so the host's data is not whole. The text is fixed.
+const gapRowsRejected = "the parser rejected some rows: they are not in the graph"
+
+// LoadInput is everything that one load reads. Load never reads a path: the
+// zips come from the evidence store by hash.
+type LoadInput struct {
+	Store     *evidence.Store
+	Inventory *asset.Inventory
+	Zones     *zone.Register
+	// Bundle is nil for a load with no CVE pass.
+	Bundle      *cve.Bundle
+	Aliases     *cve.Aliases
+	Collections []CollectionRef
+	Limits      velociraptor.CollectionLimits
+}
+
+// CollectionRef names one stored zip and the asset that the responder says
+// it came from. The zip must confirm that asset (see asset.VerifyCollection).
+type CollectionRef struct{ ZipSHA256, AssetID string }
+
+// HostCoverage says what one collection gave for its host. A Host with no
+// connections is not a Host with no paths: the queries print this beside
+// every result.
+type HostCoverage struct {
+	HostKey, AssetID string
+	Verified         bool
+	// Complete is true only for a verified host whose collection has no gap
+	// and no rejected row.
+	Complete                      bool
+	Connections, Logons, Software bool // at least one row was read
+	Gaps                          []string
+}
+
+// LoadSummary reports one load. Hosts is the Host nodes that the load wrote,
+// Edges the FLOWS_TO and REMOTE_LOGON edges, and Vulnerabilities the CVEs
+// that matched a product. CVE is false when the load had no bundle: then no
+// match was tried. SkippedPeers counts rows that gave no edge because the
+// remote address was loopback, link-local, multicast, unspecified or the
+// host itself.
+type LoadSummary struct {
+	Hosts, Edges, Vulnerabilities, SkippedPeers int
+	CVE                                         bool
+	Coverage                                    []HostCoverage
+	Rejected                                    []report.RejectedRow
+}
+
+// Load reads the stored zips and writes them, the zones and the CVE matches
+// into the store. It reads and checks everything first, including the whole
+// CVE bundle, and writes nothing if any of that fails. The writes then follow
+// hunter-killer.md: each Collection node is written open, then the data, then
+// the host coverage, then each Collection is set complete. A query ignores
+// the data of a collection that is still open (see visibleEdges), so a load
+// that stops half-way leaves nothing for a query, and a rerun finishes it.
+func (s *Store) Load(in LoadInput) (LoadSummary, error) {
+	if err := in.check(); err != nil {
+		return LoadSummary{}, err
+	}
+	p, sum, err := newLoader(in).build()
+	if err != nil {
+		return LoadSummary{}, err
+	}
+	if err := s.write(p); err != nil {
+		return LoadSummary{}, err
+	}
+	return sum, nil
+}
+
+func (in LoadInput) check() error {
+	switch {
+	case in.Store == nil:
+		return errors.New("graph: load needs an evidence store")
+	case in.Limits.MaxEntries <= 0:
+		return errors.New("graph: load needs collection limits")
+	}
+	if _, clash := in.Zones.ByID(unknownZone); clash {
+		return fmt.Errorf("graph: the zone register uses the reserved zone ID %q", unknownZone)
+	}
+	for i, c := range in.Collections {
+		if !evidence.IsSHA256Hex(c.ZipSHA256) {
+			return fmt.Errorf("graph: collection %d: the zip hash is not a lowercase hex SHA-256", i)
+		}
+		if c.AssetID == "" {
+			return fmt.Errorf("graph: collection %d: no asset ID", i)
+		}
+	}
+	return nil
+}
+
+// sortedKeys is slices.Sorted over the keys of a map whose key type sorts.
+func sortedNodeIDs[V any](m map[nodeID]V) []nodeID {
+	ids := make([]nodeID, 0, len(m))
+	for id := range m {
+		ids = append(ids, id)
+	}
+	slices.SortFunc(ids, nodeID.compare)
+	return ids
+}

@@ -1,0 +1,196 @@
+package graph
+
+import (
+	"cmp"
+	"fmt"
+	"maps"
+	"net/netip"
+	"slices"
+
+	"github.com/dd0wney/graphdb/pkg/storage"
+
+	"github.com/oit-cyber/fiach/internal/asset"
+	"github.com/oit-cyber/fiach/internal/cve"
+	"github.com/oit-cyber/fiach/internal/zone"
+)
+
+// loader builds the plan of one load.
+type loader struct {
+	in  LoadInput
+	p   *plan
+	sum LoadSummary
+	// products are the software and firmware rows, by Software key, that the
+	// CVE pass tries.
+	products map[string]cve.Product
+}
+
+func newLoader(in LoadInput) *loader {
+	return &loader{in: in, p: newPlan(), products: map[string]cve.Product{}}
+}
+
+// build reads every input and the bundle. It writes nothing to the graph.
+func (l *loader) build() (*plan, LoadSummary, error) {
+	l.addInventory()
+	for i, ref := range l.in.Collections {
+		if err := l.addCollection(i, ref); err != nil {
+			return nil, LoadSummary{}, err
+		}
+	}
+	if err := l.addMatches(); err != nil {
+		return nil, LoadSummary{}, err
+	}
+	for id := range l.p.nodes {
+		if id.label == LabelHost {
+			l.sum.Hosts++
+		}
+	}
+	for id := range l.p.edges {
+		if id.typ == EdgeFlowsTo || id.typ == EdgeRemoteLogon {
+			l.sum.Edges++
+		}
+	}
+	return l.p, l.sum, nil
+}
+
+func classText(c asset.Class) string {
+	if c == asset.ClassIT {
+		return "IT"
+	}
+	return "OT"
+}
+
+func addrTexts(ips []netip.Addr) []string {
+	out := make([]string, len(ips))
+	for i, ip := range ips {
+		out[i] = ip.Unmap().String()
+	}
+	return out
+}
+
+func mustList(v any) storage.Value {
+	val, err := listValue(v)
+	if err != nil {
+		// Only strings that the parsers already checked go in here.
+		panic(err)
+	}
+	return val
+}
+
+// zonesOf returns the zones of an inventory asset, sorted by ID: the zone
+// that the row names (if the register holds it) and the zone of each address.
+func (l *loader) zonesOf(a asset.Asset) []zone.Zone {
+	byID := map[string]zone.Zone{}
+	if z, ok := l.in.Zones.ByID(a.Zone); ok {
+		byID[z.ID] = z
+	}
+	for _, ip := range a.IPs {
+		if z, ok := l.in.Zones.ZoneOf(ip); ok {
+			byID[z.ID] = z
+		}
+	}
+	zs := slices.Collect(maps.Values(byID))
+	slices.SortFunc(zs, func(x, y zone.Zone) int { return cmp.Compare(x.ID, y.ID) })
+	return zs
+}
+
+// zoneNode adds a Zone node.
+func (l *loader) zoneNode(id, class string) nodeID {
+	return l.p.node(LabelZone, Key(LabelZone, id), map[string]storage.Value{
+		"id": storage.StringValue(id), "class": storage.StringValue(class),
+	})
+}
+
+// assetHost adds the Host of an inventory asset and its zones. The class is
+// OT unless the inventory says IT and no zone of the asset is OT: an
+// IT-tagged asset inside an OT zone prefix counts as OT.
+func (l *loader) assetHost(a asset.Asset) nodeID {
+	zs := l.zonesOf(a)
+	class := classText(a.Class)
+	for _, z := range zs {
+		if z.Class != asset.ClassIT {
+			class = "OT"
+		}
+	}
+	primary := ""
+	if z, ok := l.in.Zones.ByID(a.Zone); ok {
+		primary = z.ID
+	} else if len(zs) > 0 {
+		primary = zs[0].ID
+	}
+	id := l.p.node(LabelHost, Key(LabelHost, a.ID), map[string]storage.Value{
+		"asset_id": storage.StringValue(a.ID),
+		"class":    storage.StringValue(class),
+		"zone":     storage.StringValue(primary),
+		"ips":      mustList(addrTexts(a.IPs)),
+		"critical": storage.BoolValue(a.Critical),
+		"in_scope": storage.BoolValue(a.InScope),
+	})
+	for _, z := range zs {
+		l.p.plainEdge(EdgeInZone, id, l.zoneNode(z.ID, classText(z.Class)), nil)
+	}
+	return id
+}
+
+// unverifiedHost adds the Host of a zip that the inventory does not confirm.
+// It is its own Host, as asset.CollectionHostKey says, and it is OT.
+func (l *loader) unverifiedHost(zipSHA, claimedID string) nodeID {
+	id := l.p.node(LabelHost, Key(LabelHost, asset.CollectionHostKey(zipSHA)), map[string]storage.Value{
+		"class":      storage.StringValue("OT"),
+		"zone":       storage.StringValue(unknownZone),
+		"claimed_id": storage.StringValue(claimedID),
+	})
+	l.p.plainEdge(EdgeInZone, id, l.zoneNode(unknownZone, unknownZone), nil)
+	return id
+}
+
+// peerHost adds the Host that an address stands for: an inventory asset, a
+// host in one zone prefix, or an unknown peer. An unknown peer is OT.
+func (l *loader) peerHost(addr netip.Addr) nodeID {
+	addr = addr.Unmap()
+	if a, ok := l.in.Inventory.ByIP(addr); ok {
+		return l.assetHost(a)
+	}
+	text := addr.String()
+	zoneID, class, zoneClass := unknownZone, "OT", unknownZone
+	if z, ok := l.in.Zones.ZoneOf(addr); ok {
+		zoneID, class, zoneClass = z.ID, classText(z.Class), classText(z.Class)
+	}
+	id := l.p.node(LabelHost, Key(LabelHost, zoneID, text), map[string]storage.Value{
+		"class": storage.StringValue(class),
+		"zone":  storage.StringValue(zoneID),
+		"ips":   mustList([]string{text}),
+	})
+	l.p.plainEdge(EdgeInZone, id, l.zoneNode(zoneID, zoneClass), nil)
+	return id
+}
+
+// softwareNode adds a Software node with its raw fields byte-exact, and
+// remembers the product for the CVE pass.
+func (l *loader) softwareNode(source, vendor, name, version string) nodeID {
+	key := Key(LabelSoftware, source, vendor, name, version)
+	l.products[key] = cve.Product{Source: source, Vendor: vendor, Name: name, Version: version}
+	return l.p.node(LabelSoftware, key, map[string]storage.Value{
+		"source":  storage.StringValue(source),
+		"vendor":  storage.StringValue(vendor),
+		"name":    storage.StringValue(name),
+		"version": storage.StringValue(version),
+	})
+}
+
+// addInventory adds every inventory asset, and the firmware of each asset
+// that names its vendor, product and firmware. An OT device has no collection,
+// so its firmware row is the only product that the CVE pass has for it.
+func (l *loader) addInventory() {
+	for _, a := range l.in.Inventory.All() {
+		host := l.assetHost(a)
+		if a.Vendor == "" || a.Product == "" || a.Firmware == "" {
+			continue
+		}
+		sw := l.softwareNode("inventory", a.Vendor, a.Product, a.Firmware)
+		l.p.plainEdge(EdgeInstalled, host, sw, nil)
+	}
+}
+
+func (l *loader) fail(i int, err error) error {
+	return fmt.Errorf("graph: collection %d: %w", i, err)
+}

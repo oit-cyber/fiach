@@ -1,0 +1,873 @@
+package graph
+
+import (
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/dd0wney/graphdb/pkg/storage"
+
+	"github.com/oit-cyber/fiach/internal/asset"
+	"github.com/oit-cyber/fiach/internal/cve"
+	"github.com/oit-cyber/fiach/internal/evidence"
+	"github.com/oit-cyber/fiach/internal/ingest/velociraptor"
+	"github.com/oit-cyber/fiach/internal/sshsig/sshsigtest"
+	"github.com/oit-cyber/fiach/internal/zone"
+)
+
+const (
+	wsHostID    = "9e8d7c6b-5a49-4382-8170-6f5e4d3c2b1a"
+	collectorSH = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	invHeader   = "asset_id,client_id,fqdn,zone_class,critical,in_scope,host_id,ips,zone,vendor,product,firmware\n"
+	invWS       = "WS-ENG-1,,ws-eng-1.corp.example,IT,no,yes," + wsHostID + ",192.0.2.10,it-lan,,,\n"
+	invPLC      = "PLC-1,,plc-1.plant.example,OT,yes,yes,,198.51.100.20,ot-cell,Example Controls,exampleplc,2.1.0\n"
+)
+
+// loadEnv holds one scratch graph, one evidence store and the site data.
+type loadEnv struct {
+	t     *testing.T
+	s     *Store
+	ev    *evidence.Store
+	inv   *asset.Inventory
+	zones *zone.Register
+}
+
+func newLoadEnv(t *testing.T, inventoryRows ...string) *loadEnv {
+	t.Helper()
+	s, err := OpenEphemeral(t.TempDir(), "cust-a")
+	if err != nil {
+		t.Fatalf("OpenEphemeral: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	})
+	ev, err := evidence.Open(t.TempDir(), 64<<20)
+	if err != nil {
+		t.Fatalf("evidence.Open: %v", err)
+	}
+	if len(inventoryRows) == 0 {
+		inventoryRows = []string{invWS, invPLC}
+	}
+	inv, rej, err := asset.Load(strings.NewReader(invHeader + strings.Join(inventoryRows, "")))
+	if err != nil || len(rej) != 0 {
+		t.Fatalf("asset.Load: rej=%v err=%v", rej, err)
+	}
+	zf, err := os.Open("testdata/zones.csv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zf.Close() //nolint:errcheck // read-only
+	zones, err := zone.LoadZones(zf)
+	if err != nil {
+		t.Fatalf("LoadZones: %v", err)
+	}
+	return &loadEnv{t: t, s: s, ev: ev, inv: inv, zones: zones}
+}
+
+func fixtureRows(t *testing.T, kind string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("testdata", "ws-eng-1."+kind+".jsonl")) //nolint:gosec // a fixed test directory
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// baseRows are the fixture rows of the usual host, by artifact.
+func baseRows(t *testing.T) map[string]string {
+	return map[string]string{
+		artifactConnections: fixtureRows(t, "connections"),
+		artifactLogons:      fixtureRows(t, "logons"),
+		artifactSoftware:    fixtureRows(t, "software"),
+		artifactYaraHits:    "",
+	}
+}
+
+type zipHost struct{ hostname, fqdn, hostID string }
+
+var wsEng1 = zipHost{"ws-eng-1", "ws-eng-1.corp.example", wsHostID}
+
+// buildZip builds a real-shaped offline collection. Every artifact that has
+// rows gets a results file with an end row. An artifact that is absent from
+// rows is requested but has no results file, which is a gap.
+func buildZip(t *testing.T, h zipHost, rows map[string]string) []byte {
+	t.Helper()
+	names := []string{artifactConnections, artifactLogons, artifactSoftware, artifactYaraHits}
+	total := 0
+	var present []string
+	files := []struct{ name, body string }{}
+	for _, n := range names {
+		r, ok := rows[n]
+		if !ok {
+			continue
+		}
+		body := r + velociraptor.EndRow
+		total += strings.Count(body, "\n")
+		present = append(present, n)
+		files = append(files, struct{ name, body string }{"results/" + n + ".json", body})
+	}
+	reqJSON, err := json.Marshal(names)
+	if err != nil {
+		t.Fatal(err)
+	}
+	presJSON, err := json.Marshal(present)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files = append([]struct{ name, body string }{
+		{"client_info.json", fmt.Sprintf(`{"Hostname":%q,"Fqdn":%q,"HostID":%q,"OS":"windows","IsAdmin":true}`, h.hostname, h.fqdn, h.hostID)},
+		{"collection_context.json", fmt.Sprintf(`{"session_id":"F.GRAPH01","request":{"artifacts":%s},"create_time":1797074254897412226,"total_collected_rows":%d,"state":2,"query_stats":[{"duration":9,"names_with_response":%s,"log_rows":2,"result_rows":%d}]}`,
+			reqJSON, total, presJSON, total)},
+		{"log.json", `{"_ts":1797074254,"level":"DEFAULT","message":"Starting collection\n"}` + "\n"},
+	}, files...)
+	var buf bytes.Buffer
+	w := zip.NewWriter(&buf)
+	for _, f := range files {
+		fw, err := w.Create(f.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fw.Write([]byte(f.body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// ref stores zip and returns the reference that Load takes.
+func (e *loadEnv) ref(zipBytes []byte, assetID string) CollectionRef {
+	e.t.Helper()
+	in, err := e.ev.Put(bytes.NewReader(zipBytes), collectorSH)
+	if err != nil {
+		e.t.Fatalf("store zip: %v", err)
+	}
+	return CollectionRef{ZipSHA256: in.SHA256, AssetID: assetID}
+}
+
+func (e *loadEnv) input(refs ...CollectionRef) LoadInput {
+	return LoadInput{Store: e.ev, Inventory: e.inv, Zones: e.zones, Collections: refs, Limits: velociraptor.DefaultCollectionLimits}
+}
+
+func (e *loadEnv) load(refs ...CollectionRef) LoadSummary {
+	e.t.Helper()
+	sum, err := e.s.Load(e.input(refs...))
+	if err != nil {
+		e.t.Fatalf("Load: %v", err)
+	}
+	return sum
+}
+
+// loadBase loads the usual host with its fixture rows, changed by edit.
+func (e *loadEnv) loadBase(edit func(map[string]string)) LoadSummary {
+	e.t.Helper()
+	rows := baseRows(e.t)
+	if edit != nil {
+		edit(rows)
+	}
+	return e.load(e.ref(buildZip(e.t, wsEng1, rows), "WS-ENG-1"))
+}
+
+func (e *loadEnv) nodes(label string) []*storage.Node {
+	e.t.Helper()
+	ns, err := e.s.gs.GetNodesByLabelForTenant(e.s.tenant, label)
+	if err != nil {
+		e.t.Fatalf("read %s nodes: %v", label, err)
+	}
+	return ns
+}
+
+func (e *loadEnv) node(label string, fields ...string) *storage.Node {
+	e.t.Helper()
+	want := Key(label, fields...)
+	for _, n := range e.nodes(label) {
+		if str(n.Properties, keyProperty) == want {
+			return n
+		}
+	}
+	return nil
+}
+
+func (e *loadEnv) edges(typ string) []*storage.Edge {
+	e.t.Helper()
+	return e.s.gs.GetEdgesByTypeForTenant(e.s.tenant, typ)
+}
+
+func (e *loadEnv) visible(typ string) []*storage.Edge {
+	e.t.Helper()
+	es, err := e.s.visibleEdges(typ)
+	if err != nil {
+		e.t.Fatalf("visibleEdges(%s): %v", typ, err)
+	}
+	return es
+}
+
+func (e *loadEnv) totals() (nodes, edges int) {
+	e.t.Helper()
+	ns, err := e.s.gs.GetAllNodesForTenant(e.s.tenant)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	es, err := e.s.gs.GetAllEdgesForTenant(e.s.tenant)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return len(ns), len(es)
+}
+
+func (e *loadEnv) endpoints(edge *storage.Edge) (from, to *storage.Node) {
+	e.t.Helper()
+	var err error
+	if from, err = e.s.gs.GetNodeForTenant(edge.FromNodeID, e.s.tenant); err != nil {
+		e.t.Fatal(err)
+	}
+	if to, err = e.s.gs.GetNodeForTenant(edge.ToNodeID, e.s.tenant); err != nil {
+		e.t.Fatal(err)
+	}
+	return from, to
+}
+
+func str(p map[string]storage.Value, name string) string {
+	v, ok := p[name]
+	if !ok {
+		return ""
+	}
+	s, err := v.AsString()
+	if err != nil {
+		return ""
+	}
+	return s
+}
+
+func flag(p map[string]storage.Value, name string) (val, present bool) {
+	v, ok := p[name]
+	if !ok {
+		return false, false
+	}
+	b, err := v.AsBool()
+	if err != nil {
+		return false, false
+	}
+	return b, true
+}
+
+func listOf[T any](t *testing.T, p map[string]storage.Value, name string) []T {
+	t.Helper()
+	v, ok := p[name]
+	if !ok {
+		t.Fatalf("property %q is missing", name)
+	}
+	var out []T
+	if err := json.Unmarshal(v.Data, &out); err != nil {
+		t.Fatalf("property %q is not a JSON list: %v", name, err)
+	}
+	return out
+}
+
+func intProp(t *testing.T, p map[string]storage.Value, name string) int64 {
+	t.Helper()
+	v, ok := p[name]
+	if !ok {
+		t.Fatalf("property %q is missing", name)
+	}
+	n, err := v.AsInt()
+	if err != nil {
+		t.Fatalf("property %q: %v", name, err)
+	}
+	return n
+}
+
+func TestLoad_BuildsHostsZonesAndFlows(t *testing.T) {
+	e := newLoadEnv(t)
+	sum := e.loadBase(func(r map[string]string) {
+		r[artifactLogons], r[artifactSoftware] = "", ""
+	})
+
+	if n := len(e.nodes(LabelHost)); n != 2 {
+		t.Fatalf("Host nodes = %d, want 2", n)
+	}
+	if sum.Hosts != 2 {
+		t.Errorf("summary Hosts = %d, want 2", sum.Hosts)
+	}
+	zones := e.edges(EdgeInZone)
+	if len(zones) != 2 {
+		t.Fatalf("IN_ZONE edges = %d, want 2", len(zones))
+	}
+	inZone := map[string]string{}
+	for _, z := range zones {
+		from, to := e.endpoints(z)
+		inZone[str(from.Properties, "asset_id")] = str(to.Properties, "id")
+	}
+	if inZone["WS-ENG-1"] != "it-lan" || inZone["PLC-1"] != "ot-cell" {
+		t.Errorf("zones = %v", inZone)
+	}
+
+	flows := e.visible(EdgeFlowsTo)
+	if len(flows) != 1 || sum.Edges != 1 {
+		t.Fatalf("FLOWS_TO edges = %d, summary %d, want 1", len(flows), sum.Edges)
+	}
+	from, to := e.endpoints(flows[0])
+	if str(from.Properties, "asset_id") != "WS-ENG-1" || str(to.Properties, "asset_id") != "PLC-1" {
+		t.Errorf("flow runs %q -> %q", str(from.Properties, "asset_id"), str(to.Properties, "asset_id"))
+	}
+	if got := listOf[string](t, flows[0].Properties, "services"); !slices.Equal(got, []string{"tcp/502"}) {
+		t.Errorf("services = %v", got)
+	}
+	refs := listOf[evidence.Ref](t, flows[0].Properties, "refs")
+	if len(refs) != 1 || intProp(t, flows[0].Properties, "ref_count") != 1 {
+		t.Fatalf("refs = %d", len(refs))
+	}
+	raw, err := e.ev.Read(refs[0])
+	if err != nil {
+		t.Fatalf("ref does not read back: %v", err)
+	}
+	if !strings.Contains(string(raw), `"RemotePort":502`) {
+		t.Errorf("ref bytes = %q", raw)
+	}
+}
+
+func TestLoad_TwoPortsOneEdge(t *testing.T) {
+	e := newLoadEnv(t)
+	e.loadBase(func(r map[string]string) {
+		r[artifactConnections] = `{"Proto":"tcp","LocalIP":"192.0.2.10","LocalPort":49152,"RemoteIP":"198.51.100.20","RemotePort":502,"State":"ESTABLISHED","Pid":1,"Process":"a.exe"}` + "\n" +
+			`{"Proto":"tcp","LocalIP":"192.0.2.10","LocalPort":49153,"RemoteIP":"198.51.100.20","RemotePort":102,"State":"ESTABLISHED","Pid":1,"Process":"a.exe"}` + "\n"
+	})
+	flows := e.visible(EdgeFlowsTo)
+	if len(flows) != 1 {
+		t.Fatalf("FLOWS_TO edges = %d, want 1", len(flows))
+	}
+	if got := listOf[string](t, flows[0].Properties, "services"); !slices.Equal(got, []string{"tcp/102", "tcp/502"}) {
+		t.Errorf("services = %v, want both ports sorted", got)
+	}
+}
+
+func TestLoad_RemoteLogonNeedsSource(t *testing.T) {
+	logonRow := func(source string) string {
+		return `{"Account":"alice","Domain":"CORP","SID":"S-1-5-21-1-2-3-1001","LogonType":10,"SourceIP":"` + source + `","Time":"2026-12-12T08:30:00Z","EventID":4624}` + "\n"
+	}
+	t.Run("with and without source", func(t *testing.T) {
+		e := newLoadEnv(t)
+		e.loadBase(nil)
+		remote := e.visible(EdgeRemoteLogon)
+		if len(remote) != 1 {
+			t.Fatalf("REMOTE_LOGON edges = %d, want 1", len(remote))
+		}
+		from, to := e.endpoints(remote[0])
+		if str(from.Properties, "asset_id") != "PLC-1" || str(to.Properties, "asset_id") != "WS-ENG-1" {
+			t.Errorf("remote logon runs %q -> %q", str(from.Properties, "asset_id"), str(to.Properties, "asset_id"))
+		}
+		logged := e.visible(EdgeLoggedOn)
+		if len(logged) != 1 {
+			t.Fatalf("LOGGED_ON edges = %d, want 1 (both rows share one account and host)", len(logged))
+		}
+		acct, _ := e.endpoints(logged[0])
+		if acct.Labels[0] != LabelAccount || str(acct.Properties, "name") != "alice" {
+			t.Errorf("LOGGED_ON starts at %v %q", acct.Labels, str(acct.Properties, "name"))
+		}
+		stats := listOf[map[string]any](t, logged[0].Properties, "logon_stats")
+		if len(stats) != 1 || stats[0]["count"] != 2.0 {
+			t.Errorf("logon_stats = %v, want one account with count 2", stats)
+		}
+	})
+	t.Run("no source gives LOGGED_ON only", func(t *testing.T) {
+		e := newLoadEnv(t)
+		e.loadBase(func(r map[string]string) { r[artifactLogons] = logonRow("") })
+		if n := len(e.edges(EdgeRemoteLogon)); n != 0 {
+			t.Errorf("REMOTE_LOGON edges = %d, want 0", n)
+		}
+		if n := len(e.visible(EdgeLoggedOn)); n != 1 {
+			t.Errorf("LOGGED_ON edges = %d, want 1", n)
+		}
+	})
+}
+
+func TestLoad_PeerKeys(t *testing.T) {
+	conn := func(remote string) string {
+		return `{"Proto":"tcp","LocalIP":"192.0.2.10","LocalPort":49152,"RemoteIP":"` + remote + `","RemotePort":443,"State":"ESTABLISHED","Pid":1,"Process":"a.exe"}` + "\n"
+	}
+	e := newLoadEnv(t)
+	e.loadBase(func(r map[string]string) {
+		r[artifactConnections] = conn("2001:db8::99") + conn("203.0.113.9") + conn("198.51.100.99")
+	})
+	cases := []struct {
+		name, zone, class string
+		key               string
+	}{
+		{"unknown peer", "unknown", "OT", Key(LabelHost, "unknown", "2001:db8::99")},
+		{"peer in an IT zone prefix", "dmz", "IT", Key(LabelHost, "dmz", "203.0.113.9")},
+		{"peer in an OT zone prefix", "ot-cell", "OT", Key(LabelHost, "ot-cell", "198.51.100.99")},
+	}
+	for _, c := range cases {
+		var n *storage.Node
+		for _, h := range e.nodes(LabelHost) {
+			if str(h.Properties, keyProperty) == c.key {
+				n = h
+			}
+		}
+		if n == nil {
+			t.Errorf("%s: no Host with key Key(Host, %s, ...)", c.name, c.zone)
+			continue
+		}
+		if str(n.Properties, "zone") != c.zone || str(n.Properties, "class") != c.class {
+			t.Errorf("%s: zone=%q class=%q, want %q %q", c.name, str(n.Properties, "zone"), str(n.Properties, "class"), c.zone, c.class)
+		}
+	}
+	// The unknown peer sits in the unknown zone through an IN_ZONE edge.
+	found := false
+	for _, z := range e.edges(EdgeInZone) {
+		from, to := e.endpoints(z)
+		if str(from.Properties, keyProperty) == cases[0].key && str(to.Properties, "id") == "unknown" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("the unknown peer has no IN_ZONE edge to the unknown zone")
+	}
+}
+
+func TestLoad_UnverifiedHostIsOT(t *testing.T) {
+	e := newLoadEnv(t)
+	wrong := zipHost{wsEng1.hostname, wsEng1.fqdn, "11111111-2222-3333-4444-555555555555"}
+	ref := e.ref(buildZip(t, wrong, baseRows(t)), "WS-ENG-1")
+	sum := e.load(ref)
+
+	key := Key(LabelHost, asset.CollectionHostKey(ref.ZipSHA256))
+	var h *storage.Node
+	for _, n := range e.nodes(LabelHost) {
+		if str(n.Properties, keyProperty) == key {
+			h = n
+		}
+	}
+	if h == nil {
+		t.Fatal("no Host for the unverified collection")
+	}
+	if v, ok := flag(h.Properties, "verified"); !ok || v {
+		t.Errorf("verified = %v (present %v), want false", v, ok)
+	}
+	if str(h.Properties, "class") != "OT" {
+		t.Errorf("class = %q, want OT", str(h.Properties, "class"))
+	}
+	if len(sum.Coverage) != 1 || sum.Coverage[0].Verified || sum.Coverage[0].Complete {
+		t.Errorf("coverage = %+v", sum.Coverage)
+	}
+	// The contradicted asset keeps no collected data: its Host is the inventory one.
+	inv := e.node(LabelHost, "WS-ENG-1")
+	if inv == nil {
+		t.Fatal("inventory Host WS-ENG-1 missing")
+	}
+	if _, present := flag(inv.Properties, "verified"); present {
+		t.Error("the inventory Host took coverage from a zip that the inventory contradicts")
+	}
+
+	// Positive control: the matching zip verifies the same asset and gives IT.
+	e2 := newLoadEnv(t)
+	e2.loadBase(nil)
+	good := e2.node(LabelHost, "WS-ENG-1")
+	if v, _ := flag(good.Properties, "verified"); !v || str(good.Properties, "class") != "IT" {
+		t.Errorf("control: verified=%v class=%q, want true IT", v, str(good.Properties, "class"))
+	}
+}
+
+func TestLoad_ITTaggedAssetInOTZoneIsOT(t *testing.T) {
+	odd := "WS-ODD,,ws-odd.corp.example,IT,no,yes,,198.51.100.77,it-lan,,,\n"
+	e := newLoadEnv(t, invWS, invPLC, odd)
+	e.loadBase(nil)
+	h := e.node(LabelHost, "WS-ODD")
+	if h == nil {
+		t.Fatal("no Host for WS-ODD")
+	}
+	if str(h.Properties, "class") != "OT" {
+		t.Errorf("class = %q, want OT: its address is in an OT zone prefix", str(h.Properties, "class"))
+	}
+	// Positive control: the IT-tagged asset in an IT prefix stays IT.
+	if ws := e.node(LabelHost, "WS-ENG-1"); str(ws.Properties, "class") != "IT" {
+		t.Errorf("control: WS-ENG-1 class = %q, want IT", str(ws.Properties, "class"))
+	}
+}
+
+// bundleFile writes a signed bundle of records and returns its open handle.
+func bundleFile(t *testing.T, records ...string) (*cve.Bundle, string, []byte) {
+	t.Helper()
+	plain := strings.Join(records, "\n") + "\n" +
+		fmt.Sprintf(`{"end":"fiach.cve.v1","records":%d,"commit":"0123456789abcdef0123456789abcdef01234567","date":"2099-04-05T00:00:00Z","unparsed":0}`, len(records)) + "\n"
+	var gz bytes.Buffer
+	w := gzip.NewWriter(&gz)
+	if _, err := w.Write([]byte(plain)); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "cve.jsonl.gz")
+	if err := os.WriteFile(path, gz.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b, err := cve.Open(path, sshsigtest.Sign(t, priv, cve.Namespace, gz.Bytes()), pub)
+	if err != nil {
+		t.Fatalf("cve.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := b.Close(); err != nil {
+			t.Errorf("close bundle: %v", err)
+		}
+	})
+	return b, path, gz.Bytes()
+}
+
+const (
+	recEditor = `{"id":"CVE-2099-0100","affected":[{"source":"cna","vendor":"Example Software","product":"Example Editor","versions":[{"version":"1.0.0","status":"affected","lessThan":"2.0.0","versionType":"semver"}]}],"solutions":["Upgrade Example Editor."],"workarounds":["Disable macros."],"references":["https://example.invalid/a"]}`
+	recViewer = `{"id":"CVE-2099-0101","affected":[{"source":"cna","vendor":"Example Software","product":"Example Viewer","versions":[{"version":"1.0.0","status":"affected","lessThan":"2.0.0","versionType":"semver"}]}]}`
+	recPLC    = `{"id":"CVE-2099-0200","affected":[{"source":"cna","vendor":"Example Controls","product":"exampleplc","versions":[{"version":"2.0.0","status":"affected","lessThan":"2.2.0","versionType":"semver"}]}],"solutions":["Install firmware 2.2.0."]}`
+	recOther  = `{"id":"CVE-2099-0300","affected":[{"source":"cna","vendor":"Nobody","product":"nothing","versions":[{"version":"1.0.0","status":"affected","lessThan":"9.0.0","versionType":"semver"}]}]}`
+)
+
+func TestLoad_SoftwareMatchesBundle(t *testing.T) {
+	e := newLoadEnv(t)
+	bundle, _, _ := bundleFile(t, recEditor, recViewer, recPLC, recOther)
+	in := e.input(e.ref(buildZip(t, wsEng1, baseRows(t)), "WS-ENG-1"))
+	in.Bundle = bundle
+	sum, err := e.s.Load(in)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !sum.CVE || sum.Vulnerabilities != 3 {
+		t.Fatalf("summary CVE=%v Vulnerabilities=%d, want true 3 (the unmatched record is not stored)", sum.CVE, sum.Vulnerabilities)
+	}
+	if n := len(e.nodes(LabelVulnerability)); n != 3 {
+		t.Errorf("Vulnerability nodes = %d, want 3", n)
+	}
+
+	type hit struct{ match, rule string }
+	got := map[string]hit{} // "software name -> CVE" to match and rule
+	for _, ed := range e.edges(EdgeAffectedBy) {
+		from, to := e.endpoints(ed)
+		got[str(from.Properties, "name")+" -> "+str(to.Properties, "id")] = hit{str(ed.Properties, "match"), str(ed.Properties, "rule")}
+		if str(to.Properties, "id") == "CVE-2099-0100" {
+			if fixed := listOf[string](t, ed.Properties, "fixed_in"); !slices.Equal(fixed, []string{"2.0.0"}) {
+				t.Errorf("fixed_in = %v", fixed)
+			}
+		}
+	}
+	want := map[string]hit{
+		"Example Editor -> CVE-2099-0100": {"affected", "name"},
+		"Example Viewer -> CVE-2099-0101": {"possible", "name"}, // "2019 R2" does not compare
+		"exampleplc -> CVE-2099-0200":     {"affected", "name"}, // the inventory firmware row
+	}
+	if len(got) != len(want) {
+		t.Errorf("AFFECTED_BY = %v, want %v", got, want)
+	}
+	for k, w := range want {
+		if got[k] != w {
+			t.Errorf("%s = %v, want %v", k, got[k], w)
+		}
+	}
+
+	// The remediation text is stored for the queries.
+	v := e.node(LabelVulnerability, "CVE-2099-0100")
+	if v == nil {
+		t.Fatal("no Vulnerability CVE-2099-0100")
+	}
+	if got := listOf[string](t, v.Properties, "solutions"); !slices.Equal(got, []string{"Upgrade Example Editor."}) {
+		t.Errorf("solutions = %v", got)
+	}
+	if got := listOf[string](t, v.Properties, "workarounds"); !slices.Equal(got, []string{"Disable macros."}) {
+		t.Errorf("workarounds = %v", got)
+	}
+	if got := listOf[string](t, v.Properties, "references"); !slices.Equal(got, []string{"https://example.invalid/a"}) {
+		t.Errorf("references = %v", got)
+	}
+
+	meta := e.node(LabelMeta, "cve")
+	if meta == nil {
+		t.Fatal("no Meta node")
+	}
+	if str(meta.Properties, "commit") != "0123456789abcdef0123456789abcdef01234567" || str(meta.Properties, "date") != "2099-04-05T00:00:00Z" ||
+		intProp(t, meta.Properties, "records") != 4 || intProp(t, meta.Properties, "unparsed") != 0 {
+		t.Errorf("Meta = %v", meta.Properties)
+	}
+}
+
+func TestLoad_NoBundleWritesNoCVEData(t *testing.T) {
+	e := newLoadEnv(t)
+	sum := e.loadBase(nil)
+	if sum.CVE {
+		t.Error("summary says a CVE pass ran")
+	}
+	if n := len(e.nodes(LabelMeta)) + len(e.nodes(LabelVulnerability)) + len(e.edges(EdgeAffectedBy)); n != 0 {
+		t.Errorf("CVE data written without a bundle: %d items", n)
+	}
+	// The software and the firmware are still stored.
+	if len(e.nodes(LabelSoftware)) != 3 {
+		t.Errorf("Software nodes = %d, want 3 (two collected, one firmware)", len(e.nodes(LabelSoftware)))
+	}
+}
+
+func TestLoad_BundleErrorWritesNothing(t *testing.T) {
+	e := newLoadEnv(t)
+	bundle, path, original := bundleFile(t, recEditor, recPLC)
+	// A changed gzip modification time leaves every record readable but
+	// changes the digest, which Each finds only at the end, after it called
+	// back with every record.
+	changed := bytes.Clone(original)
+	changed[4] = 1
+	if err := os.WriteFile(path, changed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	in := e.input(e.ref(buildZip(t, wsEng1, baseRows(t)), "WS-ENG-1"))
+	in.Bundle = bundle
+	_, err := e.s.Load(in)
+	if !errors.Is(err, cve.ErrDigest) {
+		t.Fatalf("Load error = %v, want cve.ErrDigest", err)
+	}
+	if n, ed := e.totals(); n != 0 || ed != 0 {
+		t.Fatalf("a failed bundle left %d nodes and %d edges, want none", n, ed)
+	}
+
+	// Positive control: with the original bytes back, the same load writes them.
+	if err := os.WriteFile(path, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.Load(in); err != nil {
+		t.Fatalf("control Load: %v", err)
+	}
+	if e.node(LabelMeta, "cve") == nil || len(e.edges(EdgeAffectedBy)) == 0 {
+		t.Error("control: the intact bundle wrote no Meta node or no AFFECTED_BY edge")
+	}
+}
+
+func TestLoad_FindingsMarkHost(t *testing.T) {
+	e := newLoadEnv(t)
+	e.loadBase(func(r map[string]string) { r[artifactYaraHits] = fixtureRows(t, "yarahits") })
+	h := e.node(LabelHost, "WS-ENG-1")
+	if v, ok := flag(h.Properties, "has_finding"); !ok || !v {
+		t.Errorf("has_finding = %v (present %v), want true", v, ok)
+	}
+	if ids := listOf[string](t, h.Properties, "finding_ids"); len(ids) != 1 || len(ids[0]) != 64 {
+		t.Errorf("finding_ids = %v", ids)
+	}
+
+	// Positive control: a collection with no hits sets has_finding false.
+	e2 := newLoadEnv(t)
+	e2.loadBase(nil)
+	h2 := e2.node(LabelHost, "WS-ENG-1")
+	if v, ok := flag(h2.Properties, "has_finding"); !ok || v {
+		t.Errorf("control: has_finding = %v (present %v), want false", v, ok)
+	}
+}
+
+func TestLoad_RerunSameZipKeepsCounts(t *testing.T) {
+	e := newLoadEnv(t)
+	bundle, _, _ := bundleFile(t, recEditor, recPLC)
+	in := e.input(e.ref(buildZip(t, wsEng1, baseRows(t)), "WS-ENG-1"))
+	in.Bundle = bundle
+	if _, err := e.s.Load(in); err != nil {
+		t.Fatal(err)
+	}
+	n1, ed1 := e.totals()
+	before := e.visible(EdgeFlowsTo)[0]
+	if _, err := e.s.Load(in); err != nil {
+		t.Fatal(err)
+	}
+	n2, ed2 := e.totals()
+	if n1 != n2 || ed1 != ed2 {
+		t.Fatalf("counts changed on rerun: nodes %d -> %d, edges %d -> %d", n1, n2, ed1, ed2)
+	}
+	if n1 == 0 || ed1 == 0 {
+		t.Fatal("the control load wrote nothing")
+	}
+	after := e.visible(EdgeFlowsTo)[0]
+	for _, name := range []string{"service_stats", "ref_count", "services"} {
+		if !bytes.Equal(before.Properties[name].Data, after.Properties[name].Data) {
+			t.Errorf("%s changed on rerun: %s -> %s", name, before.Properties[name].Data, after.Properties[name].Data)
+		}
+	}
+	if len(e.nodes(LabelCollection)) != 1 {
+		t.Errorf("Collection nodes = %d, want 1", len(e.nodes(LabelCollection)))
+	}
+}
+
+func TestLoad_OpenCollectionIsIgnored(t *testing.T) {
+	e := newLoadEnv(t)
+	ref := e.ref(buildZip(t, wsEng1, baseRows(t)), "WS-ENG-1")
+	injected := errors.New("injected after the data writes")
+	e.s.afterData = func() error { return injected }
+	if _, err := e.s.Load(e.input(ref)); !errors.Is(err, injected) {
+		t.Fatalf("Load error = %v, want the injected error", err)
+	}
+	coll := e.nodes(LabelCollection)
+	if len(coll) != 1 || str(coll[0].Properties, "status") != "open" {
+		t.Fatalf("Collection nodes after the failure = %v, want one open", coll)
+	}
+	if n := len(e.edges(EdgeFlowsTo)); n == 0 {
+		t.Fatal("control: the data writes did not run before the failure, so the test proves nothing")
+	}
+	if n := len(e.visible(EdgeFlowsTo)); n != 0 {
+		t.Errorf("visible FLOWS_TO edges = %d, want 0 from an open collection", n)
+	}
+
+	e.s.afterData = nil
+	e.load(ref)
+	coll = e.nodes(LabelCollection)
+	if len(coll) != 1 || str(coll[0].Properties, "status") != "complete" {
+		t.Fatalf("Collection nodes after the rerun = %v, want one complete", coll)
+	}
+	if n := len(e.visible(EdgeFlowsTo)); n != 1 {
+		t.Errorf("visible FLOWS_TO edges after the rerun = %d, want 1", n)
+	}
+}
+
+func TestLoad_RefsCappedAt16(t *testing.T) {
+	var rows strings.Builder
+	for i := range 20 {
+		fmt.Fprintf(&rows, `{"Proto":"tcp","LocalIP":"192.0.2.10","LocalPort":%d,"RemoteIP":"198.51.100.20","RemotePort":502,"State":"ESTABLISHED","Pid":1,"Process":"a.exe"}`+"\n", 50000+i)
+	}
+	e := newLoadEnv(t)
+	e.loadBase(func(r map[string]string) { r[artifactConnections] = rows.String() })
+	flows := e.visible(EdgeFlowsTo)
+	if len(flows) != 1 {
+		t.Fatalf("FLOWS_TO edges = %d, want 1", len(flows))
+	}
+	refs := listOf[evidence.Ref](t, flows[0].Properties, "refs")
+	if len(refs) != 16 || intProp(t, flows[0].Properties, "ref_count") != 20 {
+		t.Fatalf("refs = %d, ref_count = %d, want 16 and 20", len(refs), intProp(t, flows[0].Properties, "ref_count"))
+	}
+	for i, r := range refs {
+		if r.Line != int64(i+1) {
+			t.Errorf("ref %d is line %d: the first 16 rows must be kept in file order", i, r.Line)
+		}
+		if _, err := e.ev.Read(r); err != nil {
+			t.Errorf("ref %d does not read back: %v", i, err)
+		}
+	}
+}
+
+func TestLoad_FlowDirectionFollowsListeners(t *testing.T) {
+	listener := `{"Proto":"tcp","LocalIP":"0.0.0.0","LocalPort":445,"RemoteIP":"0.0.0.0","RemotePort":0,"State":"LISTEN","Pid":4,"Process":"System"}` + "\n"
+	inbound := `{"Proto":"tcp","LocalIP":"192.0.2.10","LocalPort":445,"RemoteIP":"198.51.100.20","RemotePort":51000,"State":"ESTABLISHED","Pid":4,"Process":"System"}` + "\n"
+	loopback := `{"Proto":"tcp","LocalIP":"127.0.0.1","LocalPort":49000,"RemoteIP":"127.0.0.1","RemotePort":8080,"State":"ESTABLISHED","Pid":9,"Process":"a.exe"}` + "\n"
+
+	e := newLoadEnv(t)
+	sum := e.loadBase(func(r map[string]string) { r[artifactConnections] = listener + inbound + loopback })
+	flows := e.visible(EdgeFlowsTo)
+	if len(flows) != 1 {
+		t.Fatalf("FLOWS_TO edges = %d, want 1", len(flows))
+	}
+	from, to := e.endpoints(flows[0])
+	if str(from.Properties, "asset_id") != "PLC-1" || str(to.Properties, "asset_id") != "WS-ENG-1" {
+		t.Errorf("inbound flow runs %q -> %q, want PLC-1 -> WS-ENG-1", str(from.Properties, "asset_id"), str(to.Properties, "asset_id"))
+	}
+	if got := listOf[string](t, flows[0].Properties, "services"); !slices.Equal(got, []string{"tcp/445"}) {
+		t.Errorf("services = %v, want the local listening port", got)
+	}
+	if sum.SkippedPeers != 1 {
+		t.Errorf("SkippedPeers = %d, want 1 (the loopback row)", sum.SkippedPeers)
+	}
+
+	// Positive control: with no listener row the same row flows outward.
+	e2 := newLoadEnv(t)
+	e2.loadBase(func(r map[string]string) { r[artifactConnections] = inbound })
+	out := e2.visible(EdgeFlowsTo)
+	from, _ = e2.endpoints(out[0])
+	if str(from.Properties, "asset_id") != "WS-ENG-1" {
+		t.Errorf("control: flow starts at %q, want WS-ENG-1", str(from.Properties, "asset_id"))
+	}
+	if got := listOf[string](t, out[0].Properties, "services"); !slices.Equal(got, []string{"tcp/51000"}) {
+		t.Errorf("control: services = %v", got)
+	}
+}
+
+func TestLoad_HostileNamesStoredByteExact(t *testing.T) {
+	const rlo = "evil\u202etxt.exe"
+	e := newLoadEnv(t)
+	e.loadBase(func(r map[string]string) {
+		r[artifactConnections] = `{"Proto":"tcp","LocalIP":"192.0.2.10","LocalPort":49152,"RemoteIP":"198.51.100.20","RemotePort":502,"State":"ESTABLISHED","Pid":1,"Process":"evil\u202Etxt.exe"}` + "\n"
+		r[artifactLogons] = `{"Account":"adm\u202Ein","Domain":"CORP","SID":"","LogonType":2,"SourceIP":"","Time":"2026-12-12T09:00:00Z","EventID":4624}` + "\n"
+		r[artifactSoftware] = `{"Source":"windows.programs","Publisher":"","Name":"Tool\u202Eexe","Version":"1.0"}` + "\n"
+	})
+	stats := listOf[map[string]any](t, e.visible(EdgeFlowsTo)[0].Properties, "service_stats")
+	procs, ok := stats[0]["processes"].([]any)
+	if !ok || len(procs) != 1 || procs[0] != rlo {
+		t.Errorf("processes = %q, want the exact name", procs)
+	}
+	if a := e.node(LabelAccount, "CORP", "adm\u202ein", ""); a == nil || str(a.Properties, "name") != "adm\u202ein" {
+		t.Errorf("Account node missing or its name changed: %v", a)
+	}
+	if s := e.node(LabelSoftware, "windows.programs", "", "Tool\u202eexe", "1.0"); s == nil || str(s.Properties, "name") != "Tool\u202eexe" {
+		t.Errorf("Software node missing or its name changed: %v", s)
+	}
+}
+
+func TestLoad_CoverageStoredOnHost(t *testing.T) {
+	t.Run("empty connections with an end row", func(t *testing.T) {
+		e := newLoadEnv(t)
+		sum := e.loadBase(func(r map[string]string) { r[artifactConnections] = "" })
+		c := sum.Coverage[0]
+		if !c.Verified || !c.Complete || c.Connections || !c.Logons || !c.Software || len(c.Gaps) != 0 {
+			t.Errorf("coverage = %+v", c)
+		}
+		h := e.node(LabelHost, "WS-ENG-1")
+		if v, ok := flag(h.Properties, "has_connections"); !ok || v {
+			t.Errorf("has_connections = %v (present %v), want false", v, ok)
+		}
+		if v, _ := flag(h.Properties, "complete"); !v {
+			t.Error("complete = false, want true")
+		}
+	})
+	t.Run("missing connections artifact", func(t *testing.T) {
+		e := newLoadEnv(t)
+		sum := e.loadBase(func(r map[string]string) { delete(r, artifactConnections) })
+		c := sum.Coverage[0]
+		if c.Complete || c.Connections || len(c.Gaps) == 0 {
+			t.Errorf("coverage = %+v, want incomplete with a gap", c)
+		}
+		h := e.node(LabelHost, "WS-ENG-1")
+		if gaps := listOf[string](t, h.Properties, "gaps"); len(gaps) == 0 {
+			t.Error("the Host stores no gaps")
+		}
+	})
+	t.Run("rejected rows make the host incomplete", func(t *testing.T) {
+		e := newLoadEnv(t)
+		sum := e.loadBase(func(r map[string]string) { r[artifactConnections] += "not json\n" })
+		if len(sum.Rejected) != 1 || sum.Rejected[0].Artifact != artifactConnections || sum.Rejected[0].Line != 2 {
+			t.Fatalf("Rejected = %+v", sum.Rejected)
+		}
+		if sum.Coverage[0].Complete {
+			t.Error("coverage is complete with a rejected row")
+		}
+		// The rejected row is counted once, though the connections are read twice.
+	})
+}
+
+func TestLoad_RefusesBadInput(t *testing.T) {
+	e := newLoadEnv(t)
+	in := e.input(CollectionRef{ZipSHA256: "not-a-hash", AssetID: "WS-ENG-1"})
+	if _, err := e.s.Load(in); err == nil {
+		t.Error("a bad zip hash was accepted")
+	}
+	in = e.input()
+	in.Store = nil
+	if _, err := e.s.Load(in); err == nil {
+		t.Error("a nil evidence store was accepted")
+	}
+	if n, ed := e.totals(); n != 0 || ed != 0 {
+		t.Errorf("a refused load wrote %d nodes and %d edges", n, ed)
+	}
+}

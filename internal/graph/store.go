@@ -16,6 +16,10 @@ type Store struct {
 	gs     *storage.GraphStorage
 	tenant string
 	unlock func() error // nil for an ephemeral store
+
+	// afterData is a test hook: Load calls it after the data writes and
+	// before it completes the collections. It is nil in production.
+	afterData func() error
 }
 
 // Open opens the encrypted store in dir, creating it if absent. The tenant is
