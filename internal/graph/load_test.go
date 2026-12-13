@@ -30,6 +30,7 @@ const (
 	collectorSH = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
 	invHeader   = "asset_id,client_id,fqdn,zone_class,critical,in_scope,host_id,ips,zone,vendor,product,firmware\n"
 	invWS       = "WS-ENG-1,,ws-eng-1.corp.example,IT,no,yes," + wsHostID + ",192.0.2.10,it-lan,,,\n"
+	invWS2      = "WS-ENG-2,,ws-eng-2.corp.example,IT,no,yes,,192.0.2.11,it-lan,,,\n"
 	invPLC      = "PLC-1,,plc-1.plant.example,OT,yes,yes,,198.51.100.20,ot-cell,Example Controls,exampleplc,2.1.0\n"
 )
 
@@ -459,7 +460,7 @@ func TestLoad_PeerKeys(t *testing.T) {
 }
 
 func TestLoad_UnverifiedHostIsOT(t *testing.T) {
-	e := newLoadEnv(t)
+	e := newLoadEnv(t, invWS, invWS2, invPLC)
 	wrong := zipHost{wsEng1.hostname, wsEng1.fqdn, "11111111-2222-3333-4444-555555555555"}
 	ref := e.ref(buildZip(t, wrong, baseRows(t)), "WS-ENG-1")
 	sum := e.load(ref)
@@ -487,6 +488,49 @@ func TestLoad_UnverifiedHostIsOT(t *testing.T) {
 	if cov := e.coverage("WS-ENG-1"); cov.Collected {
 		t.Error("the inventory Host took coverage from a zip that the inventory contradicts")
 	}
+	// It is flagged, and it is OT although the inventory says IT.
+	claimed := e.node(LabelHost, "WS-ENG-1")
+	collKey := Key(LabelCollection, ref.ZipSHA256)
+	if got := listOf[string](t, claimed.Properties, "contradicted_by"); !slices.Equal(got, []string{collKey}) {
+		t.Errorf("contradicted_by = %v, want [%s]", got, collKey)
+	}
+	if got := listOf[string](t, claimed.Properties, "mismatches"); !slices.Equal(got, []string{asset.MismatchHostID}) {
+		t.Errorf("mismatches = %v, want [%s]", got, asset.MismatchHostID)
+	}
+	if str(claimed.Properties, "class") != "OT" {
+		t.Errorf("claimed Host class = %q, want OT", str(claimed.Properties, "class"))
+	}
+	// Positive control: an IT asset that no zip collected stays IT and unflagged.
+	other := e.node(LabelHost, "WS-ENG-2")
+	if str(other.Properties, "class") != "IT" {
+		t.Errorf("control: WS-ENG-2 class = %q, want IT", str(other.Properties, "class"))
+	}
+	if _, ok := other.Properties["contradicted_by"]; ok {
+		t.Error("control: WS-ENG-2 is flagged")
+	}
+
+	// A later load that holds no contradicting zip keeps the flag and the
+	// class: the flag is a fail-closed mark, and a load does not clear it.
+	e.load(e.ref(buildZip(t, wsEng1, baseRows(t)), "WS-ENG-1"))
+	claimed = e.node(LabelHost, "WS-ENG-1")
+	if str(claimed.Properties, "class") != "OT" || len(listOf[string](t, claimed.Properties, "contradicted_by")) != 1 {
+		t.Errorf("a later verified load cleared the mark: class=%q", str(claimed.Properties, "class"))
+	}
+
+	// A second contradicting zip adds its key: the list is the sorted union.
+	wrong2 := zipHost{wsEng1.hostname, "other.corp.example", wsHostID}
+	ref2 := e.ref(buildZip(t, wrong2, baseRows(t)), "WS-ENG-1")
+	e.load(ref2)
+	claimed = e.node(LabelHost, "WS-ENG-1")
+	want := []string{collKey, Key(LabelCollection, ref2.ZipSHA256)}
+	slices.Sort(want)
+	if got := listOf[string](t, claimed.Properties, "contradicted_by"); !slices.Equal(got, want) {
+		t.Errorf("contradicted_by = %v, want %v", got, want)
+	}
+	mm := listOf[string](t, claimed.Properties, "mismatches")
+	if !slices.IsSorted(mm) || len(mm) != 2 {
+		t.Errorf("mismatches = %v, want the sorted union of two names", mm)
+	}
 
 	// Positive control: the matching zip verifies the same asset and gives IT.
 	e2 := newLoadEnv(t)
@@ -494,6 +538,9 @@ func TestLoad_UnverifiedHostIsOT(t *testing.T) {
 	good := e2.node(LabelHost, "WS-ENG-1")
 	if cov := e2.coverage("WS-ENG-1"); !cov.Verified || str(good.Properties, "class") != "IT" {
 		t.Errorf("control: verified=%v class=%q, want true IT", cov.Verified, str(good.Properties, "class"))
+	}
+	if _, ok := good.Properties["contradicted_by"]; ok {
+		t.Error("control: a verified host is flagged")
 	}
 }
 

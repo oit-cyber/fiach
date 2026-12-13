@@ -128,6 +128,7 @@ func (l *loader) addCollection(i int, ref CollectionRef) error {
 		st.host = l.assetHost(verifiedAsset)
 	} else {
 		st.host = l.unverifiedHost(ref.ZipSHA256, ref.AssetID)
+		l.contradict(ref.AssetID, st.collKey, verifiedAsset.Mismatches)
 	}
 	collNode := nodeID{LabelCollection, st.collKey}
 	l.p.plainEdge(EdgeFromCollection, st.host, collNode, nil)

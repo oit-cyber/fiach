@@ -22,10 +22,17 @@ type loader struct {
 	// products are the software and firmware rows, by Software key, that the
 	// CVE pass tries.
 	products map[string]cve.Product
+	// contradictions holds, by asset ID, the zips that claimed the asset and
+	// failed the identity check.
+	contradictions map[string]*contradiction
 }
 
+// contradiction is the evidence against a claimed asset: the Collections
+// that claimed it and the checks that failed.
+type contradiction struct{ collections, mismatches map[string]bool }
+
 func newLoader(in LoadInput) *loader {
-	return &loader{in: in, p: newPlan(), products: map[string]cve.Product{}}
+	return &loader{in: in, p: newPlan(), products: map[string]cve.Product{}, contradictions: map[string]*contradiction{}}
 }
 
 // build reads every input and the bundle. It writes nothing to the graph.
@@ -36,6 +43,7 @@ func (l *loader) build() (*plan, LoadSummary, error) {
 			return nil, LoadSummary{}, err
 		}
 	}
+	l.markContradicted()
 	if err := l.addMatches(); err != nil {
 		return nil, LoadSummary{}, err
 	}
@@ -141,6 +149,39 @@ func (l *loader) unverifiedHost(zipSHA, claimedID string) nodeID {
 	})
 	l.p.plainEdge(EdgeInZone, id, l.zoneNode(unknownZone, unknownZone), nil)
 	return id
+}
+
+// contradict records that a zip claimed an inventory asset and the identity
+// check failed. A claim for an asset that the inventory does not hold marks
+// nothing: there is no Host to mark.
+func (l *loader) contradict(assetID, collection string, mismatches []string) {
+	if !l.in.Inventory.ByID(assetID).Known {
+		return
+	}
+	c, ok := l.contradictions[assetID]
+	if !ok {
+		c = &contradiction{collections: map[string]bool{}, mismatches: map[string]bool{}}
+		l.contradictions[assetID] = c
+	}
+	c.collections[collection] = true
+	for _, m := range mismatches {
+		c.mismatches[m] = true
+	}
+}
+
+// markContradicted flags each claimed Host with `contradicted_by` and
+// `mismatches`, and makes it OT. It runs after every Host is in the plan, so
+// that no later write of the Host puts its inventory class back. A Host is OT
+// if the inventory says OT, or its zone is OT, or it is contradicted.
+func (l *loader) markContradicted() {
+	for _, id := range slices.Sorted(maps.Keys(l.contradictions)) {
+		c := l.contradictions[id]
+		l.p.node(LabelHost, Key(LabelHost, id), map[string]storage.Value{
+			"class":           storage.StringValue("OT"),
+			"contradicted_by": mustList(slices.Sorted(maps.Keys(c.collections))),
+			"mismatches":      mustList(slices.Sorted(maps.Keys(c.mismatches))),
+		})
+	}
 }
 
 // peerHost adds the Host that an address stands for: an inventory asset, a

@@ -50,6 +50,56 @@ func (w *nodeWriter) index(label string) (map[string]*storage.Node, error) {
 	return m, nil
 }
 
+// find returns the stored node of a label and key, or nil.
+func (w *nodeWriter) find(label, key string) (*storage.Node, error) {
+	idx, err := w.index(label)
+	if err != nil {
+		return nil, err
+	}
+	return idx[key], nil
+}
+
+// keepContradiction returns the properties of a Host node with the stored
+// contradiction kept. The stored `contradicted_by` and `mismatches` join the
+// ones of this load, and the class stays OT. A load that holds no
+// contradicting zip does not clear the mark: only a person who reviews the
+// asset can, so the mark fails closed.
+func (w *nodeWriter) keepContradiction(key string, props map[string]storage.Value) (map[string]storage.Value, error) {
+	cur, err := w.find(LabelHost, key)
+	if err != nil || cur == nil {
+		return props, err
+	}
+	if _, ok := cur.Properties["contradicted_by"]; !ok {
+		return props, nil
+	}
+	merged := maps.Clone(props)
+	for _, name := range []string{"contradicted_by", "mismatches"} {
+		old, err := decodeStrings(cur.Properties[name])
+		if err != nil {
+			return nil, err
+		}
+		var add []string
+		if v, ok := props[name]; ok {
+			if add, err = decodeStrings(v); err != nil {
+				return nil, err
+			}
+		}
+		merged[name] = mustList(slices.Sorted(maps.Keys(setOf(old, add))))
+	}
+	merged["class"] = storage.StringValue("OT")
+	return merged, nil
+}
+
+func setOf(lists ...[]string) map[string]struct{} {
+	out := map[string]struct{}{}
+	for _, l := range lists {
+		for _, s := range l {
+			out[s] = struct{}{}
+		}
+	}
+	return out
+}
+
 func sameValue(a, b storage.Value) bool { return a.Type == b.Type && bytes.Equal(a.Data, b.Data) }
 
 // put creates the node, or patches the stored node with the properties that
@@ -194,7 +244,14 @@ func (s *Store) write(p *plan) error {
 		ids[nodeID{LabelCollection, cp.key}] = id
 	}
 	for _, n := range sortedNodeIDs(p.nodes) {
-		id, err := nw.put(n.label, n.key, p.nodes[n])
+		props := p.nodes[n]
+		if n.label == LabelHost {
+			var err error
+			if props, err = nw.keepContradiction(n.key, props); err != nil {
+				return err
+			}
+		}
+		id, err := nw.put(n.label, n.key, props)
 		if err != nil {
 			return err
 		}
