@@ -71,6 +71,10 @@ type HostCoverage struct {
 	Complete                      bool
 	Connections, Logons, Software bool // at least one row was read
 	Gaps                          []string
+	// Contradicted and Mismatches: see HostRef. A query fills them. A load
+	// summary leaves them empty.
+	Contradicted bool
+	Mismatches   []string
 }
 
 // LoadSummary reports one load. Hosts is the Host nodes that the load wrote,

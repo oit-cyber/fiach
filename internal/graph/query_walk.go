@@ -34,6 +34,10 @@ type hostInfo struct {
 	// inventory does not confirm: its asset ID is only what the responder said.
 	addrs   []string
 	claimed bool
+	// contradicted is true while a complete Collection contradicts the
+	// asset (see View.contradiction). mismatches names the failed checks.
+	contradicted bool
+	mismatches   []string
 }
 
 // zoneSet is the sorted zones of the host for a query. A host in no zone is
@@ -133,15 +137,8 @@ func (w *walker) hostFromNode(n *storage.Node) (*hostInfo, error) {
 		h.addrs = addrs
 	}
 	// The class rule: no positive IT tag is OT, and a contradicted host is OT.
-	contradicted := false
-	if raw, ok := n.Properties["contradicted_by"]; ok {
-		by, err := decodeStrings(raw)
-		if err != nil {
-			return nil, err
-		}
-		contradicted = len(by) > 0
-	}
-	h.ot = propString(n.Properties, "class") != "IT" || contradicted
+	h.contradicted, h.mismatches = w.v.contradiction(key)
+	h.ot = propString(n.Properties, "class") != "IT" || h.contradicted
 	if err := w.readZones(h); err != nil {
 		return nil, err
 	}
@@ -461,6 +458,7 @@ func (w *walker) coverage() ([]HostCoverage, error) {
 		hc := HostCoverage{
 			HostKey: h.key, AssetID: h.assetID, Verified: cov.Verified, Complete: cov.Complete,
 			Connections: cov.Connections, Logons: cov.Logons, Software: cov.Software,
+			Contradicted: cov.Contradicted, Mismatches: cov.Mismatches,
 		}
 		gaps := map[string]bool{}
 		for _, c := range cov.Collections {

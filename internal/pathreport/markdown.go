@@ -68,6 +68,9 @@ func (r Report) markdownCoverage(p printer) {
 		p("- %s: %s, collection %s. Connections: %s. Logons: %s. Software: %s.",
 			r.label(c.Host), id, complete(c.Complete),
 			rows(c.ConnectionRows, "no connection rows"), rows(c.LogonRows, "no logon rows"), rows(c.SoftwareRows, "no software rows"))
+		if c.Contradicted {
+			p("  - CONTRADICTED: a collection that claims this asset failed the identity check (%s). The host counts as OT.", codes(c.Mismatches))
+		}
 		for _, g := range c.Gaps {
 			p("  - Gap: %s", text(g))
 		}
@@ -285,6 +288,15 @@ func text(s string) string {
 		}
 	}
 	return s
+}
+
+// codes shows each string through code, joined by a comma and a space.
+func codes(list []string) string {
+	out := make([]string, len(list))
+	for i, s := range list {
+		out[i] = code(s)
+	}
+	return strings.Join(out, ", ")
 }
 
 // code is the one escape function for names from input. It shows a string as

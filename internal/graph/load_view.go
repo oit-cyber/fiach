@@ -62,6 +62,9 @@ type View struct {
 	done     map[string]bool
 	// meta is the CVE Meta node, or nil when no load wrote one.
 	meta *storage.Node
+	// contradicted holds, by Host key, the sorted failed checks of each
+	// inventory asset that a complete Collection contradicts.
+	contradicted map[string][]string
 }
 
 // View reads the complete Collection set and the CVE Meta node once.
@@ -77,13 +80,63 @@ func (s *Store) View() (*View, error) {
 	if err != nil {
 		return nil, errors.New("graph: read the Meta node")
 	}
-	v := &View{s: s, gen: gen, complete: byID, done: keys}
+	contradicted, err := contradictions(byID)
+	if err != nil {
+		return nil, err
+	}
+	v := &View{s: s, gen: gen, complete: byID, done: keys, contradicted: contradicted}
 	for _, m := range metas {
 		if key, err := m.Properties[keyProperty].AsString(); err == nil && key == Key(LabelMeta, "cve") {
 			v.meta = m
 		}
 	}
 	return v, nil
+}
+
+// contradictions derives, from the complete Collections, the inventory
+// assets that a collection contradicts. An asset is contradicted while a
+// complete Collection claims it and either names another Host as its own or
+// reports a failed identity check. Nothing on the Host node records it, so a
+// rerun that verifies the same zip clears it: the Collection then names the
+// asset's Host and reports no failed check. The result holds, by Host key,
+// the sorted union of the failed checks.
+func contradictions(complete map[uint64]*storage.Node) (map[string][]string, error) {
+	sets := map[string]map[string]bool{}
+	for _, n := range complete {
+		claimed := propString(n.Properties, "claimed_id")
+		if claimed == "" {
+			return nil, errors.New("graph: a complete Collection node has no claimed_id")
+		}
+		var failed []string
+		if raw, ok := n.Properties["mismatches"]; ok {
+			var err error
+			if failed, err = decodeStrings(raw); err != nil {
+				return nil, err
+			}
+		}
+		key := Key(LabelHost, claimed)
+		if propString(n.Properties, "host") == key && len(failed) == 0 {
+			continue
+		}
+		if sets[key] == nil {
+			sets[key] = map[string]bool{}
+		}
+		for _, m := range failed {
+			sets[key][m] = true
+		}
+	}
+	out := make(map[string][]string, len(sets))
+	for key, set := range sets {
+		out[key] = slices.Sorted(maps.Keys(set))
+	}
+	return out, nil
+}
+
+// contradiction says whether a complete Collection contradicts the Host with
+// this key, and names the failed checks.
+func (v *View) contradiction(hostKey string) (bool, []string) {
+	failed, ok := v.contradicted[hostKey]
+	return ok, slices.Clone(failed)
 }
 
 // fresh returns ErrStaleView when a Load began after the View was made.
@@ -217,6 +270,11 @@ type HostCoverageView struct {
 	// Collections keeps each Collection's coverage and gaps with its key,
 	// sorted by key.
 	Collections []CollectionCoverage
+	// Contradicted is true while a complete Collection claims this Host's
+	// asset and fails the identity check. Mismatches names the failed
+	// checks, sorted. A contradicted Host is OT.
+	Contradicted bool
+	Mismatches   []string
 }
 
 // CoverageOf derives the coverage and the findings of a Host from its
@@ -242,6 +300,7 @@ func (v *View) CoverageOf(host uint64) (HostCoverageView, error) {
 		return HostCoverageView{}, errors.New("graph: read edges")
 	}
 	var view HostCoverageView
+	view.Contradicted, view.Mismatches = v.contradiction(hostKey)
 	findings := map[string]bool{}
 	for _, e := range edges {
 		if e.Type != EdgeFromCollection {

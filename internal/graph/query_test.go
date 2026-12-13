@@ -9,8 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dd0wney/graphdb/pkg/storage"
-
 	"github.com/oit-cyber/fiach/internal/cve"
 	"github.com/oit-cyber/fiach/internal/evidence"
 )
@@ -543,17 +541,9 @@ func TestReachOT_ContradictedHostIsOT(t *testing.T) {
 	if _, ok := findPath(s.reach(DefaultLimits).Paths, hk("WS-ENG-1"), hk("JUMP-1")); !ok {
 		t.Error("a contradicted host is not an OT target")
 	}
-	// The mark alone makes the host OT: set the stored class back to IT and
-	// keep contradicted_by.
-	h := s.node(LabelHost, "JUMP-1")
-	if _, ok := h.Properties["contradicted_by"]; !ok {
-		t.Fatal("JUMP-1 is not marked contradicted")
-	}
-	if err := s.s.gs.PatchNodeForTenant(h.ID, map[string]storage.Value{"class": storage.StringValue("IT")}, nil, s.s.tenant); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := findPath(s.reach(DefaultLimits).Paths, hk("WS-ENG-1"), hk("JUMP-1")); !ok {
-		t.Error("a host with contradicted_by and class IT is not an OT target")
+	// The derived mark alone makes the host OT: the stored class stays IT.
+	if h := s.node(LabelHost, "JUMP-1"); str(h.Properties, "class") != "IT" {
+		t.Errorf("stored class = %q, want IT", str(h.Properties, "class"))
 	}
 	// Positive control: with the right identity it is IT and no target.
 	c := newSite(t, invWS, invJump)

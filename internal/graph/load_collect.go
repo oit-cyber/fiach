@@ -128,7 +128,6 @@ func (l *loader) addCollection(i int, ref CollectionRef) error {
 		st.host = l.assetHost(verifiedAsset)
 	} else {
 		st.host = l.unverifiedHost(ref.ZipSHA256, ref.AssetID)
-		l.contradict(ref.AssetID, st.collKey, verifiedAsset.Mismatches)
 	}
 	collNode := nodeID{LabelCollection, st.collKey}
 	l.p.plainEdge(EdgeFromCollection, st.host, collNode, nil)
@@ -207,6 +206,9 @@ func (l *loader) addCollection(i int, ref CollectionRef) error {
 			"claimed_id": storage.StringValue(ref.AssetID),
 			"host":       storage.StringValue(st.host.key),
 			"created_at": storage.TimestampValue(c.CreatedAt),
+			// The failed identity checks, so that a View can derive the
+			// contradiction of the claimed asset (see View.contradictions).
+			"mismatches": mustList(nonNil(slices.Sorted(slices.Values(verifiedAsset.Mismatches)))),
 		},
 		host: st.host,
 		coverage: map[string]storage.Value{

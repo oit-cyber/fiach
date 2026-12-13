@@ -68,6 +68,10 @@ type Host struct {
 	Addrs          []string `json:"addresses"`
 	Class          string   `json:"class"`
 	Zones          []string `json:"zones"`
+	// Contradicted is true while a collection that claims this asset fails
+	// the identity check. The host then counts as OT.
+	Contradicted bool     `json:"contradicted"`
+	Mismatches   []string `json:"mismatches"`
 }
 
 // CoverageEntry says what the collection gave for one host.
@@ -79,6 +83,9 @@ type CoverageEntry struct {
 	LogonRows      bool     `json:"logon_rows"`
 	SoftwareRows   bool     `json:"software_rows"`
 	Gaps           []string `json:"gaps"`
+	// Contradicted and Mismatches: see Host.
+	Contradicted bool     `json:"contradicted"`
+	Mismatches   []string `json:"mismatches"`
 }
 
 // Evidence points at the raw record behind a fact.
@@ -182,6 +189,7 @@ func Build(r graph.Result, now time.Time, toolVersion string) Report {
 		rep.Hosts[key] = Host{
 			AssetID: h.AssetID, AssetIDClaimed: !h.Verified && h.AssetID != "",
 			Addrs: slices.Clone(h.Addrs), Class: h.Class, Zones: slices.Clone(h.Zones),
+			Contradicted: h.Contradicted, Mismatches: slices.Clone(h.Mismatches),
 		}
 	}
 	rep.Notes = notesOf(r.Query)
@@ -189,6 +197,7 @@ func Build(r graph.Result, now time.Time, toolVersion string) Report {
 		rep.Coverage = append(rep.Coverage, CoverageEntry{
 			Host: c.HostKey, Verified: c.Verified, Complete: c.Complete,
 			ConnectionRows: c.Connections, LogonRows: c.Logons, SoftwareRows: c.Software, Gaps: slices.Clone(c.Gaps),
+			Contradicted: c.Contradicted, Mismatches: slices.Clone(c.Mismatches),
 		})
 	}
 	for _, p := range r.Paths {

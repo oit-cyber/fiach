@@ -408,3 +408,27 @@ func TestMarkdown_LabelsTheCNAText(t *testing.T) {
 		}
 	}
 }
+
+func TestPathReport_StatesAContradiction(t *testing.T) {
+	r := reachResult()
+	ws := r.Hosts[keyWS]
+	ws.Class, ws.Contradicted, ws.Mismatches = "OT", true, []string{"HostID differs from the inventory"}
+	r.Hosts[keyWS] = ws
+	r.Coverage[0].Contradicted, r.Coverage[0].Mismatches = true, []string{"HostID differs from the inventory"}
+	out := md(t, r)
+	want := "CONTRADICTED: a collection that claims this asset failed the identity check (`\"HostID differs from the inventory\"`). The host counts as OT."
+	if !strings.Contains(out, want) {
+		t.Errorf("the coverage line does not state the contradiction %q:\n%s", want, out)
+	}
+	var rep Report
+	if err := json.Unmarshal(js(t, r), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Hosts[keyWS].Contradicted || !rep.Coverage[0].Contradicted || len(rep.Coverage[0].Mismatches) != 1 {
+		t.Errorf("the JSON does not carry the contradiction: host %+v, coverage %+v", rep.Hosts[keyWS], rep.Coverage[0])
+	}
+	// Positive control: with no contradiction the line is absent.
+	if strings.Contains(md(t, reachResult()), "CONTRADICTED") {
+		t.Error("control: a report with no contradiction states one")
+	}
+}
