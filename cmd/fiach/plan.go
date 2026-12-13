@@ -284,9 +284,9 @@ func loggedClause(items int) string {
 
 func noPlanFileText(items int) string {
 	if items == 0 {
-		return "no plan file exists and the log holds no request ID for it"
+		return "this plan was not written and the log holds no request ID for it"
 	}
-	return "the request IDs in the log have no plan file"
+	return "this plan was not written and the request IDs in the log have no plan file from this run"
 }
 
 // syncDir flushes a folder, so the new plan name survives a crash. Only tests

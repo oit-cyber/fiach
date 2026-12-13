@@ -850,12 +850,15 @@ func TestPublishPlan_LinkFailureWithNoItems(t *testing.T) {
 	}
 	_, err := publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
 	if err == nil || !strings.Contains(err.Error(), "no proposals were logged (the plan has no items)") ||
+		!strings.Contains(err.Error(), "this plan was not written and the log holds no request ID for it") ||
+		strings.Contains(err.Error(), "no plan file exists") ||
 		strings.Contains(err.Error(), "proposals are logged") {
 		t.Fatalf("err = %v", err)
 	}
 	// Control: with items, the same failure says that proposals are logged.
 	_, err = publishPlan(e.out, raw, e.actionLog, logKey, chain, withItems, withItems.Body.CreatedAt)
-	if err == nil || !strings.Contains(err.Error(), "proposals are logged") {
+	if err == nil || !strings.Contains(err.Error(), "proposals are logged") ||
+		!strings.Contains(err.Error(), "this plan was not written and the request IDs in the log have no plan file from this run") {
 		t.Fatalf("control: err = %v", err)
 	}
 }
@@ -914,5 +917,29 @@ func TestPlan_RejectedInventoryRowWarns(t *testing.T) {
 	e2 := newPlanEnv(t)
 	if _, _, stderr := runCLI(e2.args()); strings.Contains(stderr, "rejected") {
 		t.Fatalf("control warned: %s", stderr)
+	}
+}
+
+// runPlan verifies the log first, so this guards the window in which the log
+// is emptied after that check and before publishPlan takes the lock.
+func TestPublishPlan_RefusesAnEmptyLog(t *testing.T) {
+	e := newPlanEnv(t)
+	raw, logKey, chain, signed := publishInputs(t, e)
+	if err := os.WriteFile(e.actionLog, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
+	if err == nil || !strings.Contains(err.Error(), "action log does not verify") || !strings.Contains(err.Error(), "trust: log init refused") {
+		t.Fatalf("err = %v", err)
+	}
+	// Without the check, publishPlan appends to the empty log and fails
+	// only afterwards, so the log must still be empty.
+	if got := readFile(t, e.actionLog); len(got) != 0 {
+		t.Fatalf("the log holds %d bytes, want 0", len(got))
+	}
+	for _, p := range []string{e.out, e.out + ".tmp"} {
+		if _, statErr := os.Lstat(p); statErr == nil {
+			t.Fatalf("%s exists", p)
+		}
 	}
 }
