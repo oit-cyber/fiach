@@ -561,3 +561,38 @@ func TestExecute_LockHeldRefused(t *testing.T) {
 		t.Errorf("lock left behind: %v", err)
 	}
 }
+
+// A proposal counts only for the plan and the verdict it was logged for.
+func TestExecute_ProposalMustMatchPlanAndVerdict(t *testing.T) {
+	base := newFixture(t)
+	reqID := base.item.RequestID
+	for name, p := range map[string]plan.Proposal{
+		"other plan hash": {RequestID: reqID, PlanHash: hex64("9"), Verdict: "needs-approval"},
+		"other verdict":   {RequestID: reqID, PlanHash: base.signed.Hash, Verdict: "refuse"},
+		"no plan hash":    {RequestID: reqID, Verdict: "needs-approval"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := finish(t, base.cfg.People, base.cfg.Inventory, base.cfg.InventorySHA256, base.cfg.Plan, base.signed, false)
+			l, err := actionlog.Open(fx.cfg.LogPath, kLog)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := l.Append(actionlog.KindProposal, now, p); err != nil {
+				t.Fatal(err)
+			}
+			if err := l.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Execute(context.Background(), fx.cfg); !errors.Is(err, ErrNoProposal) {
+				t.Fatalf("err = %v, want ErrNoProposal", err)
+			}
+			if fx.sink.calls != 0 {
+				t.Errorf("sink calls = %d, want 0", fx.sink.calls)
+			}
+		})
+	}
+	// Positive control: the proposal that LogProposals writes is accepted.
+	if _, err := Execute(context.Background(), base.cfg); err != nil {
+		t.Fatalf("control: %v", err)
+	}
+}

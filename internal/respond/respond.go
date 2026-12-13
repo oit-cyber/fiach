@@ -158,7 +158,7 @@ func Execute(ctx context.Context, cfg Config) (_ Outcome, err error) {
 			err = errors.Join(err, fmt.Errorf("respond: remove lock: %w", uerr))
 		}
 	}()
-	if err := checkLog(cfg, requestID); err != nil {
+	if err := checkLog(cfg, requestID, signed.Hash); err != nil {
 		return Outcome{}, err
 	}
 
@@ -225,8 +225,8 @@ func tokenRequestID(cfg Config) (string, error) {
 }
 
 // checkLog verifies the whole log, then requires a proposal and no intent
-// for the request ID. It decodes only request_id from each payload.
-func checkLog(cfg Config, requestID string) error {
+// for the request ID. It decodes only request_id, plan_hash and verdict from each payload.
+func checkLog(cfg Config, requestID, planHash string) error {
 	f, err := os.Open(cfg.LogPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return ErrNoProposal
@@ -235,10 +235,14 @@ func checkLog(cfg Config, requestID string) error {
 		return fmt.Errorf("respond: read action log: %w", err)
 	}
 	defer f.Close() //nolint:errcheck // read-only file
-	return scanLog(f, cfg.People.LogKey(), requestID)
+	return scanLog(f, cfg.People.LogKey(), requestID, planHash)
 }
 
-func scanLog(r io.Reader, pub ed25519.PublicKey, requestID string) error {
+// scanLog counts a proposal only when it names this request, this plan hash
+// and the needs-approval verdict. A proposal for another plan is no proposal
+// for this one. An intent counts as used on request_id alone, so a replay is
+// never easier than before.
+func scanLog(r io.Reader, pub ed25519.PublicKey, requestID, planHash string) error {
 	var proposed, used bool
 	_, err := actionlog.Verify(r, pub, actionlog.VerifyOptions{Visit: func(e actionlog.Entry) error {
 		if e.Kind != actionlog.KindProposal && e.Kind != actionlog.KindIntent {
@@ -246,6 +250,8 @@ func scanLog(r io.Reader, pub ed25519.PublicKey, requestID string) error {
 		}
 		var p struct {
 			RequestID string `json:"request_id"`
+			PlanHash  string `json:"plan_hash"`
+			Verdict   string `json:"verdict"`
 		}
 		// A signed entry that holds no request_id is not skipped: it could
 		// hide a used request. Refuse by rule name, with no payload bytes.
@@ -257,7 +263,7 @@ func scanLog(r io.Reader, pub ed25519.PublicKey, requestID string) error {
 		}
 		if e.Kind == actionlog.KindIntent {
 			used = true
-		} else {
+		} else if p.PlanHash == planHash && p.Verdict == "needs-approval" {
 			proposed = true
 		}
 		return nil
