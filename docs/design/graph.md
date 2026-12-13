@@ -301,18 +301,45 @@ Recommendation: A now, and an issue on graphdb for B.
 ## Commands
 
 - `fiach graph load -people P -customer RECORD -storekey K -store DIR
-  -inventory F -zones F -conduits F -evidence DIR -collections F -cve F
-  -cve-sig F -aliases F`.
-  `-collections` is a CSV of `zip_sha256, asset_id` rows, one for each zip
-  that `assess` stored. For each row, `graph load` reads the zip from the
-  hash-checked evidence store and runs the same host identity check as
-  `assess` and `plan` (a mismatch makes the host unverified, so OT, and is
-  flagged). No change to `assess` is needed. Each edge carries the
-  `EvidenceRef` of the record that gave it.
+  -inventory F -zones F -conduits F -evidence DIR -collections F
+  [-max-zip-bytes N] [-cve F -cve-sig F [-aliases F]]`.
+  - `-collections` is a CSV of `zip_sha256, asset_id` rows, one for each zip
+    that `assess` stored. It is hostile input: at most 4 MiB and 100,000
+    rows, a lowercase hex SHA-256, a valid UTF-8 asset ID with no control
+    byte and at most 64 bytes, and no repeated zip. Each broken rule rejects
+    the whole file, and the error names the line and the rule only.
+    `graph.Load` checks each row again before any write.
+  - For each row, `graph load` reads the zip from the hash-checked evidence
+    store and runs the same host identity check as `assess` and `plan` (a
+    mismatch makes the host unverified, so OT, and is flagged). No change to
+    `assess` is needed. Each edge carries the `EvidenceRef` of the record
+    that gave it.
+  - `-conduits` is required: with no conduit file, every flow between zones
+    would look undeclared.
+  - The CVE flags are optional as a group. `-cve` and `-cve-sig` go
+    together. `-aliases` needs `-cve`. With no `-cve`, the report says that
+    the software was not checked.
+  - `-max-zip-bytes` is the largest zip that the evidence store accepts
+    (default 1 GiB).
+  - An inventory has no collector binary. `graph load` puts the inventory
+    file in the evidence store and records the SHA-256 of the file itself as
+    the collector value, so the record names the file and nothing else.
+  - Exit codes: 0 when every host is verified and complete, 3 when a person
+    must read the result (a host is not verified or has a gap, and one
+    `Attention:` line names each such host), 1 on an error, 2 on a usage
+    error.
+  - The order is the chain, then the store key, then the store lock, then
+    the inputs. A bad record or a locked store stops the run before any input
+    is read and before any evidence write.
 - `fiach graph paths -people P -customer RECORD -storekey K -store DIR
   -query reach-ot|blast|credential|conduit|vuln [-hops N] [-max N] -out FILE`:
-  JSON and Markdown, with the coverage section first. `graph load` marks
-  each host that has a YARA finding, so `blast` needs no extra input.
+  FILE.json and FILE.md, with the coverage section first. `graph load` marks
+  each host that has a YARA finding, so `blast` needs no extra input. A name
+  that exists is refused. If the second file cannot be written, the first is
+  removed, so a rerun is not refused. Exit 0 on success: a result with paths
+  is not an error. CNA text in the vulnerability lines is labelled `CNA
+  solution:` or `CNA workaround:`, so a reader does not take it for advice
+  from Fiach.
 - `fiach cve build -cvelist DIR -out FILE -commit HASH -date DATE` (release
   machine only). It runs no git: `release.sh` reads the commit and its UTC date
   and passes them.
@@ -320,6 +347,18 @@ Recommendation: A now, and an issue on graphdb for B.
 `graph` loads the customer chain first (`loadChain`, as in `plan`, `approve`
 and `respond`). The graphdb tenant ID is the `customer_id` of the verified
 record.
+
+The store folder holds a tenant marker, `fiach-store.v1`. Its content is one
+line: the lowercase hex of HMAC-SHA256 (key = the store key, message =
+`fiach.store.tenant.v1` 0x1f the customer ID) and a newline. The HMAC keeps
+the customer ID off the disk in plain text and binds the key. `graph.Open`
+checks it while it holds the Fiach lock and before graphdb opens the folder:
+a new folder gets the marker (O_EXCL, mode 0600, fsync). A different marker,
+or graphdb files with no marker, is `graph.ErrWrongTenant`, and a malformed
+marker is refused. `graph load` and `graph paths` print a plain message that
+names no customer, and exit 1. A wrong store key now shows as the same
+refusal, because the marker is an HMAC under the key. The store key file must
+not be readable by group or others, and the key must not be 32 zero bytes.
 
 Platforms: `graph` builds and runs on Linux, Windows and macOS, like the
 rest of Fiach (CGO off). Fiach takes its own lock file on the store folder
