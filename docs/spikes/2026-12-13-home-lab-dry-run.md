@@ -91,13 +91,41 @@ result is a finding: record it and stop.
 
 ### Before the run
 
-- The release kit (`fiach-kit-vX.Y.Z/`), verified as `README.txt` says:
-  the `SHA256SUMS.sig` check and `sha256sum -c SHA256SUMS`. It holds the
-  `fiach` binaries, both collectors, the artifact and the rules. For a
-  lab run without a signed kit, `make release` builds one and
-  `make release-check` proves that the build is reproducible.
+- A lab build of `fiach` and the two collectors (see "Lab key and lab
+  build"). A real release kit needs the real release key, which does not
+  exist yet. `make release` refuses a tag until
+  `internal/release/release.pub` holds a valid key.
 - Three people or three key files: operator, approver, log.
 - A custodian key and a signed customer record (step 5).
+
+### Lab key and lab build
+
+This binary is a **lab build, not a release**. It trusts a throwaway key
+that has no link to any real release. Never ship it and never give it to a
+customer. Work in a scratch clone.
+
+```sh
+ssh-keygen -t ed25519 -N '' -C lab-release -f lab-release
+cp lab-release.pub internal/release/release.pub
+go build -o fiach ./cmd/fiach
+git checkout internal/release/release.pub
+```
+
+Do not commit the `release.pub` change. Never commit `lab-release`. The
+binary has the lab public key built in, so `customer.json` (step 5) must be
+signed with `lab-release`. A build with the empty `release.pub` refuses
+every signed file with "this build has no release key".
+
+Build the collectors with the real rules file (step 1), outside `make
+release`, which needs a tag and a real key:
+
+```sh
+RULES=rules.yar VR_CACHE=/path/to/velociraptor-cache \
+  scripts/release.sh collectors collectors
+```
+
+`VR_CACHE` holds the three pinned Velociraptor binaries. The build makes no
+network call.
 
 ### 1. Plant the benign sample (lab host)
 
@@ -130,8 +158,10 @@ sudo ./fiach-collector-linux-amd64
 ```
 
 The collector scans `/home`, `/root` and `/tmp`, so put the sample from
-step 1 under one of them. It writes a zip in its working folder. Check that
-the zip exists: Velociraptor can exit 0 and write nothing.
+step 1 under one of them. It writes a zip and a `.log` file in its working
+folder, so run it from a writable folder, not from a read-only stick. Check
+that the zip exists: Velociraptor can exit 0 and write nothing. A scan of a
+large `/home` takes many minutes.
 
 The Windows collector (`fiach-collector-windows-amd64.exe`, run as
 Administrator) is built by the release and checked by hash, but it is **not
@@ -162,7 +192,7 @@ customer. The responder only receives the files.
 ```sh
 fiach keygen -out custodian.key -custodian      # prints custodian_key,HEX,KEY_ID
 fiach customer make -id lab-1 -name "Home Lab" -custodian-key HEX -out customer.json
-ssh-keygen -Y sign -f RELEASE_KEY -n fiach-customer@oit-cyber customer.json
+ssh-keygen -Y sign -f lab-release -n fiach-customer@oit-cyber customer.json
 fiach keygen -out log.key -log                  # prints log_key,HEX
 fiach keygen -out alex.key -person "Alex Operator" -roles operator
 fiach keygen -out sam.key  -person "Sam Approver"  -roles approver
@@ -176,7 +206,10 @@ fiach log init -actionlog action.log -logkey log.key -people people.csv \
   -customer customer.json
 ```
 
-`keygen -person` prints the values that `people add` needs. Expect
+Sign `customer.json` with the private lab key (`lab-release`), as in "Lab
+key and lab build". A real release uses the release key in the agent.
+`keygen -person` prints `KEY_ID,NAME,ROLES,PUBLIC_KEY_HEX`, the values that
+`people add` needs. Expect
 `people sign` to write `people.csv.sig`, and `log init` to create a log with
 one signed `init` entry. `log init` runs once for each customer.
 
@@ -184,6 +217,16 @@ one signed `init` entry. `log init` runs once for each customer.
 
 `inventory-it.csv` holds the lab host with `zone_class` IT.
 `inventory-ot.csv` is the same file with `zone_class` OT for that host.
+
+```
+asset_id,client_id,fqdn,zone_class,critical,in_scope,host_id
+LAB-01,C.0000000000000001,fedora.local,IT,no,yes,be9283b0-64b6-49e9-bf30-7966de209965
+```
+
+The `fqdn` and `host_id` must equal the collection: read them with
+`unzip -p C.zip client_info.json` (`Fqdn`, `HostID`). The `client_id` of an
+offline collection is any value of the form `C.` and 16 lowercase hex
+digits. Use the same `asset_id` (`LAB-01`) in `-asset-id` in steps 4 and 7.
 
 ### 7. Plan, IT and OT
 
@@ -240,4 +283,8 @@ fiach log verify -actionlog action.log -people people.csv \
 
 Use the head from the change ticket. Expect the count of each kind and the
 head. The log holds one `init`, one proposal for each item of both plans,
-then one intent and one result.
+then one intent and one result. A wrong count in `-head` (for example
+`4:HASH` for the head at 5) gives exit 1, "checkpoint not in log".
+
+A new people list with a new `log_key` cannot verify the old log. Keep the
+old people list and its `.sig` to verify the old log.

@@ -51,7 +51,7 @@ loop with an error. Stop if any check fails. Do not use the kit.
 Run the collector for the host, as root (Linux) or Administrator (Windows).
 Without it, Fiach cannot read process memory and marks the collection as
 not admin. The collector reads the host and changes no file and no process.
-It writes one zip into its working folder. The kit stick is read-only, so
+It writes one zip and one .log file into its working folder. The kit stick is read-only, so
 copy the collector to a writable folder on the host and run it from there.
 Do not run it from the stick.
 
