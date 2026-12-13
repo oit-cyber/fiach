@@ -1,0 +1,647 @@
+package graph
+
+import (
+	"errors"
+	"fmt"
+	"maps"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/dd0wney/graphdb/pkg/storage"
+
+	"github.com/oit-cyber/fiach/internal/cve"
+)
+
+const (
+	jumpHostID = "1a2b3c4d-0000-4000-8000-000000000001"
+	plc1HostID = "1a2b3c4d-0000-4000-8000-000000000011"
+	plc2HostID = "1a2b3c4d-0000-4000-8000-000000000012"
+
+	invJump = "JUMP-1,,jump-1.corp.example,IT,no,yes," + jumpHostID + ",203.0.113.5,dmz,,,\n"
+	invP1   = "PLC-1,,plc-1.plant.example,OT,yes,yes," + plc1HostID + ",198.51.100.20,ot-cell,Example Controls,exampleplc,2.1.0\n"
+	invP2   = "PLC-2,,plc-2.plant.example,OT,no,yes," + plc2HostID + ",198.51.100.21,ot-cell,Example Controls,exampleplc,2.1.0\n"
+	invP3   = "PLC-3,,plc-3.plant.example,OT,yes,yes,,198.51.100.22,ot-cell,,,\n"
+	// invOdd is tagged IT but sits in the OT zone prefix.
+	invOdd = "WS-ODD,,ws-odd.corp.example,IT,no,yes,,198.51.100.77,it-lan,,,\n"
+)
+
+var (
+	jump1 = zipHost{"jump-1", "jump-1.corp.example", jumpHostID}
+	plc1  = zipHost{"plc-1", "plc-1.plant.example", plc1HostID}
+)
+
+// site is a scratch graph that a test fills with collections.
+type site struct {
+	*loadEnv
+	refs []CollectionRef
+}
+
+func newSite(t *testing.T, rows ...string) *site {
+	t.Helper()
+	return &site{loadEnv: newLoadEnv(t, rows...)}
+}
+
+// collect adds one verified collection. The artifacts are empty unless set
+// gives rows for them.
+func (s *site) collect(assetID string, h zipHost, set map[string]string) {
+	s.t.Helper()
+	rows := map[string]string{artifactConnections: "", artifactLogons: "", artifactSoftware: "", artifactYaraHits: ""}
+	maps.Copy(rows, set)
+	s.refs = append(s.refs, s.ref(buildZip(s.t, h, rows), assetID))
+}
+
+func (s *site) load() { s.t.Helper(); s.loadEnv.load(s.refs...) }
+
+func (s *site) conduits(rows ...string) {
+	s.t.Helper()
+	if err := s.zones.LoadConduits(strings.NewReader("from_zone,to_zone,protocol,port,description\n" + strings.Join(rows, ""))); err != nil {
+		s.t.Fatalf("LoadConduits: %v", err)
+	}
+}
+
+// conn is an outgoing connection row from a local address.
+func conn(local, remote string, port int) string {
+	return fmt.Sprintf(`{"Proto":"tcp","LocalIP":%q,"LocalPort":49152,"RemoteIP":%q,"RemotePort":%d,"State":"ESTABLISHED","Pid":4100,"Process":"engtool.exe"}`+"\n", local, remote, port)
+}
+
+const sidAlice = "S-1-5-21-1-2-3-1001"
+
+// logon is a 4624 row. An empty src is a local logon, so no path hop.
+func logon(account, sid string, typ int, src string) string {
+	return fmt.Sprintf(`{"Account":%q,"Domain":"CORP","SID":%q,"LogonType":%d,"SourceIP":%q,"Time":"2026-12-12T08:30:00Z","EventID":4624}`+"\n", account, sid, typ, src)
+}
+
+func hk(assetID string) string { return Key(LabelHost, assetID) }
+
+func accountKey(name, sid string) string { return Key(LabelAccount, "CORP", name, sid) }
+
+func findPath(paths []Path, src, tgt string) (Path, bool) {
+	for _, p := range paths {
+		if p.Source == src && p.Target == tgt {
+			return p, true
+		}
+	}
+	return Path{}, false
+}
+
+func hopTargets(p Path) []string {
+	out := make([]string, len(p.Hops))
+	for i, h := range p.Hops {
+		out[i] = h.To
+	}
+	return out
+}
+
+func (s *site) reach(l Limits) Result {
+	s.t.Helper()
+	res, err := s.s.ReachOT(l)
+	if err != nil {
+		s.t.Fatalf("ReachOT: %v", err)
+	}
+	return res
+}
+
+// wsToPLCViaJump holds WS-ENG-1 to JUMP-1 to PLC-1.
+func wsToPLCViaJump(t *testing.T, rows ...string) *site {
+	t.Helper()
+	if len(rows) == 0 {
+		rows = []string{invWS, invJump, invP1}
+	}
+	s := newSite(t, rows...)
+	s.collect("WS-ENG-1", wsEng1, map[string]string{artifactConnections: conn("192.0.2.10", "203.0.113.5", 3389)})
+	s.collect("JUMP-1", jump1, map[string]string{artifactConnections: conn("203.0.113.5", "198.51.100.20", 502)})
+	s.load()
+	return s
+}
+
+func TestReachOT_ShortestPathAndZoneCrossings(t *testing.T) {
+	s := wsToPLCViaJump(t)
+	res := s.reach(DefaultLimits)
+	if res.Query == "" {
+		t.Error("Query is empty")
+	}
+	p, ok := findPath(res.Paths, hk("WS-ENG-1"), hk("PLC-1"))
+	if !ok {
+		t.Fatalf("no path WS-ENG-1 to PLC-1 in %+v", res.Paths)
+	}
+	if want := []string{hk("JUMP-1"), hk("PLC-1")}; !slices.Equal(hopTargets(p), want) {
+		t.Errorf("hops go to %v, want %v", hopTargets(p), want)
+	}
+	if want := []string{"it-lan -> dmz", "dmz -> ot-cell"}; !slices.Equal(p.ZoneCrossings, want) {
+		t.Errorf("ZoneCrossings = %v, want %v", p.ZoneCrossings, want)
+	}
+	h := p.Hops[0]
+	if h.From != hk("WS-ENG-1") || h.Edge != EdgeFlowsTo || !slices.Equal(h.Detail, []string{"tcp/3389"}) {
+		t.Errorf("first hop = %+v", h)
+	}
+	if len(h.Refs) == 0 || len(h.Refs) > maxEdgeRefs || h.Refs[0].RecordSHA256 == "" {
+		t.Errorf("first hop refs = %+v, want the record references of the view", h.Refs)
+	}
+	// The jump host is IT, so it is a source with a one-hop path.
+	if q, ok := findPath(res.Paths, hk("JUMP-1"), hk("PLC-1")); !ok || len(q.Hops) != 1 {
+		t.Errorf("JUMP-1 to PLC-1 = %+v (found %v), want one hop", q, ok)
+	}
+
+	// Positive control: a direct flow makes the path one hop, so the search
+	// does return the shortest and not the first.
+	d := newSite(t, invWS, invJump, invP1)
+	d.collect("WS-ENG-1", wsEng1, map[string]string{
+		artifactConnections: conn("192.0.2.10", "203.0.113.5", 3389) + conn("192.0.2.10", "198.51.100.20", 443),
+	})
+	d.collect("JUMP-1", jump1, map[string]string{artifactConnections: conn("203.0.113.5", "198.51.100.20", 502)})
+	d.load()
+	dp, ok := findPath(d.reach(DefaultLimits).Paths, hk("WS-ENG-1"), hk("PLC-1"))
+	if !ok || len(dp.Hops) != 1 {
+		t.Errorf("control: path = %+v (found %v), want one hop", dp, ok)
+	}
+}
+
+func TestReachOT_RemoteLogonIsAHop(t *testing.T) {
+	// A logon type 10 from the address of PLC-1 is a REMOTE_LOGON from PLC-1
+	// to WS-ENG-1. The path from PLC-1 runs the other way, so the target is
+	// PLC-1 and the source is WS-ENG-1 only when a logon from WS-ENG-1 lands
+	// on PLC-1.
+	s := newSite(t, invWS, invP1)
+	s.collect("PLC-1", plc1, map[string]string{artifactLogons: logon("alice", sidAlice, 10, "192.0.2.10")})
+	s.load()
+	p, ok := findPath(s.reach(DefaultLimits).Paths, hk("WS-ENG-1"), hk("PLC-1"))
+	if !ok || len(p.Hops) != 1 || p.Hops[0].Edge != EdgeRemoteLogon {
+		t.Fatalf("path = %+v (found %v), want one REMOTE_LOGON hop", p, ok)
+	}
+	if want := []string{accountKey("alice", sidAlice) + " type 10"}; !slices.Equal(p.Hops[0].Detail, want) {
+		t.Errorf("Detail = %v, want %v", p.Hops[0].Detail, want)
+	}
+}
+
+func TestReachOT_IgnoresNonPathEdges(t *testing.T) {
+	// The hosts share a zone conduit, a logon account and a software node.
+	// None of these is a path edge.
+	build := func(flow string) *site {
+		s := newSite(t, invWS, invP1)
+		s.conduits("it-lan,ot-cell,tcp,502,Synthetic engineering\n")
+		shared := map[string]string{
+			artifactLogons:   logon("alice", sidAlice, 2, ""),
+			artifactSoftware: `{"Source":"windows.programs","Publisher":"Example Software","Name":"Example Editor","Version":"1.5.0"}` + "\n",
+		}
+		ws := maps.Clone(shared)
+		ws[artifactConnections] = flow
+		s.collect("WS-ENG-1", wsEng1, ws)
+		s.collect("PLC-1", plc1, shared)
+		s.load()
+		return s
+	}
+	res := build("").reach(DefaultLimits)
+	if _, ok := findPath(res.Paths, hk("WS-ENG-1"), hk("PLC-1")); ok {
+		t.Errorf("a path exists through a Zone, Account or Software node: %+v", res.Paths)
+	}
+	// Positive control: the same hosts joined by a FLOWS_TO edge are found.
+	res = build(conn("192.0.2.10", "198.51.100.20", 502)).reach(DefaultLimits)
+	if _, ok := findPath(res.Paths, hk("WS-ENG-1"), hk("PLC-1")); !ok {
+		t.Errorf("control: no path with a FLOWS_TO edge: %+v", res.Paths)
+	}
+}
+
+func TestReachOT_HopLimit(t *testing.T) {
+	s := wsToPLCViaJump(t)
+	res := s.reach(Limits{Hops: 1, Max: 1000})
+	if _, ok := findPath(res.Paths, hk("WS-ENG-1"), hk("PLC-1")); ok {
+		t.Error("a two-hop path was found with a limit of one hop")
+	}
+	if _, ok := findPath(res.Paths, hk("JUMP-1"), hk("PLC-1")); !ok {
+		t.Error("control: the one-hop path is missing")
+	}
+	if _, ok := findPath(s.reach(Limits{Hops: 2, Max: 1000}).Paths, hk("WS-ENG-1"), hk("PLC-1")); !ok {
+		t.Error("control: the two-hop path is missing with a limit of two")
+	}
+	if _, err := s.s.ReachOT(Limits{Hops: 11, Max: 10}); err == nil {
+		t.Error("a limit of 11 hops was accepted")
+	}
+	if _, err := s.s.ReachOT(Limits{Hops: 10, Max: 10}); err != nil {
+		t.Errorf("control: a limit of 10 hops was refused: %v", err)
+	}
+	if _, err := s.s.ReachOT(Limits{Hops: 0, Max: 10}); err == nil {
+		t.Error("a limit of 0 hops was accepted")
+	}
+	if _, err := s.s.ReachOT(Limits{Hops: 2, Max: 0}); err == nil {
+		t.Error("a cap of 0 results was accepted")
+	}
+}
+
+func TestReachOT_CapSetsCapped(t *testing.T) {
+	s := wsToPLCViaJump(t)
+	all := s.reach(Limits{Hops: 6, Max: 1000})
+	if all.Capped || len(all.Paths) < 2 {
+		t.Fatalf("control: Capped = %v with %d paths, want an uncapped result of at least two", all.Capped, len(all.Paths))
+	}
+	one := s.reach(Limits{Hops: 6, Max: 1})
+	if !one.Capped || len(one.Paths) != 1 {
+		t.Errorf("Capped = %v with %d paths, want true and 1", one.Capped, len(one.Paths))
+	}
+	exact := s.reach(Limits{Hops: 6, Max: len(all.Paths)})
+	if exact.Capped {
+		t.Error("Capped is set when the result fits the cap exactly")
+	}
+}
+
+func TestReachOT_UnknownPeerListedNotTarget(t *testing.T) {
+	s := newSite(t, invWS, invP1)
+	s.collect("WS-ENG-1", wsEng1, map[string]string{
+		artifactConnections: conn("192.0.2.10", "2001:db8::99", 443) + conn("192.0.2.10", "198.51.100.99", 443),
+	})
+	s.load()
+	res := s.reach(DefaultLimits)
+	unknown := Key(LabelHost, "unknown", "2001:db8::99")
+	if _, ok := findPath(res.Paths, hk("WS-ENG-1"), unknown); ok {
+		t.Error("an unknown-zone peer is an OT target")
+	}
+	up, ok := findPath(res.UnknownPeers, hk("WS-ENG-1"), unknown)
+	if !ok || len(up.Hops) != 1 {
+		t.Fatalf("UnknownPeers = %+v, want the path to the peer", res.UnknownPeers)
+	}
+	// Positive control: a peer in an OT zone prefix is a target.
+	zonePeer := Key(LabelHost, "ot-cell", "198.51.100.99")
+	if _, ok := findPath(res.Paths, hk("WS-ENG-1"), zonePeer); !ok {
+		t.Errorf("control: the peer in the OT zone is not a target: %+v", res.Paths)
+	}
+	if _, ok := findPath(res.UnknownPeers, hk("WS-ENG-1"), zonePeer); ok {
+		t.Error("control: a peer in a known zone is listed as unknown")
+	}
+}
+
+func TestReachOT_ITTaggedAssetInOTZoneIsOT(t *testing.T) {
+	s := newSite(t, invWS, invOdd)
+	s.collect("WS-ENG-1", wsEng1, map[string]string{artifactConnections: conn("192.0.2.10", "198.51.100.77", 443)})
+	s.load()
+	if _, ok := findPath(s.reach(DefaultLimits).Paths, hk("WS-ENG-1"), hk("WS-ODD")); !ok {
+		t.Error("the IT-tagged asset in an OT zone is not an OT target")
+	}
+	// Positive control: an IT-tagged asset in an IT zone is not a target.
+	c := newSite(t, invWS, invWS2)
+	c.collect("WS-ENG-1", wsEng1, map[string]string{artifactConnections: conn("192.0.2.10", "192.0.2.11", 445)})
+	c.load()
+	res := c.reach(DefaultLimits)
+	if len(res.Paths) != 0 {
+		t.Errorf("control: paths = %+v, want none to an IT asset", res.Paths)
+	}
+}
+
+func TestReachOT_ContradictedHostIsOT(t *testing.T) {
+	// A zip that claims JUMP-1 and fails the identity check marks the
+	// asset: it is OT and a target even though the inventory says IT.
+	s := newSite(t, invWS, invJump)
+	s.collect("WS-ENG-1", wsEng1, map[string]string{artifactConnections: conn("192.0.2.10", "203.0.113.5", 3389)})
+	s.collect("JUMP-1", zipHost{"jump-1", "jump-1.corp.example", "ffffffff-0000-4000-8000-000000000000"}, nil)
+	s.load()
+	if _, ok := findPath(s.reach(DefaultLimits).Paths, hk("WS-ENG-1"), hk("JUMP-1")); !ok {
+		t.Error("a contradicted host is not an OT target")
+	}
+	// The mark alone makes the host OT: set the stored class back to IT and
+	// keep contradicted_by.
+	h := s.node(LabelHost, "JUMP-1")
+	if _, ok := h.Properties["contradicted_by"]; !ok {
+		t.Fatal("JUMP-1 is not marked contradicted")
+	}
+	if err := s.s.gs.PatchNodeForTenant(h.ID, map[string]storage.Value{"class": storage.StringValue("IT")}, nil, s.s.tenant); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := findPath(s.reach(DefaultLimits).Paths, hk("WS-ENG-1"), hk("JUMP-1")); !ok {
+		t.Error("a host with contradicted_by and class IT is not an OT target")
+	}
+	// Positive control: with the right identity it is IT and no target.
+	c := newSite(t, invWS, invJump)
+	c.collect("WS-ENG-1", wsEng1, map[string]string{artifactConnections: conn("192.0.2.10", "203.0.113.5", 3389)})
+	c.collect("JUMP-1", jump1, nil)
+	c.load()
+	if _, ok := findPath(c.reach(DefaultLimits).Paths, hk("WS-ENG-1"), hk("JUMP-1")); ok {
+		t.Error("control: a verified IT host is a target")
+	}
+}
+
+func TestReachOT_IgnoresOpenCollection(t *testing.T) {
+	s := newSite(t, invWS, invP1)
+	s.collect("WS-ENG-1", wsEng1, map[string]string{artifactConnections: conn("192.0.2.10", "198.51.100.20", 502)})
+	s.s.afterData = func() error { return errors.New("injected stop") }
+	if _, err := s.s.Load(s.input(s.refs...)); err == nil {
+		t.Fatal("Load did not stop")
+	}
+	res := s.reach(DefaultLimits)
+	if len(res.Paths) != 0 {
+		t.Errorf("paths = %+v, want none from an open collection", res.Paths)
+	}
+	// Positive control: after the rerun the path exists.
+	s.s.afterData = nil
+	s.load()
+	if _, ok := findPath(s.reach(DefaultLimits).Paths, hk("WS-ENG-1"), hk("PLC-1")); !ok {
+		t.Error("control: no path after the rerun")
+	}
+}
+
+func TestBlast_OrdersByHopsThenCriticality(t *testing.T) {
+	s := newSite(t, invWS, invJump, invP1, invP2, invP3)
+	finding := map[string]string{
+		artifactYaraHits:    fixtureRows(t, "yarahits"),
+		artifactConnections: conn("192.0.2.10", "198.51.100.21", 443) + conn("192.0.2.10", "198.51.100.22", 443) + conn("192.0.2.10", "203.0.113.5", 3389),
+	}
+	s.collect("WS-ENG-1", wsEng1, finding)
+	// JUMP-1 has no finding: it is no source of the blast.
+	s.collect("JUMP-1", jump1, map[string]string{artifactConnections: conn("203.0.113.5", "198.51.100.20", 502)})
+	s.load()
+	res, err := s.s.Blast(DefaultLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, p := range res.Paths {
+		if p.Source != hk("WS-ENG-1") {
+			t.Errorf("source %q has no finding", p.Source)
+		}
+		got = append(got, fmt.Sprintf("%s:%d", p.Target, len(p.Hops)))
+	}
+	// PLC-3 (critical, 1 hop), PLC-2 (not critical, 1 hop), PLC-1 (critical, 2 hops).
+	want := []string{hk("PLC-3") + ":1", hk("PLC-2") + ":1", hk("PLC-1") + ":2"}
+	if !slices.Equal(got, want) {
+		t.Errorf("order = %v, want %v", got, want)
+	}
+	if limited, err := s.s.Blast(Limits{Hops: 1, Max: 1000}); err != nil || len(limited.Paths) != 2 {
+		t.Errorf("with one hop: %d paths (err %v), want 2", len(limited.Paths), err)
+	}
+}
+
+func TestCredentialBridge_ITAndOTLogon(t *testing.T) {
+	s := newSite(t, invWS, invP1)
+	s.collect("WS-ENG-1", wsEng1, map[string]string{artifactLogons: logon("alice", sidAlice, 2, "") + logon("bob", "S-1-5-21-1-2-3-1002", 2, "")})
+	s.collect("PLC-1", plc1, map[string]string{artifactLogons: logon("alice", sidAlice, 2, "")})
+	s.load()
+	res, err := s.s.CredentialBridge(DefaultLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Bridges) != 1 {
+		t.Fatalf("bridges = %+v, want one (alice)", res.Bridges)
+	}
+	b := res.Bridges[0]
+	if b.Account != accountKey("alice", sidAlice) || !slices.Equal(b.ITHosts, []string{hk("WS-ENG-1")}) || !slices.Equal(b.OTHosts, []string{hk("PLC-1")}) {
+		t.Errorf("bridge = %+v", b)
+	}
+	if len(b.Refs) == 0 {
+		t.Error("the bridge holds no evidence reference")
+	}
+	// bob logged on to one IT host only, so he is no bridge: the control that
+	// the query can return no bridge for an account.
+	for _, br := range res.Bridges {
+		if br.Account == accountKey("bob", "S-1-5-21-1-2-3-1002") {
+			t.Error("an account with an IT logon only is a bridge")
+		}
+	}
+}
+
+func TestCredentialBridge_ViaHostThatFlowsIntoOT(t *testing.T) {
+	build := func(flow string) *site {
+		s := newSite(t, invWS, invP1)
+		s.collect("WS-ENG-1", wsEng1, map[string]string{
+			artifactLogons: logon("alice", sidAlice, 2, ""), artifactConnections: flow,
+		})
+		s.load()
+		return s
+	}
+	res, err := build(conn("192.0.2.10", "198.51.100.20", 502)).s.CredentialBridge(DefaultLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Bridges) != 1 || !slices.Equal(res.Bridges[0].ITHosts, []string{hk("WS-ENG-1")}) || !slices.Equal(res.Bridges[0].OTHosts, []string{hk("PLC-1")}) {
+		t.Fatalf("bridges = %+v, want alice via WS-ENG-1 into PLC-1", res.Bridges)
+	}
+	// Positive control: the same logon with no flow into OT is no bridge.
+	res, err = build("").s.CredentialBridge(DefaultLimits)
+	if err != nil || len(res.Bridges) != 0 {
+		t.Errorf("control: bridges = %+v (err %v), want none", res.Bridges, err)
+	}
+}
+
+func TestUndeclaredConduits_DeclaredIsSilent(t *testing.T) {
+	build := func(conduit string) Result {
+		s := newSite(t, invWS, invP1)
+		if conduit != "" {
+			s.conduits(conduit)
+		}
+		s.collect("WS-ENG-1", wsEng1, map[string]string{artifactConnections: conn("192.0.2.10", "198.51.100.20", 502)})
+		s.load()
+		res, err := s.s.UndeclaredConduits(DefaultLimits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	if res := build("it-lan,ot-cell,tcp,502,Synthetic engineering\n"); len(res.Flows) != 0 {
+		t.Errorf("a declared conduit gave %+v", res.Flows)
+	}
+	// Positive control: the same flow with no conduit is reported, with the
+	// other port declared (the match is on the port too).
+	res := build("it-lan,ot-cell,tcp,443,Synthetic historian\n")
+	if len(res.Flows) != 1 {
+		t.Fatalf("control: flows = %+v, want one", res.Flows)
+	}
+	f := res.Flows[0]
+	if f.From != hk("WS-ENG-1") || f.To != hk("PLC-1") || f.FromZone != "it-lan" || f.ToZone != "ot-cell" || f.Service != "tcp/502" || len(f.Refs) == 0 {
+		t.Errorf("flow = %+v", f)
+	}
+}
+
+func TestUndeclaredConduits_DirectionMatters(t *testing.T) {
+	s := newSite(t, invWS, invP1)
+	s.conduits("ot-cell,it-lan,tcp,502,Synthetic reverse\n")
+	s.collect("WS-ENG-1", wsEng1, map[string]string{artifactConnections: conn("192.0.2.10", "198.51.100.20", 502)})
+	s.load()
+	res, err := s.s.UndeclaredConduits(DefaultLimits)
+	if err != nil || len(res.Flows) != 1 {
+		t.Fatalf("flows = %+v (err %v), want the forward flow reported", res.Flows, err)
+	}
+}
+
+func TestUndeclaredConduits_UnknownZoneReported(t *testing.T) {
+	s := newSite(t, invWS)
+	s.collect("WS-ENG-1", wsEng1, map[string]string{artifactConnections: conn("192.0.2.10", "2001:db8::99", 443)})
+	s.load()
+	res, err := s.s.UndeclaredConduits(DefaultLimits)
+	if err != nil || len(res.Flows) != 1 {
+		t.Fatalf("flows = %+v (err %v), want the unknown-zone flow", res.Flows, err)
+	}
+	if f := res.Flows[0]; f.ToZone != unknownZone || f.FromZone != "it-lan" {
+		t.Errorf("flow = %+v, want a to zone of %q", f, unknownZone)
+	}
+	// Positive control: a flow inside one zone is not a crossing.
+	c := newSite(t, invWS, invWS2)
+	c.collect("WS-ENG-1", wsEng1, map[string]string{artifactConnections: conn("192.0.2.10", "192.0.2.11", 445)})
+	c.load()
+	if res, err := c.s.UndeclaredConduits(DefaultLimits); err != nil || len(res.Flows) != 0 {
+		t.Errorf("control: flows = %+v (err %v), want none inside a zone", res.Flows, err)
+	}
+}
+
+const recViewerJump = recViewer
+
+// vulnSite holds WS-ENG-1 to JUMP-1 to PLC-1 and PLC-2. JUMP-1 has the viewer
+// that matches as possible, and both PLCs have firmware that matches as
+// affected. PLC-1 is critical and PLC-2 is not.
+func vulnSite(t *testing.T, withBundle bool) *site {
+	t.Helper()
+	s := newSite(t, invWS, invJump, invP1, invP2)
+	s.collect("WS-ENG-1", wsEng1, map[string]string{artifactConnections: conn("192.0.2.10", "203.0.113.5", 3389)})
+	s.collect("JUMP-1", jump1, map[string]string{
+		artifactConnections: conn("203.0.113.5", "198.51.100.21", 502) + conn("203.0.113.5", "198.51.100.20", 502),
+		artifactSoftware:    `{"Source":"windows.programs","Publisher":"Example Software","Name":"Example Viewer","Version":"2019 R2"}` + "\n",
+	})
+	in := s.input(s.refs...)
+	if withBundle {
+		in.Bundle, _, _ = bundleFile(t, recEditor, recViewerJump, recPLC, recOther)
+	}
+	if _, err := s.s.Load(in); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	return s
+}
+
+func TestVulnerableSteppingStones_OrdersAndCarriesRemedy(t *testing.T) {
+	s := vulnSite(t, true)
+	res, err := s.s.VulnerableSteppingStones(DefaultLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.CVE.Commit != commitOne || res.CVE.Date == "" || res.CVE.Records != 4 {
+		t.Errorf("CVE = %+v, want the commit, date and records of the bundle", res.CVE)
+	}
+	if len(res.Unchecked) != 0 {
+		t.Errorf("Unchecked = %v, want none after a CVE pass", res.Unchecked)
+	}
+	var got []string
+	for _, v := range res.Vulns {
+		if v.Path.Source != hk("WS-ENG-1") {
+			continue
+		}
+		got = append(got, fmt.Sprintf("%s %s %s %s %d", v.Path.Target, v.Host, v.CVE, v.Status, len(v.Path.Hops)))
+	}
+	// Critical target first, then affected before possible. Every path has
+	// two hops: WS-ENG-1 reaches each PLC only through JUMP-1.
+	want := []string{
+		fmt.Sprintf("%s %s CVE-2099-0200 affected 2", hk("PLC-1"), hk("PLC-1")),
+		fmt.Sprintf("%s %s CVE-2099-0101 possible 2", hk("PLC-1"), hk("JUMP-1")),
+		fmt.Sprintf("%s %s CVE-2099-0200 affected 2", hk("PLC-2"), hk("PLC-2")),
+		fmt.Sprintf("%s %s CVE-2099-0101 possible 2", hk("PLC-2"), hk("JUMP-1")),
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("order:\n got %q\nwant %q", got, want)
+	}
+	for _, v := range res.Vulns {
+		switch v.Host {
+		case hk("PLC-1"), hk("PLC-2"):
+			if !v.Remedy.OTFirst || !slices.Contains(v.Remedy.Patch, "Install firmware 2.2.0.") || !slices.Equal(v.Remedy.FixedIn, []string{"2.2.0"}) {
+				t.Errorf("OT remedy = %+v", v.Remedy)
+			}
+		case hk("JUMP-1"):
+			if v.Remedy.OTFirst {
+				t.Errorf("IT remedy = %+v, want OTFirst false", v.Remedy)
+			}
+		}
+	}
+}
+
+func TestVulnerableSteppingStones_NoBundleListsUnchecked(t *testing.T) {
+	s := vulnSite(t, false)
+	res, err := s.s.VulnerableSteppingStones(DefaultLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Vulns) != 0 {
+		t.Errorf("Vulns = %+v, want none without a CVE pass", res.Vulns)
+	}
+	want := []string{hk("JUMP-1"), hk("PLC-1"), hk("PLC-2")}
+	slices.Sort(want)
+	if !slices.Equal(res.Unchecked, want) {
+		t.Errorf("Unchecked = %v, want %v: no match is not a clean result", res.Unchecked, want)
+	}
+	if res.CVE != (cve.End{}) {
+		t.Errorf("CVE = %+v, want empty without Meta", res.CVE)
+	}
+}
+
+func TestCoverage_HostWithoutConnections(t *testing.T) {
+	// WS-ENG-2 is in the inventory and was never collected. WS-ENG-1 was
+	// collected with no connection rows. Neither has a path, and the result
+	// says why.
+	s := newSite(t, invWS, invWS2, invP1)
+	s.collect("WS-ENG-1", wsEng1, nil)
+	s.load()
+	res := s.reach(DefaultLimits)
+	if len(res.Paths) != 0 {
+		t.Fatalf("paths = %+v, want none", res.Paths)
+	}
+	byKey := map[string]HostCoverage{}
+	for _, c := range res.Coverage {
+		byKey[c.HostKey] = c
+	}
+	not, ok := byKey[hk("WS-ENG-2")]
+	if !ok {
+		t.Fatalf("no coverage note for WS-ENG-2: %+v", res.Coverage)
+	}
+	if not.Connections || not.Verified || not.Complete || len(not.Gaps) == 0 || not.AssetID != "WS-ENG-2" {
+		t.Errorf("WS-ENG-2 coverage = %+v, want not collected with a gap", not)
+	}
+	empty, ok := byKey[hk("WS-ENG-1")]
+	if !ok || empty.Connections || !empty.Verified {
+		t.Errorf("WS-ENG-1 coverage = %+v (found %v), want verified with no connections", empty, ok)
+	}
+
+	// Positive control: with connection rows the coverage says so.
+	c := newSite(t, invWS, invP1)
+	c.collect("WS-ENG-1", wsEng1, map[string]string{artifactConnections: conn("192.0.2.10", "198.51.100.20", 502)})
+	c.load()
+	for _, cov := range c.reach(DefaultLimits).Coverage {
+		if cov.HostKey == hk("WS-ENG-1") && (!cov.Connections || !cov.Complete) {
+			t.Errorf("control: coverage = %+v, want connections and complete", cov)
+		}
+	}
+	// Every query carries coverage.
+	for name, q := range map[string]func(Limits) (Result, error){
+		"Blast": s.s.Blast, "CredentialBridge": s.s.CredentialBridge,
+		"UndeclaredConduits": s.s.UndeclaredConduits, "VulnerableSteppingStones": s.s.VulnerableSteppingStones,
+	} {
+		r, err := q(DefaultLimits)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !slices.ContainsFunc(r.Coverage, func(c HostCoverage) bool { return c.HostKey == hk("WS-ENG-2") }) {
+			t.Errorf("%s: no coverage note for the host that was never collected", name)
+		}
+	}
+}
+
+func TestQueries_DeterministicOrder(t *testing.T) {
+	s := vulnSite(t, true)
+	queries := map[string]func(Limits) (Result, error){
+		"ReachOT": s.s.ReachOT, "Blast": s.s.Blast, "CredentialBridge": s.s.CredentialBridge,
+		"UndeclaredConduits": s.s.UndeclaredConduits, "VulnerableSteppingStones": s.s.VulnerableSteppingStones,
+	}
+	for _, name := range slices.Sorted(maps.Keys(queries)) {
+		first, err := queries[name](DefaultLimits)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for range 5 {
+			again, err := queries[name](DefaultLimits)
+			if err != nil || !reflect.DeepEqual(first, again) {
+				t.Fatalf("%s: two runs differ (err %v):\n%+v\n%+v", name, err, first, again)
+			}
+		}
+	}
+	// Positive control: the comparison can fail, and the result is not empty.
+	r1, err1 := s.s.ReachOT(DefaultLimits)
+	r2, err2 := s.s.ReachOT(Limits{Hops: 1, Max: 1000})
+	if err1 != nil || err2 != nil {
+		t.Fatalf("control: %v, %v", err1, err2)
+	}
+	if len(r1.Paths) == 0 || reflect.DeepEqual(r1, r2) {
+		t.Error("control: the check cannot tell two different results apart")
+	}
+}

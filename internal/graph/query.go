@@ -1,0 +1,630 @@
+package graph
+
+import (
+	"cmp"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+
+	"github.com/dd0wney/graphdb/pkg/storage"
+
+	"github.com/oit-cyber/fiach/internal/asset"
+	"github.com/oit-cyber/fiach/internal/cve"
+	"github.com/oit-cyber/fiach/internal/evidence"
+)
+
+// maxHops is the largest hop limit that a query accepts.
+const maxHops = 10
+
+// Limits bound one query. Hops is the longest path in edges, and Max the most
+// results in each list of the Result.
+type Limits struct{ Hops, Max int }
+
+// DefaultLimits are the limits of the spec.
+var DefaultLimits = Limits{Hops: 6, Max: 1000}
+
+func (l Limits) check() error {
+	switch {
+	case l.Hops < 1 || l.Hops > maxHops:
+		return fmt.Errorf("graph: the hop limit is %d, want 1 to %d", l.Hops, maxHops)
+	case l.Max < 1:
+		return fmt.Errorf("graph: the result cap is %d, want at least 1", l.Max)
+	}
+	return nil
+}
+
+// Hop is one edge of a path. From and To are Host keys. Detail is the sorted
+// services of a FLOWS_TO edge, or the sorted account keys of a REMOTE_LOGON
+// edge, each with its logon types. Refs are the evidence references of the
+// visible edge, at most 16.
+type Hop struct {
+	From, To, Edge string
+	Detail         []string
+	Refs           []evidence.Ref
+}
+
+// Path is a shortest path from Source to Target, as Host keys. A zone
+// crossing is "from zone -> to zone", in path order.
+type Path struct {
+	Source, Target string
+	Hops           []Hop
+	ZoneCrossings  []string
+}
+
+// Bridge is an account that reaches IT hosts and OT hosts. Account and the
+// hosts are keys. OTHosts holds the OT hosts that the account logged on to,
+// and the OT hosts that a host it logged on to has a FLOWS_TO edge into.
+type Bridge struct {
+	Account          string
+	ITHosts, OTHosts []string
+	Refs             []evidence.Ref
+}
+
+// UndeclaredFlow is one service of a FLOWS_TO edge between two zones that the
+// register declares no conduit for. A zone that is not known reads as
+// "unknown".
+type UndeclaredFlow struct {
+	From, To, FromZone, ToZone, Service string
+	Refs                                []evidence.Ref
+}
+
+// VulnPath is a path that passes through a host with a CVE. Host is the key
+// of that host, and Status is "affected" or "possible".
+type VulnPath struct {
+	Path              Path
+	Host, CVE, Status string
+	Remedy            cve.Remedy
+}
+
+// Result is what a query returns. Coverage names every host that the query
+// looked at: an empty list of paths says "no path in what was collected", and
+// Coverage says what was collected. CVE is read from the Meta node, and is
+// empty when no load had a bundle. Unchecked is filled by
+// VulnerableSteppingStones only: the hosts with software or firmware that the
+// current CVE data did not check.
+type Result struct {
+	Query        string
+	Paths        []Path
+	Bridges      []Bridge
+	Flows        []UndeclaredFlow
+	Vulns        []VulnPath
+	UnknownPeers []Path
+	Capped       bool
+	Coverage     []HostCoverage
+	CVE          cve.End
+	Unchecked    []string
+}
+
+// begin checks the limits and opens the one View that a query uses.
+func (s *Store) begin(l Limits) (*walker, error) {
+	if err := l.check(); err != nil {
+		return nil, err
+	}
+	v, err := s.View()
+	if err != nil {
+		return nil, err
+	}
+	return newWalker(v), nil
+}
+
+// finish adds the coverage and the CVE data to a result. It runs last, so
+// that Coverage names every host that the query looked at.
+func (w *walker) finish(res Result) (Result, error) {
+	cov, err := w.coverage()
+	if err != nil {
+		return Result{}, err
+	}
+	res.Coverage = cov
+	if meta := w.v.meta; meta != nil {
+		res.CVE.Commit = propString(meta.Properties, "commit")
+		res.CVE.Date = propString(meta.Properties, "date")
+		for name, dst := range map[string]*int{"records": &res.CVE.Records, "unparsed": &res.CVE.Unparsed} {
+			n, err := meta.Properties[name].AsInt()
+			if err != nil {
+				return Result{}, errors.New("graph: the Meta node has a bad count")
+			}
+			*dst = int(n)
+		}
+	}
+	return res, nil
+}
+
+// capList cuts a list to max and says whether it cut.
+func capList[T any](list []T, limit int) ([]T, bool) {
+	if len(list) <= limit {
+		return list, false
+	}
+	return list[:limit], true
+}
+
+// sortPaths puts the paths of one source in order: fewer hops first, then
+// the target key.
+func sortPaths(paths []Path) {
+	slices.SortFunc(paths, func(a, b Path) int {
+		return cmp.Or(cmp.Compare(a.Source, b.Source), cmp.Compare(len(a.Hops), len(b.Hops)), cmp.Compare(a.Target, b.Target))
+	})
+}
+
+// otPaths walks from each source that pick accepts and returns the shortest
+// path to each OT target, and the path to each unknown-zone peer that the
+// walk reaches. The sources go in key order.
+func (w *walker) otPaths(l Limits, pick func(*hostInfo) (bool, error)) (paths, unknown []Path, err error) {
+	hosts, err := w.candidates()
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, src := range hosts {
+		ok, err := pick(src)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !ok {
+			continue
+		}
+		steps, err := w.walk(src.id, l.Hops)
+		if err != nil {
+			return nil, nil, err
+		}
+		reached, err := w.reached(src.id, steps)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, h := range reached {
+			if !h.otTarget() && !h.unknownPeer() {
+				continue
+			}
+			p, err := w.pathTo(src.id, h.id, steps)
+			if err != nil {
+				return nil, nil, err
+			}
+			if h.unknownPeer() {
+				unknown = append(unknown, p)
+			} else {
+				paths = append(paths, p)
+			}
+		}
+	}
+	sortPaths(paths)
+	sortPaths(unknown)
+	return paths, unknown, nil
+}
+
+// ReachOT answers: from each IT host, what is the shortest path to each OT
+// asset, and which zones does it cross. No path means no path in the
+// collected connections and logons within the hop limit: Coverage says which
+// hosts were collected.
+func (s *Store) ReachOT(l Limits) (Result, error) {
+	w, err := s.begin(l)
+	if err != nil {
+		return Result{}, err
+	}
+	paths, unknown, err := w.otPaths(l, func(h *hostInfo) (bool, error) { return !h.ot, nil })
+	if err != nil {
+		return Result{}, err
+	}
+	return w.finishPaths(Result{Query: "reach-ot"}, l, paths, unknown)
+}
+
+func (w *walker) finishPaths(res Result, l Limits, paths, unknown []Path) (Result, error) {
+	var c1, c2 bool
+	res.Paths, c1 = capList(paths, l.Max)
+	res.UnknownPeers, c2 = capList(unknown, l.Max)
+	res.Capped = c1 || c2
+	return w.finish(res)
+}
+
+// hasFinding reports whether a complete Collection of the host holds a finding.
+func (w *walker) hasFinding(h *hostInfo) (bool, error) {
+	cov, err := w.v.CoverageOf(h.id)
+	if err != nil {
+		return false, err
+	}
+	return len(cov.FindingIDs) > 0, nil
+}
+
+// Blast answers: from each host with a finding, which OT assets are within
+// the hop limit. The paths come ordered by hop count, then critical assets
+// first. It ranks containment work and starts none.
+func (s *Store) Blast(l Limits) (Result, error) {
+	w, err := s.begin(l)
+	if err != nil {
+		return Result{}, err
+	}
+	paths, unknown, err := w.otPaths(l, w.hasFinding)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := w.sortByCriticality(paths); err != nil {
+		return Result{}, err
+	}
+	return w.finishPaths(Result{Query: "blast"}, l, paths, unknown)
+}
+
+// sortByCriticality orders paths by hop count, then critical targets first,
+// then by keys.
+func (w *walker) sortByCriticality(paths []Path) error {
+	critical := map[string]bool{}
+	for _, p := range paths {
+		h, err := w.hostByKey(p.Target)
+		if err != nil {
+			return err
+		}
+		critical[p.Target] = h.critical
+	}
+	slices.SortFunc(paths, func(a, b Path) int {
+		return cmp.Or(
+			cmp.Compare(len(a.Hops), len(b.Hops)),
+			cmpBoolFirst(critical[a.Target], critical[b.Target]),
+			cmp.Compare(a.Source, b.Source), cmp.Compare(a.Target, b.Target))
+	})
+	return nil
+}
+
+// cmpBoolFirst orders true before false.
+func cmpBoolFirst(a, b bool) int {
+	switch {
+	case a == b:
+		return 0
+	case a:
+		return -1
+	}
+	return 1
+}
+
+// hostByKey returns a host that the query already read, by key.
+func (w *walker) hostByKey(key string) (*hostInfo, error) {
+	if h, ok := w.byKey[key]; ok {
+		return h, nil
+	}
+	return nil, errors.New("graph: a path names a Host that the query did not read")
+}
+
+// accountUse is what one account did, as the LOGGED_ON edges say.
+type accountUse struct {
+	hosts map[uint64]*hostInfo
+	refs  []evidence.Ref
+}
+
+// CredentialBridge answers: which accounts logged on to an IT host and to an
+// OT host, or to a host with a FLOWS_TO edge into an OT zone. It takes one
+// hop from the account each way, and so does no path search.
+func (s *Store) CredentialBridge(l Limits) (Result, error) {
+	w, err := s.begin(l)
+	if err != nil {
+		return Result{}, err
+	}
+	hosts, err := w.candidates()
+	if err != nil {
+		return Result{}, err
+	}
+	_, zoneClass, err := w.zoneNodes()
+	if err != nil {
+		return Result{}, err
+	}
+	accounts := map[uint64]*accountUse{}
+	for _, h := range hosts {
+		edges, err := w.v.VisibleIncoming(h.id, EdgeLoggedOn)
+		if err != nil {
+			return Result{}, err
+		}
+		for _, e := range edges {
+			use := accounts[e.FromNodeID]
+			if use == nil {
+				use = &accountUse{hosts: map[uint64]*hostInfo{}}
+				accounts[e.FromNodeID] = use
+			}
+			use.hosts[h.id] = h
+			refs, err := decodeRefs(e)
+			if err != nil {
+				return Result{}, err
+			}
+			use.refs = append(use.refs, refs...)
+		}
+	}
+	var bridges []Bridge
+	for _, id := range sortedKeysOfAccounts(w, accounts) {
+		b, ok, err := w.bridgeOf(id, accounts[id], zoneClass)
+		if err != nil {
+			return Result{}, err
+		}
+		if ok {
+			bridges = append(bridges, b)
+		}
+	}
+	res := Result{Query: "credential-bridge"}
+	var capped bool
+	res.Bridges, capped = capList(bridges, l.Max)
+	res.Capped = capped
+	return w.finish(res)
+}
+
+// sortedKeysOfAccounts returns the account node IDs in the order of their keys.
+func sortedKeysOfAccounts(w *walker, accounts map[uint64]*accountUse) []uint64 {
+	keys := map[uint64]string{}
+	for id := range accounts {
+		if n, err := w.s.gs.GetNodeForTenant(id, w.s.tenant); err == nil {
+			keys[id] = propString(n.Properties, keyProperty)
+		}
+	}
+	ids := slices.Collect(maps.Keys(accounts))
+	slices.SortFunc(ids, func(a, b uint64) int { return cmp.Or(cmp.Compare(keys[a], keys[b]), cmp.Compare(a, b)) })
+	return ids
+}
+
+func (w *walker) bridgeOf(account uint64, use *accountUse, zoneClass map[string]string) (Bridge, bool, error) {
+	n, err := w.s.gs.GetNodeForTenant(account, w.s.tenant)
+	if err != nil {
+		return Bridge{}, false, errors.New("graph: read an Account node")
+	}
+	it, ot := map[string]bool{}, map[string]bool{}
+	for _, h := range use.hosts {
+		if h.ot {
+			ot[h.key] = true
+		} else {
+			it[h.key] = true
+		}
+		// A host that flows into an OT zone is a way into OT even when the
+		// account never logged on to the OT side.
+		edges, err := w.v.VisibleOutgoing(h.id, EdgeFlowsTo)
+		if err != nil {
+			return Bridge{}, false, err
+		}
+		for _, e := range edges {
+			far, err := w.host(e.ToNodeID)
+			if err != nil {
+				return Bridge{}, false, err
+			}
+			w.touched[far.id] = true
+			if far.ot && zoneClass[far.zone] == "OT" {
+				ot[far.key] = true
+			}
+		}
+	}
+	if len(it) == 0 || len(ot) == 0 {
+		return Bridge{}, false, nil
+	}
+	refs, _ := capList(use.refs, maxEdgeRefs)
+	return Bridge{
+		Account: propString(n.Properties, keyProperty),
+		ITHosts: slices.Sorted(maps.Keys(it)), OTHosts: slices.Sorted(maps.Keys(ot)), Refs: refs,
+	}, true, nil
+}
+
+// UndeclaredConduits answers: which FLOWS_TO edges cross between two zones
+// with no matching CONDUIT (from zone, to zone, protocol and port). A flow
+// with an end in no known zone is reported with the zone "unknown". It checks
+// one hop and does no path search.
+func (s *Store) UndeclaredConduits(l Limits) (Result, error) {
+	w, err := s.begin(l)
+	if err != nil {
+		return Result{}, err
+	}
+	declared, err := w.declaredConduits()
+	if err != nil {
+		return Result{}, err
+	}
+	hosts, err := w.candidates()
+	if err != nil {
+		return Result{}, err
+	}
+	seen := map[uint64]bool{}
+	var flows []UndeclaredFlow
+	for _, h := range hosts {
+		for _, read := range []func(uint64, ...string) ([]*storage.Edge, error){w.v.VisibleOutgoing, w.v.VisibleIncoming} {
+			edges, err := read(h.id, EdgeFlowsTo)
+			if err != nil {
+				return Result{}, err
+			}
+			for _, e := range edges {
+				if seen[e.ID] {
+					continue
+				}
+				seen[e.ID] = true
+				found, err := w.undeclared(e, declared)
+				if err != nil {
+					return Result{}, err
+				}
+				flows = append(flows, found...)
+			}
+		}
+	}
+	slices.SortFunc(flows, func(a, b UndeclaredFlow) int {
+		return cmp.Or(cmp.Compare(a.From, b.From), cmp.Compare(a.To, b.To), cmp.Compare(a.Service, b.Service))
+	})
+	res := Result{Query: "undeclared-conduit"}
+	res.Flows, res.Capped = capList(flows, l.Max)
+	return w.finish(res)
+}
+
+// declaredConduits returns the services of each conduit, by "from zone" and
+// "to zone" as a pair.
+func (w *walker) declaredConduits() (map[[2]string]map[string]bool, error) {
+	zoneID, _, err := w.zoneNodes()
+	if err != nil {
+		return nil, err
+	}
+	out := map[[2]string]map[string]bool{}
+	for _, e := range w.s.gs.GetEdgesByTypeForTenant(w.s.tenant, EdgeConduit) {
+		svc, err := decodeStrings(e.Properties["services"])
+		if err != nil {
+			return nil, err
+		}
+		pair := [2]string{zoneID[e.FromNodeID], zoneID[e.ToNodeID]}
+		if out[pair] == nil {
+			out[pair] = map[string]bool{}
+		}
+		for _, s := range svc {
+			out[pair][s] = true
+		}
+	}
+	return out, nil
+}
+
+// undeclared returns the services of one FLOWS_TO edge that no conduit
+// declares. A flow inside one known zone is no crossing.
+func (w *walker) undeclared(e *storage.Edge, declared map[[2]string]map[string]bool) ([]UndeclaredFlow, error) {
+	from, err := w.host(e.FromNodeID)
+	if err != nil {
+		return nil, err
+	}
+	to, err := w.host(e.ToNodeID)
+	if err != nil {
+		return nil, err
+	}
+	w.touched[from.id], w.touched[to.id] = true, true
+	fz, tz := from.zoneName(), to.zoneName()
+	unknown := fz == unknownZone || tz == unknownZone
+	if fz == tz && !unknown {
+		return nil, nil
+	}
+	services, err := edgeDetail(e)
+	if err != nil {
+		return nil, err
+	}
+	refs, err := decodeRefs(e)
+	if err != nil {
+		return nil, err
+	}
+	var out []UndeclaredFlow
+	for _, svc := range services {
+		if !unknown && declared[[2]string{fz, tz}][svc] {
+			continue
+		}
+		out = append(out, UndeclaredFlow{From: from.key, To: to.key, FromZone: fz, ToZone: tz, Service: svc, Refs: refs})
+	}
+	return out, nil
+}
+
+// hostCVEs is what the CVE data says about the software of one host.
+type hostCVEs struct {
+	// matches holds one match for each CVE, the worse status kept.
+	matches   map[string]CVEMatch
+	unchecked bool
+}
+
+func (w *walker) cvesOf(h *hostInfo, cache map[uint64]hostCVEs) (hostCVEs, error) {
+	if got, ok := cache[h.id]; ok {
+		return got, nil
+	}
+	out := hostCVEs{matches: map[string]CVEMatch{}}
+	edges, err := w.v.VisibleOutgoing(h.id, EdgeInstalled)
+	if err != nil {
+		return hostCVEs{}, err
+	}
+	for _, e := range edges {
+		res, err := w.v.CVEResultOf(e.ToNodeID)
+		if err != nil {
+			return hostCVEs{}, err
+		}
+		if !res.Checked {
+			out.unchecked = true
+			continue
+		}
+		for _, m := range res.Matches {
+			if old, ok := out.matches[m.CVE]; !ok || (old.Status != "affected" && m.Status == "affected") {
+				out.matches[m.CVE] = m
+			}
+		}
+	}
+	cache[h.id] = out
+	return out, nil
+}
+
+// VulnerableSteppingStones answers: which paths of ReachOT (from each IT
+// host) and of Blast (from each host with a finding) pass through a host with
+// a CVE. A host counts when it is a hop of the path, the target included and
+// the source not. The results come ordered by the criticality of the OT
+// target, then affected before possible, then hop count. Unchecked names the
+// hosts whose software the CVE data did not check, so that a missing match is
+// never read as "no CVE".
+func (s *Store) VulnerableSteppingStones(l Limits) (Result, error) {
+	w, err := s.begin(l)
+	if err != nil {
+		return Result{}, err
+	}
+	// The unknown peers of this walk are not OT paths and carry no CVE.
+	paths, _, err := w.otPaths(l, func(h *hostInfo) (bool, error) {
+		if !h.ot {
+			return true, nil
+		}
+		return w.hasFinding(h)
+	})
+	if err != nil {
+		return Result{}, err
+	}
+	cache := map[uint64]hostCVEs{}
+	var vulns []VulnPath
+	for _, p := range paths {
+		for _, hop := range p.Hops {
+			h, err := w.hostByKey(hop.To)
+			if err != nil {
+				return Result{}, err
+			}
+			found, err := w.cvesOf(h, cache)
+			if err != nil {
+				return Result{}, err
+			}
+			class := asset.ClassIT
+			if h.ot {
+				class = asset.ClassOT
+			}
+			for _, id := range slices.Sorted(maps.Keys(found.matches)) {
+				m := found.matches[id]
+				rec := cve.Record{ID: m.CVE, Solutions: m.Solutions, Workarounds: m.Workarounds, References: m.References}
+				match := cve.Match{CVE: m.CVE, Status: m.Status, Rule: m.Rule, FixedIn: m.FixedIn}
+				vulns = append(vulns, VulnPath{Path: p, Host: h.key, CVE: m.CVE, Status: m.Status, Remedy: cve.Remediation(rec, match, class)})
+			}
+		}
+	}
+	if err := w.sortVulns(vulns); err != nil {
+		return Result{}, err
+	}
+	res := Result{Query: "vulnerable-stepping-stone"}
+	res.Vulns, res.Capped = capList(vulns, l.Max)
+	if res.Unchecked, err = w.unchecked(cache); err != nil {
+		return Result{}, err
+	}
+	return w.finish(res)
+}
+
+func (w *walker) sortVulns(vulns []VulnPath) error {
+	critical := map[string]bool{}
+	for _, v := range vulns {
+		h, err := w.hostByKey(v.Path.Target)
+		if err != nil {
+			return err
+		}
+		critical[v.Path.Target] = h.critical
+	}
+	slices.SortFunc(vulns, func(a, b VulnPath) int {
+		return cmp.Or(
+			cmpBoolFirst(critical[a.Path.Target], critical[b.Path.Target]),
+			cmpBoolFirst(a.Status == "affected", b.Status == "affected"),
+			cmp.Compare(len(a.Path.Hops), len(b.Path.Hops)),
+			cmp.Compare(a.Path.Source, b.Path.Source), cmp.Compare(a.Path.Target, b.Path.Target),
+			cmp.Compare(a.Host, b.Host), cmp.Compare(a.CVE, b.CVE))
+	})
+	return nil
+}
+
+// unchecked returns, in key order, the hosts that the query looked at and
+// whose software or firmware the current CVE data did not check.
+func (w *walker) unchecked(cache map[uint64]hostCVEs) ([]string, error) {
+	var out []string
+	for id := range w.touched {
+		h, err := w.host(id)
+		if err != nil {
+			return nil, err
+		}
+		found, err := w.cvesOf(h, cache)
+		if err != nil {
+			return nil, err
+		}
+		if found.unchecked {
+			out = append(out, h.key)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
+}

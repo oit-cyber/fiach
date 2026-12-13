@@ -1,0 +1,422 @@
+package graph
+
+import (
+	"cmp"
+	"encoding/json/v2"
+	"errors"
+	"maps"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/dd0wney/graphdb/pkg/storage"
+
+	"github.com/oit-cyber/fiach/internal/evidence"
+)
+
+// gapNotCollected is the coverage gap of a host that no complete Collection
+// supplied. A query prints it so that "no path" is never read as "no
+// connection": the graph holds nothing about the host's own connections.
+const gapNotCollected = "no complete collection of this host is in the graph: its own connections and logons are not known"
+
+// hostInfo is what a query needs of one Host node.
+type hostInfo struct {
+	id                   uint64
+	key, assetID, zone   string
+	ot, critical, listed bool
+}
+
+// zoneName is the zone of the host for a query. A host with no zone is in the
+// zone "unknown".
+func (h *hostInfo) zoneName() string {
+	if h.zone == "" {
+		return unknownZone
+	}
+	return h.zone
+}
+
+// unknownPeer is a Host that neither the inventory nor a zone prefix holds.
+// It is OT for the containment rule and is never an OT target of a query.
+func (h *hostInfo) unknownPeer() bool { return !h.listed && h.zoneName() == unknownZone }
+
+// otTarget is a Host that is OT by the class rule and is in the inventory or
+// in a zone.
+func (h *hostInfo) otTarget() bool { return h.ot && !h.unknownPeer() }
+
+// hopEdge is one step of a walk: a visible FLOWS_TO or REMOTE_LOGON edge.
+type hopEdge struct {
+	from, to uint64
+	typ      string
+	detail   []string
+	refs     []evidence.Ref
+}
+
+// step is how a walk reached a node.
+type step struct {
+	prev  uint64
+	edge  hopEdge
+	depth int
+}
+
+// walker holds what one query reads. It reads the graph only through its
+// View, and caches each node that it reads, so that a query makes one read of
+// a node. Nothing here is shared between queries.
+type walker struct {
+	v     *View
+	s     *Store
+	hosts map[uint64]*hostInfo
+	byKey map[string]*hostInfo
+	adj   map[uint64][]hopEdge
+	// touched holds every host that the query looked at: a source, or a host
+	// that a walk reached. Its coverage goes with the result.
+	touched map[uint64]bool
+}
+
+func newWalker(v *View) *walker {
+	return &walker{v: v, s: v.s, hosts: map[uint64]*hostInfo{}, byKey: map[string]*hostInfo{}, adj: map[uint64][]hopEdge{}, touched: map[uint64]bool{}}
+}
+
+func propString(p map[string]storage.Value, name string) string {
+	v, ok := p[name]
+	if !ok {
+		return ""
+	}
+	s, err := v.AsString()
+	if err != nil {
+		return ""
+	}
+	return s
+}
+
+func propBool(p map[string]storage.Value, name string) bool {
+	v, ok := p[name]
+	if !ok {
+		return false
+	}
+	b, err := v.AsBool()
+	return err == nil && b
+}
+
+func (w *walker) hostFromNode(n *storage.Node) (*hostInfo, error) {
+	if h, ok := w.hosts[n.ID]; ok {
+		return h, nil
+	}
+	key := propString(n.Properties, keyProperty)
+	if key == "" {
+		return nil, errors.New("graph: a Host node has no key")
+	}
+	h := &hostInfo{id: n.ID, key: key, zone: propString(n.Properties, "zone"), critical: propBool(n.Properties, "critical")}
+	h.assetID = propString(n.Properties, "asset_id")
+	_, h.listed = n.Properties["asset_id"]
+	if h.assetID == "" {
+		h.assetID = propString(n.Properties, "claimed_id")
+	}
+	// The class rule: no positive IT tag is OT, and a contradicted host is OT.
+	contradicted := false
+	if raw, ok := n.Properties["contradicted_by"]; ok {
+		by, err := decodeStrings(raw)
+		if err != nil {
+			return nil, err
+		}
+		contradicted = len(by) > 0
+	}
+	h.ot = propString(n.Properties, "class") != "IT" || contradicted
+	w.hosts[n.ID], w.byKey[key] = h, h
+	return h, nil
+}
+
+func (w *walker) host(id uint64) (*hostInfo, error) {
+	if h, ok := w.hosts[id]; ok {
+		return h, nil
+	}
+	n, err := w.s.gs.GetNodeForTenant(id, w.s.tenant)
+	if err != nil {
+		return nil, errors.New("graph: read a Host node")
+	}
+	// A walk crosses Host to Host edges only. Any other node here means that
+	// an edge type that is not a path edge got into the walk.
+	if !slices.Contains(n.Labels, LabelHost) {
+		return nil, errors.New("graph: a walk reached a node that is not a Host")
+	}
+	return w.hostFromNode(n)
+}
+
+// hostIndex reads the Host nodes once and returns them by key. A query never
+// takes a source or a target from this list: it only turns the key that a
+// complete Collection names into a node, and it picks the inventory hosts.
+func (w *walker) hostIndex() (map[string]*hostInfo, error) {
+	nodes, err := w.s.gs.GetNodesByLabelForTenant(w.s.tenant, LabelHost)
+	if err != nil {
+		return nil, errors.New("graph: read Host nodes")
+	}
+	out := make(map[string]*hostInfo, len(nodes))
+	for _, n := range nodes {
+		h, err := w.hostFromNode(n)
+		if err != nil {
+			return nil, err
+		}
+		out[h.key] = h
+	}
+	return out, nil
+}
+
+// candidates returns the hosts that a query starts from, in key order: the
+// inventory Hosts, and the Hosts that complete Collections name. A peer Host
+// is not a candidate: a walk reaches it only through a visible edge.
+func (w *walker) candidates() ([]*hostInfo, error) {
+	index, err := w.hostIndex()
+	if err != nil {
+		return nil, err
+	}
+	set := map[string]*hostInfo{}
+	for key, h := range index {
+		if h.listed {
+			set[key] = h
+		}
+	}
+	for _, c := range w.v.complete {
+		key := propString(c.Properties, "host")
+		h, ok := index[key]
+		if !ok {
+			return nil, errors.New("graph: a complete Collection names a Host that the store does not hold")
+		}
+		set[key] = h
+	}
+	out := slices.Collect(maps.Values(set))
+	slices.SortFunc(out, func(a, b *hostInfo) int { return cmp.Compare(a.key, b.key) })
+	for _, h := range out {
+		w.touched[h.id] = true
+	}
+	return out, nil
+}
+
+func decodeRefs(e *storage.Edge) ([]evidence.Ref, error) {
+	raw, ok := e.Properties["refs"]
+	if !ok {
+		return nil, nil
+	}
+	var refs []evidence.Ref
+	if err := json.Unmarshal(raw.Data, &refs); err != nil {
+		return nil, errors.New("graph: an edge view has a bad refs property")
+	}
+	return refs, nil
+}
+
+// edgeDetail is the sorted services of a FLOWS_TO edge, or the sorted account
+// keys of a REMOTE_LOGON edge with the logon types.
+func edgeDetail(e *storage.Edge) ([]string, error) {
+	bad := errors.New("graph: an edge view has a bad detail property")
+	switch e.Type {
+	case EdgeFlowsTo:
+		raw, ok := e.Properties["services"]
+		if !ok {
+			return nil, nil
+		}
+		svc, err := decodeStrings(raw)
+		if err != nil {
+			return nil, bad
+		}
+		slices.Sort(svc)
+		return svc, nil
+	case EdgeRemoteLogon:
+		raw, ok := e.Properties["logon_stats"]
+		if !ok {
+			return nil, nil
+		}
+		var stats []logonView
+		if err := json.Unmarshal(raw.Data, &stats); err != nil {
+			return nil, bad
+		}
+		out := make([]string, len(stats))
+		for i, st := range stats {
+			types := make([]string, len(st.Types))
+			for j, t := range st.Types {
+				types[j] = strconv.Itoa(t)
+			}
+			out[i] = st.Account + " type " + strings.Join(types, ",")
+		}
+		slices.Sort(out)
+		return out, nil
+	}
+	return nil, nil
+}
+
+func (w *walker) hopEdgeOf(e *storage.Edge) (hopEdge, error) {
+	detail, err := edgeDetail(e)
+	if err != nil {
+		return hopEdge{}, err
+	}
+	refs, err := decodeRefs(e)
+	if err != nil {
+		return hopEdge{}, err
+	}
+	if len(refs) > maxEdgeRefs {
+		refs = refs[:maxEdgeRefs]
+	}
+	return hopEdge{from: e.FromNodeID, to: e.ToNodeID, typ: e.Type, detail: detail, refs: refs}, nil
+}
+
+// adjacent returns the visible path edges out of a host, in the key order of
+// the far host and then edge type.
+func (w *walker) adjacent(id uint64) ([]hopEdge, error) {
+	if out, ok := w.adj[id]; ok {
+		return out, nil
+	}
+	edges, err := w.v.VisibleOutgoing(id, EdgeFlowsTo, EdgeRemoteLogon)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]hopEdge, 0, len(edges))
+	for _, e := range edges {
+		he, err := w.hopEdgeOf(e)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, he)
+	}
+	// Read each far host first, so that the sort needs no read.
+	for _, e := range out {
+		if _, err := w.host(e.to); err != nil {
+			return nil, err
+		}
+	}
+	slices.SortFunc(out, func(a, b hopEdge) int {
+		return cmp.Or(cmp.Compare(w.hosts[a.to].key, w.hosts[b.to].key), cmp.Compare(a.typ, b.typ))
+	})
+	w.adj[id] = out
+	return out, nil
+}
+
+// walk is a breadth-first search from src over the visible FLOWS_TO and
+// REMOTE_LOGON edges, at most maxHops deep. Each host keeps the first edge
+// that reached it, so a path is a shortest path, and the order of the
+// neighbours makes the choice among equal paths the same on every run.
+func (w *walker) walk(src uint64, maxHops int) (map[uint64]step, error) {
+	steps := map[uint64]step{src: {}}
+	w.touched[src] = true
+	queue := []uint64{src}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		depth := steps[cur].depth
+		if depth >= maxHops {
+			continue
+		}
+		edges, err := w.adjacent(cur)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range edges {
+			if _, seen := steps[e.to]; seen {
+				continue
+			}
+			steps[e.to] = step{prev: cur, edge: e, depth: depth + 1}
+			w.touched[e.to] = true
+			queue = append(queue, e.to)
+		}
+	}
+	return steps, nil
+}
+
+// reached returns the hosts that a walk reached, not the source, in key order.
+func (w *walker) reached(src uint64, steps map[uint64]step) ([]*hostInfo, error) {
+	var out []*hostInfo
+	for id := range steps {
+		if id == src {
+			continue
+		}
+		h, err := w.host(id)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	slices.SortFunc(out, func(a, b *hostInfo) int { return cmp.Compare(a.key, b.key) })
+	return out, nil
+}
+
+// pathTo builds the path from src to target out of the steps of a walk.
+func (w *walker) pathTo(src, target uint64, steps map[uint64]step) (Path, error) {
+	var edges []hopEdge
+	for cur := target; cur != src; cur = steps[cur].prev {
+		edges = append(edges, steps[cur].edge)
+	}
+	slices.Reverse(edges)
+	srcHost, err := w.host(src)
+	if err != nil {
+		return Path{}, err
+	}
+	tgtHost, err := w.host(target)
+	if err != nil {
+		return Path{}, err
+	}
+	p := Path{Source: srcHost.key, Target: tgtHost.key, Hops: make([]Hop, len(edges))}
+	prev := srcHost
+	for i, e := range edges {
+		next, err := w.host(e.to)
+		if err != nil {
+			return Path{}, err
+		}
+		p.Hops[i] = Hop{From: prev.key, To: next.key, Edge: e.typ, Detail: e.detail, Refs: e.refs}
+		if a, b := prev.zoneName(), next.zoneName(); a != b {
+			p.ZoneCrossings = append(p.ZoneCrossings, a+" -> "+b)
+		}
+		prev = next
+	}
+	return p, nil
+}
+
+// zoneNodes returns the zone ID of each Zone node by node ID, and the class
+// of each zone by zone ID. The zone nodes are register data, so a label scan
+// is safe here.
+func (w *walker) zoneNodes() (idByNode map[uint64]string, classByID map[string]string, err error) {
+	nodes, err := w.s.gs.GetNodesByLabelForTenant(w.s.tenant, LabelZone)
+	if err != nil {
+		return nil, nil, errors.New("graph: read Zone nodes")
+	}
+	idByNode, classByID = map[uint64]string{}, map[string]string{}
+	for _, n := range nodes {
+		id := propString(n.Properties, "id")
+		idByNode[n.ID] = id
+		classByID[id] = propString(n.Properties, "class")
+	}
+	return idByNode, classByID, nil
+}
+
+// coverage maps the complete Collections of each host that the query looked
+// at to HostCoverage. A host that no complete Collection supplied reads as
+// not collected, with the gap that says so.
+func (w *walker) coverage() ([]HostCoverage, error) {
+	hosts := make([]*hostInfo, 0, len(w.touched))
+	for id := range w.touched {
+		h, err := w.host(id)
+		if err != nil {
+			return nil, err
+		}
+		hosts = append(hosts, h)
+	}
+	slices.SortFunc(hosts, func(a, b *hostInfo) int { return cmp.Compare(a.key, b.key) })
+	out := make([]HostCoverage, len(hosts))
+	for i, h := range hosts {
+		cov, err := w.v.CoverageOf(h.id)
+		if err != nil {
+			return nil, err
+		}
+		hc := HostCoverage{
+			HostKey: h.key, AssetID: h.assetID, Verified: cov.Verified, Complete: cov.Complete,
+			Connections: cov.Connections, Logons: cov.Logons, Software: cov.Software,
+		}
+		gaps := map[string]bool{}
+		for _, c := range cov.Collections {
+			for _, g := range c.Gaps {
+				gaps[g] = true
+			}
+		}
+		if !cov.Collected {
+			gaps[gapNotCollected] = true
+		}
+		hc.Gaps = slices.Sorted(maps.Keys(gaps))
+		out[i] = hc
+	}
+	return out, nil
+}
