@@ -164,8 +164,10 @@ an empty or short marker in a folder that holds no other file, delete the
 marker and run again. Do not delete a marker in a folder that holds graph
 files.
 
-Run, in the case folder (the report folder must exist):
+Run, in the case folder (fiach makes neither the keys folder nor the
+report folder):
 
+  mkdir -p keys reports
   fiach keygen -store keys/store.key      (once for each customer)
   fiach graph load -people people.csv -customer customer.json \
     -storekey keys/store.key -store graph -inventory inventory.csv \

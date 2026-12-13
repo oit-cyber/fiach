@@ -318,13 +318,15 @@ offline. Use one store folder and one store key for each customer, and
 never share either between two customers.
 
 ```sh
+mkdir -p keys
 fiach keygen -store keys/store.key
 ```
 
 Expect exit 0, no output on stdout, and a 65 byte file with mode 0600. The
-command refuses a path that exists. The key is a secret. The customer's
-custodian holds it between cases, because the store is the customer's data. This is not the rule for the
-log key, which comes from the team vault (see `packaging/README.txt`).
+command refuses a path that exists, and it does not make the `keys`
+folder. The key is a secret. The customer's custodian holds it between
+cases, because the store is the customer's data. This is not the rule for
+the log key, which comes from the team vault (see `packaging/README.txt`).
 Fetch the key for the case. Never put it in the evidence store or a
 ticket, and delete the laptop copy at the end of the case.
 
