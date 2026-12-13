@@ -413,6 +413,10 @@ func TestInventory_ByID(t *testing.T) {
 	if !a.Known || a.ID != "WS-OFF-17" || a.Class != ClassIT || !a.InScope {
 		t.Fatalf("ByID(known) = %+v", a)
 	}
+	a.InScope, a.Class, a.ID = false, ClassOT, "CHANGED"
+	if again := inv.ByID("WS-OFF-17"); !again.InScope || again.Class != ClassIT || again.ID != "WS-OFF-17" {
+		t.Errorf("ByID returns a shared asset: second call = %+v", again)
+	}
 	for name, got := range map[string]Asset{
 		"missing": inv.ByID("NOPE"),
 		"nil":     (*Inventory)(nil).ByID("NOPE"),

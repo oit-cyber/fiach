@@ -226,8 +226,12 @@ func (s *Store) recordCollector(inputSHA, collectorSHA string) (err error) {
 // Collector returns the collector hash recorded for an input, or
 // ErrNotFound when the input has no record.
 func (s *Store) Collector(inputSHA string) (string, error) {
-	//nolint:gosec // G304: inputSHA is 64 lowercase hex (computed by Put or
-	// checked by Ref.validate), so the path cannot leave the store.
+	// The error omits inputSHA: it is caller input and may be hostile.
+	if !IsSHA256Hex(inputSHA) {
+		return "", fmt.Errorf("%w: input hash", ErrInvalidHash)
+	}
+	//nolint:gosec // G304: inputSHA is 64 lowercase hex (checked above), so
+	// the path cannot leave the store.
 	b, err := os.ReadFile(s.inputPath(inputSHA) + ".collector")
 	if errors.Is(err, os.ErrNotExist) {
 		return "", fmt.Errorf("%w: %s", ErrNotFound, inputSHA)

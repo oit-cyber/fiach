@@ -76,3 +76,19 @@ func TestStore_Collector(t *testing.T) {
 		t.Fatalf("unknown input: err = %v, want ErrNotFound", err)
 	}
 }
+
+// Collector is public, so it must refuse a value that is not a hash before
+// it builds a path. The error must not carry the input bytes.
+func TestStore_Collector_RefusesBadHash(t *testing.T) {
+	s := newStore(t, 1<<20)
+	for _, in := range []string{"../../etc/passwd", "a", ""} {
+		_, err := s.Collector(in)
+		if !errors.Is(err, ErrInvalidHash) {
+			t.Errorf("Collector(%q): err = %v, want ErrInvalidHash", in, err)
+			continue
+		}
+		if len(in) > 1 && strings.Contains(err.Error(), in) { // "a" occurs in any English text
+			t.Errorf("Collector(%q): error text holds the input: %v", in, err)
+		}
+	}
+}

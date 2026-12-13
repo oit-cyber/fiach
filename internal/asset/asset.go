@@ -267,6 +267,7 @@ func (inv *Inventory) Lookup(clientID string) Asset {
 
 // ByID returns a copy of the asset with the given inventory ID. A missing
 // ID, or a nil Inventory, gives an unknown asset: OT and out of scope.
+// The asset has no HostKey. The caller must set it before policy.Decide.
 func (inv *Inventory) ByID(id string) Asset {
 	if inv == nil {
 		return Asset{ID: id}
