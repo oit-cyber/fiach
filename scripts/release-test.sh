@@ -176,5 +176,20 @@ if (compare_with_kit "$T/rebuilt" "$T/no-such-sums") 2>"$T/err"; then fail "kit 
 elif grep -q 'no shipped kit' "$T/err"; then pass "kit compare: a missing kit refused with the clear error"
 else fail "kit compare: refused with another error: $(cat "$T/err")"; fi
 
+# --- action switches: no artifact or template sets KillProcess or DumpProcess
+# to a true value. The control files set one, so the check can fail.
+if (check_no_action_switches "$ROOT"/artifacts/Custom.Fiach.*.yaml "$ROOT"/packaging/collector-*.yaml.tmpl) 2>"$T/err"; then
+	pass "action switches: the repo files set none"
+else fail "action switches: the repo files were refused: $(cat "$T/err")"; fi
+for bad in "KillProcess: Y" "DumpProcess: true" "Artifact.X(KillProcess=TRUE)" 'KillProcess: "yes"'; do
+	printf 'Artifacts:\n Custom.Fiach.Connections:\n  %s\n' "$bad" >"$T/switch.tmpl"
+	if (check_no_action_switches "$T/switch.tmpl") 2>"$T/err"; then fail "action switches: control: '$bad' was not refused"
+	elif grep -q 'sets an action switch' "$T/err"; then pass "action switches: control: '$bad' refused"
+	else fail "action switches: '$bad' refused with another error: $(cat "$T/err")"; fi
+done
+printf 'Artifacts:\n Custom.Fiach.Connections:\n  KillProcess: N\n  DumpProcess: false\n' >"$T/switch.tmpl"
+if (check_no_action_switches "$T/switch.tmpl") 2>"$T/err"; then pass "action switches: false values pass"
+else fail "action switches: false values were refused: $(cat "$T/err")"; fi
+
 [ "$fails" -eq 0 ] || { echo "release-test: $fails failure(s)" >&2; exit 1; }
 echo "release-test: PASS"

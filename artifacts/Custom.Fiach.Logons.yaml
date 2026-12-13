@@ -1,0 +1,56 @@
+name: Custom.Fiach.Logons
+description: |
+  Fiach collection artifact, row format version 1.
+
+  Writes one row for each logon event. Fiach reads only these columns:
+  Account, Domain, SID, LogonType, SourceIP, Time (RFC 3339, UTC) and
+  EventID. The last row is {"FiachEnd":"fiach.end.v1"}. A results file
+  without it was cut short, so Fiach marks the collection incomplete.
+
+  Windows: Windows.EventLogs.RDPAuth, Security channel only. EventID is 4624
+  or 4625, and LogonType is 3, 7 or 10. SourceIP is the source network
+  address of the event, or "" when the event has none or holds "-". SID is
+  "" because the source artifact does not return it.
+
+  Linux: Linux.Sys.LastUserLogin, interactive sessions in wtmp. Domain and
+  SID are "", LogonType and EventID are 0. SourceIP is "" when wtmp holds no
+  address. A host with no wtmp file gives only the end row.
+
+  The artifact reads only. It changes no file and no event log.
+
+type: CLIENT
+
+sources:
+  - query: |
+      LET Os <= SELECT OS FROM info()
+
+      LET Text(X) = if(condition=X, then=str(str=X), else="")
+
+      LET Utc = "2006-01-02T15:04:05Z07:00"
+
+      LET WindowsRows = SELECT
+          Text(X=UserName) AS Account, Text(X=DomainName) AS Domain,
+          "" AS SID, int(int=LogonType) AS LogonType,
+          if(condition=Text(X=SourceIP) =~ "^(-|null)?$",
+             then="", else=SourceIP) AS SourceIP,
+          timestamp_format(time=EventTime, format=Utc) AS Time,
+          int(int=EventID) AS EventID
+        FROM Artifact.Windows.EventLogs.RDPAuth()
+        WHERE Channel = "Security" AND EventID IN (4624, 4625)
+          AND str(str=LogonType) =~ "^(3|7|10)$"
+
+      LET LinuxRows = SELECT
+          Text(X=login_User) AS Account, "" AS Domain, "" AS SID,
+          0 AS LogonType,
+          if(condition=Text(X=login_IpAddr) =~ "^(-|null|0\\.0\\.0\\.0)?$",
+             then="", else=str(str=login_IpAddr)) AS SourceIP,
+          timestamp_format(time=login_time, format=Utc) AS Time,
+          0 AS EventID
+        FROM Artifact.Linux.Sys.LastUserLogin()
+
+      LET Rows = SELECT * FROM if(condition=Os[0].OS = "windows",
+        then=WindowsRows, else=LinuxRows)
+
+      LET End = SELECT "fiach.end.v1" AS FiachEnd FROM scope()
+
+      SELECT * FROM chain(a=Rows, c=End)

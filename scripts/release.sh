@@ -137,6 +137,17 @@ build_bins() {
 	done
 }
 
+# check_no_action_switches FILE...: no file may set KillProcess or DumpProcess
+# of a source artifact to a true value. Each one kills or dumps a process, and
+# the kit only reads. Same rule as TestArtifacts_NeverSetActionSwitches.
+check_no_action_switches() {
+	local f hit
+	for f in "$@"; do
+		hit="$(grep -Eni "(KillProcess|DumpProcess)[[:space:]]*[:=][[:space:]]*[\"']?(y|yes|true|1)\b" "$f")" || true
+		[ -z "$hit" ] || die "$f sets an action switch: $hit"
+	done
+}
+
 # render_spec TEMPLATE OUT: the rule text goes under "Rules: |2", indented by
 # five spaces. The indicator fixes the indent, so no rule text can change it.
 render_spec() {
@@ -187,6 +198,7 @@ build_collectors() {
 	[ -n "${RULES:-}" ] || die "set RULES to the YARA rule file"
 	RULES="$(abs_file "$RULES")"
 	local f
+	check_no_action_switches "$ROOT"/artifacts/Custom.Fiach.*.yaml "$ROOT"/packaging/collector-*.yaml.tmpl
 	for f in "$VR_BUILDER" "$VR_BUILDER-musl" "velociraptor-${VR_VERSION}-windows-amd64.exe"; do
 		check_vr_binary "$f"
 	done
@@ -209,7 +221,7 @@ build_kit() {
 	mkdir -p "$kit/bin" "$kit/collectors" "$kit/artifacts" "$kit/rules"
 	build_bins "$kit/bin"
 	build_collectors "$kit/collectors"
-	cp artifacts/Custom.Fiach.YaraHits.yaml "$kit/artifacts/"
+	cp artifacts/Custom.Fiach.*.yaml "$kit/artifacts/"
 	cp "$RULES" "$kit/rules/rules.yar"
 	cp packaging/README.txt "$kit/README.txt"
 	# Relative paths, sorted, and not SHA256SUMS itself.

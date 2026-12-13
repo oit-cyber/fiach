@@ -1,0 +1,49 @@
+name: Custom.Fiach.Connections
+description: |
+  Fiach collection artifact, row format version 1.
+
+  Writes one row for each TCP or UDP connection and listener, with the
+  process that owns it. Fiach reads only these columns: Proto ("tcp" or
+  "udp"), LocalIP, LocalPort, RemoteIP, RemotePort, State, Pid and Process.
+  The last row is {"FiachEnd":"fiach.end.v1"}. A results file without it was
+  cut short, so Fiach marks the collection incomplete.
+
+  Sources: Windows.Network.NetstatEnriched on Windows and
+  Linux.Network.NetstatEnriched on Linux. A connection whose owner process
+  the source cannot read does not appear on Linux. Linux gives no protocol
+  column, so a row with State NONE is "udp" and any other row is "tcp".
+
+  The artifact reads only. It sets no switch of the source artifacts that
+  acts on a process.
+
+type: CLIENT
+
+sources:
+  - query: |
+      LET Os <= SELECT OS FROM info()
+
+      LET WindowsRows = SELECT
+          if(condition=Type =~ "^UDP$", then="udp", else="tcp") AS Proto,
+          Laddr AS LocalIP, int(int=Lport) AS LocalPort,
+          Raddr AS RemoteIP, int(int=Rport) AS RemotePort,
+          Status AS State, int(int=Pid) AS Pid,
+          if(condition=Name, then=Name, else="") AS Process
+        FROM Artifact.Windows.Network.NetstatEnriched()
+
+      -- The source keeps only LISTEN and ESTAB by default and so drops UDP.
+      -- A Unix socket has no IP address, so its local address is no IP.
+      LET LinuxRows = SELECT
+          if(condition=Status = "NONE", then="udp", else="tcp") AS Proto,
+          Laddr AS LocalIP, int(int=Lport) AS LocalPort,
+          Raddr AS RemoteIP, int(int=Rport) AS RemotePort,
+          Status AS State, int(int=Pid) AS Pid,
+          if(condition=ProcInfo.Name, then=ProcInfo.Name, else="") AS Process
+        FROM Artifact.Linux.Network.NetstatEnriched(ConnectionStatusRegex=".")
+        WHERE Laddr =~ "^[0-9A-Fa-f:.]+$"
+
+      LET Rows = SELECT * FROM if(condition=Os[0].OS = "windows",
+        then=WindowsRows, else=LinuxRows)
+
+      LET End = SELECT "fiach.end.v1" AS FiachEnd FROM scope()
+
+      SELECT * FROM chain(a=Rows, c=End)
