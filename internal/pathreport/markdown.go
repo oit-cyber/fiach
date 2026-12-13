@@ -1,0 +1,284 @@
+package pathreport
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// maxEvidenceShown is how many evidence records the Markdown prints for one
+// fact. The JSON holds all of them.
+const maxEvidenceShown = 3
+
+type printer func(format string, a ...any)
+
+// Markdown returns the report for people. The coverage section comes first:
+// a list of paths is only as good as the data behind it. Each name that came
+// from input goes through code.
+func (r Report) Markdown() []byte {
+	var b strings.Builder
+	p := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
+
+	p("# Fiach path report: %s", text(r.Query))
+	p("")
+	p("Report format %s, generated %s by Fiach %s.", Format, r.GeneratedAt.Format(time.RFC3339), code(r.ToolVersion))
+
+	r.markdownCoverage(p)
+	r.markdownNotes(p)
+	switch r.Query {
+	case "credential-bridge":
+		r.markdownBridges(p)
+	case "undeclared-conduit":
+		r.markdownFlows(p)
+	case "vulnerable-stepping-stone":
+		r.markdownVulns(p)
+	default:
+		r.markdownPaths(p)
+	}
+	return []byte(b.String())
+}
+
+func (r Report) markdownCoverage(p printer) {
+	p("")
+	p("## Coverage")
+	p("")
+	p("This report shows what the collected data shows. A host that gave no connection rows is not a host with no path.")
+	p("")
+	p("- Hop limit: %d. Result cap: %d.", r.HopLimit, r.ResultCap)
+	if r.Capped {
+		p("- The list of results is capped at %d. More results exist.", r.ResultCap)
+	}
+	if r.PeersCapped {
+		p("- The list of unknown peers is capped at %d. More unknown peers exist.", r.ResultCap)
+	}
+	if r.CVELoaded {
+		p("- CVE data as of %s, commit %s, %d records, %d unparsed.", text(r.CVEDataAsOf), text(r.CVECommit), r.CVERecords, r.CVEUnparsed)
+	} else {
+		p("- The CVE data was not loaded: the software was not checked.")
+	}
+	p("")
+	for _, c := range r.Coverage {
+		id := "identity verified"
+		if !c.Verified {
+			id = "**NOT VERIFIED**"
+		}
+		p("- %s: %s, collection %s. Connections: %s. Logons: %s. Software: %s.",
+			r.label(c.Host), id, complete(c.Complete),
+			rows(c.ConnectionRows, "no connection rows"), rows(c.LogonRows, "no logon rows"), rows(c.SoftwareRows, "no software rows"))
+		for _, g := range c.Gaps {
+			p("  - Gap: %s", text(g))
+		}
+	}
+}
+
+func complete(v bool) string {
+	if v {
+		return "complete"
+	}
+	return "incomplete"
+}
+
+func rows(have bool, none string) string {
+	if have {
+		return "rows read"
+	}
+	return none
+}
+
+func (r Report) markdownNotes(p printer) {
+	p("")
+	p("## Rules")
+	p("")
+	for _, n := range r.Notes {
+		p("- %s", text(n))
+	}
+}
+
+func (r Report) markdownPaths(p printer) {
+	p("")
+	p("## Paths")
+	p("")
+	if len(r.Paths) == 0 {
+		p("No path in the collected connections and logons, within %d hops.", r.HopLimit)
+	}
+	for i, path := range r.Paths {
+		r.markdownPath(p, fmt.Sprintf("Path %d", i+1), path)
+	}
+	if len(r.UnknownPeers) == 0 {
+		return
+	}
+	p("")
+	p("## Unknown peers")
+	p("")
+	p("An unknown peer is an address in no inventory row and no zone. It is not an OT target. The report lists it so that no connection is dropped.")
+	for i, path := range r.UnknownPeers {
+		r.markdownPath(p, fmt.Sprintf("Peer path %d", i+1), path)
+	}
+}
+
+func (r Report) markdownPath(p printer, title string, path Path) {
+	p("")
+	p("### %s: %s to %s, %d hops", title, r.label(path.Source), r.label(path.Target), len(path.Hops))
+	p("")
+	if path.ViaUnknownPeer {
+		p("- This path goes via an unknown peer. Two collections can share one address, so the join may be false.")
+	}
+	for _, z := range path.ZoneCrossings {
+		p("- Zone crossing: %s", code(z))
+	}
+	for i, h := range path.Hops {
+		p("- Hop %d: %s to %s by %s", i+1, r.label(h.From), r.label(h.To), text(h.Edge))
+		for _, d := range h.Detail {
+			p("  - %s", code(d))
+		}
+		evidenceLines(p, "  ", h.Evidence)
+	}
+}
+
+func evidenceLines(p printer, indent string, refs []Evidence) {
+	for i, e := range refs {
+		if i == maxEvidenceShown {
+			p("%s- and %d more evidence records in the JSON file", indent, len(refs)-i)
+			return
+		}
+		p("%s- Evidence: input SHA-256 %s, offset %d, length %d, record SHA-256 %s, line %d",
+			indent, text(e.InputSHA256), e.Offset, e.Length, text(e.RecordSHA256), e.Line)
+	}
+}
+
+func (r Report) markdownBridges(p printer) {
+	p("")
+	p("## Credential bridges")
+	p("")
+	if len(r.Bridges) == 0 {
+		p("No account in the collected logons reaches both IT hosts and OT hosts.")
+	}
+	for _, b := range r.Bridges {
+		p("- Account %s", code(b.Account.Domain+`\`+b.Account.Name))
+		p("  - IT hosts:")
+		for _, h := range b.ITHosts {
+			p("    - %s", r.label(h))
+		}
+		evidenceLines(p, "    ", b.ITEvidence)
+		p("  - OT hosts:")
+		for _, h := range b.OTHosts {
+			p("    - %s", r.label(h))
+		}
+		evidenceLines(p, "    ", b.OTEvidence)
+	}
+}
+
+func (r Report) markdownFlows(p printer) {
+	p("")
+	p("## Undeclared conduits")
+	p("")
+	if len(r.Flows) == 0 {
+		p("No flow between zones lacks a declared conduit in the collected connections.")
+	}
+	for _, f := range r.Flows {
+		p("- %s (zone %s) to %s (zone %s), service %s", r.label(f.From), code(f.FromZone), r.label(f.To), code(f.ToZone), code(f.Service))
+		evidenceLines(p, "  ", f.Evidence)
+	}
+}
+
+func (r Report) markdownVulns(p printer) {
+	p("")
+	p("## Vulnerable stepping stones")
+	p("")
+	switch {
+	case !r.CVELoaded:
+		p("The CVE data was not loaded: the software was not checked, so this list is empty.")
+	case len(r.Vulns) == 0:
+		p("No path passes through a host with a match in the CVE data of %s. Hosts that the data did not check are listed below.", text(r.CVEDataAsOf))
+	}
+	for i, v := range r.Vulns {
+		// The line ends with the date so that no reader sees a CVE without it.
+		p("- Finding %d: %s %s on %s, path %s to %s, %d hops. CVE data as of %s",
+			i+1, code(v.CVE), text(v.Status), r.label(v.Host), r.label(v.Path.Source), r.label(v.Path.Target), len(v.Path.Hops), text(v.CVEDataAsOf))
+		if v.Path.ViaUnknownPeer {
+			p("  - This path goes via an unknown peer. The join may be false.")
+		}
+		for _, z := range v.Path.ZoneCrossings {
+			p("  - Zone crossing: %s", code(z))
+		}
+		remedyLines(p, v.Remedy)
+	}
+	if len(r.Unchecked) == 0 {
+		return
+	}
+	p("")
+	p("### Unchecked hosts")
+	p("")
+	p("The CVE data did not check the software or firmware of these hosts.")
+	for _, h := range r.Unchecked {
+		p("- %s", r.label(h))
+	}
+}
+
+func remedyLines(p printer, rm Remedy) {
+	if rm.OTFirst {
+		p("  - Remedy: the host is OT or unknown. Plan the change with the plant owner first.")
+	}
+	for _, g := range []struct {
+		name string
+		list []string
+	}{{"Patch", rm.Patch}, {"Fixed in", rm.FixedIn}, {"Workaround", rm.Workarounds}, {"Compensating control", rm.Controls}} {
+		for _, item := range g.list {
+			p("  - %s: %s", g.name, code(item))
+		}
+	}
+}
+
+// label names a host for a person: the asset ID (or the claimed asset ID of a
+// host that the inventory does not confirm), then each address. A peer with no
+// asset ID is named by its address. The key is the last resort.
+func (r Report) label(key string) string {
+	h, ok := r.Hosts[key]
+	var parts []string
+	switch {
+	case ok && h.AssetID != "" && h.AssetIDClaimed:
+		parts = append(parts, "claimed asset ID "+code(h.AssetID))
+	case ok && h.AssetID != "":
+		parts = append(parts, "asset "+code(h.AssetID))
+	case ok && len(h.Addrs) > 0:
+		parts = append(parts, "peer")
+	default:
+		parts = append(parts, "host key "+code(key))
+	}
+	if ok && len(h.Addrs) > 0 {
+		var addrs []string
+		for _, a := range h.Addrs {
+			addrs = append(addrs, code(a))
+		}
+		parts = append(parts, "at "+strings.Join(addrs, " "))
+	}
+	if ok {
+		zones := make([]string, len(h.Zones))
+		for i, z := range h.Zones {
+			zones[i] = code(z)
+		}
+		parts = append(parts, fmt.Sprintf("(%s, zones %s)", text(h.Class), strings.Join(zones, " ")))
+	}
+	return strings.Join(parts, " ")
+}
+
+// text shows a string that should be fixed text from Fiach, such as a gap or
+// a date. If it holds anything but printable ASCII or holds a backtick, it is
+// shown as code instead, so a caller's mistake cannot inject Markdown.
+func text(s string) string {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] > 0x7e || s[i] == '`' {
+			return code(s)
+		}
+	}
+	return s
+}
+
+// code is the one escape function for names from input. It shows a string as
+// a Markdown code span: a quoted Go string in ASCII, so control characters,
+// newlines and bidirectional marks appear as escapes. A backtick would close
+// the span, so it becomes \x60, which is the same byte in Go syntax.
+func code(s string) string {
+	return "`" + strings.ReplaceAll(strconv.QuoteToASCII(s), "`", `\x60`) + "`"
+}

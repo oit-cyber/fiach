@@ -1,0 +1,385 @@
+package pathreport
+
+import (
+	"bytes"
+	"encoding/json/v2"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/oit-cyber/fiach/internal/cve"
+	"github.com/oit-cyber/fiach/internal/evidence"
+	"github.com/oit-cyber/fiach/internal/graph"
+)
+
+var now = time.Date(2026, 12, 13, 1, 2, 3, 0, time.UTC)
+
+// rlo is a right-to-left override. An attacker puts it in a name so that a
+// display reorders the text around it.
+const rlo = "\u202e"
+
+const (
+	keyWS, keyJump, keyPLC, keyPeer = "k-ws", "k-jump", "k-plc", "k-peer"
+	checkedDate                     = "2026-12-12T00:00:00Z"
+)
+
+func ref(n int64) evidence.Ref {
+	return evidence.Ref{
+		InputSHA256: strings.Repeat("a", 64), CollectorSHA256: strings.Repeat("b", 64),
+		Offset: n, Length: 40, RecordSHA256: strings.Repeat("c", 64), Line: n + 1,
+		SourceIDs: []string{"source" + rlo},
+	}
+}
+
+func hosts() map[string]graph.HostRef {
+	return map[string]graph.HostRef{
+		keyWS:   {AssetID: "WS-ENG-1", Addrs: []string{"192.0.2.10"}, Class: "IT", Zones: []string{"it-lan"}, Verified: true},
+		keyJump: {AssetID: "JUMP-1", Addrs: []string{"203.0.113.5"}, Class: "IT", Zones: []string{"dmz"}, Verified: true},
+		keyPLC:  {AssetID: "PLC-1", Addrs: []string{"198.51.100.20"}, Class: "OT", Zones: []string{"ot-cell"}, Verified: true},
+		keyPeer: {AssetID: "", Addrs: []string{"2001:db8::99"}, Class: "OT", Zones: []string{"unknown"}},
+	}
+}
+
+func hop(from, to string) graph.Hop {
+	return graph.Hop{From: from, To: to, Edge: graph.EdgeFlowsTo, Detail: []string{"tcp/502"}, Refs: []evidence.Ref{ref(1)}}
+}
+
+func samplePath() graph.Path {
+	return graph.Path{
+		Source: keyWS, Target: keyPLC,
+		Hops:          []graph.Hop{hop(keyWS, keyJump), hop(keyJump, keyPLC)},
+		ZoneCrossings: []string{"it-lan -> dmz", "dmz -> ot-cell"},
+	}
+}
+
+func coverage() []graph.HostCoverage {
+	return []graph.HostCoverage{
+		{HostKey: keyWS, AssetID: "WS-ENG-1", Verified: true, Complete: true, Connections: true, Logons: true, Software: true, Gaps: []string{}},
+		{HostKey: keyJump, AssetID: "JUMP-1", Verified: false, Gaps: []string{"the collection is missing"}},
+	}
+}
+
+func reachResult() graph.Result {
+	return graph.Result{
+		Query: "reach-ot", Paths: []graph.Path{samplePath()}, Coverage: coverage(), Hosts: hosts(),
+		Limits: graph.Limits{Hops: 6, Max: 1000},
+	}
+}
+
+func vulnResult() graph.Result {
+	r := reachResult()
+	r.Query = "vulnerable-stepping-stone"
+	r.Vulns = []graph.VulnPath{{
+		Path: samplePath(), Host: keyJump, CVE: "CVE-2099-0001", Status: "affected",
+		Remedy: cve.Remedy{Patch: []string{"Update Example Controls firmware"}, FixedIn: []string{"2.2.0"}, Controls: []string{"Segment the zone"}, OTFirst: true},
+	}}
+	r.CVE = cve.End{End: cve.Format, Commit: strings.Repeat("d", 40), Date: checkedDate, Records: 4}
+	r.Unchecked = []string{keyPLC}
+	return r
+}
+
+func md(t *testing.T, r graph.Result) string {
+	t.Helper()
+	return string(Build(r, now, "test 1").Markdown())
+}
+
+func js(t *testing.T, r graph.Result) []byte {
+	t.Helper()
+	b, err := Build(r, now, "test 1").JSON()
+	if err != nil {
+		t.Fatalf("JSON: %v", err)
+	}
+	return b
+}
+
+func TestMarkdown_CoverageIsTheFirstSection(t *testing.T) {
+	for _, r := range []graph.Result{reachResult(), vulnResult()} {
+		out := md(t, r)
+		first := ""
+		for _, line := range strings.Split(out, "\n") {
+			if strings.HasPrefix(line, "## ") {
+				first = line
+				break
+			}
+		}
+		if first != "## Coverage" {
+			t.Errorf("%s: first section is %q, want %q", r.Query, first, "## Coverage")
+		}
+	}
+	// Positive control: the check can fail. Another section exists and comes later.
+	out := md(t, reachResult())
+	if !strings.Contains(out, "## Paths") || strings.Index(out, "## Paths") < strings.Index(out, "## Coverage") {
+		t.Error("control: the Paths section is missing or comes before Coverage")
+	}
+	// The collected host with no connections and a failed identity check says so.
+	if !strings.Contains(out, "no connection rows") || !strings.Contains(out, "NOT VERIFIED") {
+		t.Errorf("coverage does not say that a host gave no connections or is not verified:\n%s", out)
+	}
+}
+
+func TestPathReport_NoPathStatesCoverage(t *testing.T) {
+	r := reachResult()
+	r.Paths = nil
+	r.Limits = graph.Limits{Hops: 4, Max: 1000}
+	out := md(t, r)
+	want := "No path in the collected connections and logons, within 4 hops."
+	if !strings.Contains(out, want) {
+		t.Errorf("no sentence %q in:\n%s", want, out)
+	}
+	if !strings.Contains(out, "`\"JUMP-1\"`") || !strings.Contains(out, "`\"WS-ENG-1\"`") {
+		t.Errorf("the per-host coverage is missing:\n%s", out)
+	}
+	// Positive control: with a path the sentence is absent.
+	if strings.Contains(md(t, reachResult()), want) {
+		t.Error("control: a result with a path says there is no path")
+	}
+}
+
+func TestPathReport_EscapesHostileNames(t *testing.T) {
+	r := vulnResult()
+	h := r.Hosts
+	h[keyPeer] = graph.HostRef{AssetID: "CLAIM" + rlo + "ED", Addrs: []string{"2001:db8::99"}, Class: "OT", Zones: []string{"zone" + rlo}}
+	h[keyJump] = graph.HostRef{AssetID: "JUMP" + rlo + "-1", Addrs: []string{"203.0.113.5"}, Class: "IT", Zones: []string{"dmz`\n# Heading"}, Verified: true}
+	r.Paths[0].ZoneCrossings = []string{"it-lan -> zone" + rlo}
+	r.UnknownPeers = []graph.Path{{Source: keyWS, Target: keyPeer, Hops: []graph.Hop{hop(keyWS, keyPeer)}}}
+	r.Bridges = []graph.Bridge{{Account: "k-acct", Name: "al" + rlo + "ice", Domain: "CORP", ITHosts: []string{keyWS}, OTHosts: []string{keyPLC}, ITRefs: []evidence.Ref{ref(2)}, OTRefs: []evidence.Ref{ref(3)}}}
+	r.Flows = []graph.UndeclaredFlow{{From: keyWS, To: keyPLC, FromZone: "it-lan", ToZone: "ot" + rlo, Service: "tcp/502" + rlo, Refs: []evidence.Ref{ref(4)}}}
+	r.Paths[0].Hops[0].Detail = []string{"alice" + rlo + " type 10"}
+	r.Vulns[0].Remedy.Patch = []string{"patch" + rlo}
+
+	// Positive control: the raw bytes are in the input, so a missing byte in
+	// the output is the work of the escape and not of the test data.
+	raw := 0
+	for _, s := range []string{h[keyPeer].AssetID, h[keyJump].AssetID, r.Paths[0].ZoneCrossings[0], r.Bridges[0].Name, r.Flows[0].Service, r.Paths[0].Hops[0].Detail[0]} {
+		if strings.Contains(s, rlo) {
+			raw++
+		}
+	}
+	if raw != 6 {
+		t.Fatalf("control: %d of 6 inputs hold the override", raw)
+	}
+
+	out := md(t, r)
+	if strings.Contains(out, rlo) {
+		t.Errorf("the Markdown holds a raw right-to-left override:\n%s", out)
+	}
+	if !strings.Contains(out, `\u202e`) {
+		t.Error("the Markdown does not show the escaped override")
+	}
+	if strings.Contains(out, "\n# Heading") {
+		t.Error("a name injected a heading")
+	}
+	j := js(t, r)
+	if bytes.Contains(j, []byte(rlo)) || !bytes.Contains(j, []byte(`\u202e`)) {
+		t.Errorf("the JSON holds a raw override or none escaped:\n%s", j)
+	}
+	// The JSON still decodes to the exact bytes.
+	var back Report
+	if err := json.Unmarshal(j, &back); err != nil {
+		t.Fatal(err)
+	}
+	if got := back.Hosts[keyJump].AssetID; got != h[keyJump].AssetID {
+		t.Errorf("JSON host asset ID = %q, want %q", got, h[keyJump].AssetID)
+	}
+	if !utf8.Valid(j) {
+		t.Error("the JSON is not valid UTF-8")
+	}
+	for i, c := range j {
+		if c >= utf8.RuneSelf {
+			t.Fatalf("JSON byte %d is not ASCII", i)
+		}
+	}
+}
+
+func TestPathReport_NeverSaysNotVulnerable(t *testing.T) {
+	banned := func(s string) bool {
+		l := strings.ToLower(s)
+		return strings.Contains(l, "not vulnerable") || strings.Contains(l, "no vulnerabilit") || strings.Contains(l, "is safe")
+	}
+	// Positive control: the check finds the phrase.
+	if !banned("this host is Not Vulnerable") {
+		t.Fatal("control: the check misses the phrase")
+	}
+	empty := vulnResult()
+	empty.Vulns = nil
+	noCVE := empty
+	noCVE.CVE = cve.End{}
+	noCVE.Unchecked = nil
+	for name, r := range map[string]graph.Result{"with vulns": vulnResult(), "none found": empty, "no CVE pass": noCVE, "reach": reachResult()} {
+		if out := md(t, r); banned(out) {
+			t.Errorf("%s: the Markdown says the host is not vulnerable:\n%s", name, out)
+		}
+		if out := string(js(t, r)); banned(out) {
+			t.Errorf("%s: the JSON says the host is not vulnerable", name)
+		}
+	}
+}
+
+func TestPathReport_VulnLinesEndWithTheCVEDate(t *testing.T) {
+	out := md(t, vulnResult())
+	var lines []string
+	for _, l := range strings.Split(out, "\n") {
+		if strings.Contains(l, "CVE-2099-0001") {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) == 0 {
+		t.Fatalf("no vulnerability line:\n%s", out)
+	}
+	for _, l := range lines {
+		if !strings.HasSuffix(l, "CVE data as of "+checkedDate) {
+			t.Errorf("vulnerability line %q does not end with the CVE date", l)
+		}
+	}
+	var rep Report
+	if err := json.Unmarshal(js(t, vulnResult()), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep.Format != "fiach.paths.v1" || rep.CVEDataAsOf != checkedDate || !rep.CVELoaded {
+		t.Errorf("format %q, cve_data_as_of %q, loaded %v", rep.Format, rep.CVEDataAsOf, rep.CVELoaded)
+	}
+}
+
+func TestPathReport_NoCVEPassSaysSoftwareWasNotChecked(t *testing.T) {
+	r := reachResult()
+	out := md(t, r)
+	if !strings.Contains(out, "The CVE data was not loaded: the software was not checked.") {
+		t.Errorf("the report does not say that the CVE data was not loaded:\n%s", out)
+	}
+	if strings.Contains(md(t, vulnResult()), "was not loaded") {
+		t.Error("control: a load with CVE data says that it was not loaded")
+	}
+	var rep Report
+	if err := json.Unmarshal(js(t, r), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep.CVELoaded || rep.CVEDataAsOf != "" {
+		t.Errorf("JSON claims CVE data: loaded %v, as of %q", rep.CVELoaded, rep.CVEDataAsOf)
+	}
+}
+
+func TestPathReport_StatesTheRulesAndFlags(t *testing.T) {
+	r := vulnResult()
+	r.Paths[0].ViaUnknownPeer = true
+	r.Vulns[0].Path.ViaUnknownPeer = true
+	r.Capped = true
+	out := md(t, r)
+	for _, want := range []string{
+		"The target counts as a stepping stone. The source does not.",
+		"via an unknown peer",
+		"The list of results is capped at 1000",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the report lacks %q:\n%s", want, out)
+		}
+	}
+	// Capped and PeersCapped are stated apart: each alone says its own line.
+	if strings.Contains(out, "The list of unknown peers is capped") {
+		t.Error("PeersCapped is false but the report says that the unknown peers are capped")
+	}
+	r.Capped, r.PeersCapped = false, true
+	out = md(t, r)
+	if !strings.Contains(out, "The list of unknown peers is capped at 1000") || strings.Contains(out, "The list of results is capped") {
+		t.Errorf("PeersCapped alone is not stated on its own:\n%s", out)
+	}
+	// Positive control: a path that does not go through an unknown peer has no flag.
+	r.Paths[0].ViaUnknownPeer, r.Vulns[0].Path.ViaUnknownPeer = false, false
+	if strings.Contains(md(t, r), "via an unknown peer") {
+		t.Error("control: a path with no unknown peer carries the flag")
+	}
+	var rep Report
+	if err := json.Unmarshal(js(t, vulnResult()), &rep); err != nil || len(rep.Notes) == 0 {
+		t.Errorf("the JSON has no notes: %v", err)
+	}
+}
+
+func TestPathReport_NamesAPeerByAddressAndLabelsAClaim(t *testing.T) {
+	r := reachResult()
+	r.UnknownPeers = []graph.Path{{Source: keyWS, Target: keyPeer, Hops: []graph.Hop{hop(keyWS, keyPeer)}}}
+	r.Hosts["k-claim"] = graph.HostRef{AssetID: "PLC-9", Class: "OT", Zones: []string{"unknown"}}
+	r.Paths = append(r.Paths, graph.Path{Source: keyWS, Target: "k-claim", Hops: []graph.Hop{hop(keyWS, "k-claim")}})
+	out := md(t, r)
+	if !strings.Contains(out, "`\"2001:db8::99\"`") {
+		t.Errorf("an unknown peer is not named by its address:\n%s", out)
+	}
+	if !strings.Contains(out, "claimed asset ID `\"PLC-9\"`") {
+		t.Errorf("an unverified host is not labelled as a claimed asset ID:\n%s", out)
+	}
+	// Positive control: a verified host is not labelled as a claim.
+	if strings.Contains(out, "claimed asset ID `\"WS-ENG-1\"`") {
+		t.Error("control: a verified host is labelled as a claim")
+	}
+}
+
+func TestPathReport_EveryQueryHasASection(t *testing.T) {
+	r := reachResult()
+	r.Query = "credential-bridge"
+	r.Paths = nil
+	r.Bridges = []graph.Bridge{{Account: "k", Name: "alice", Domain: "CORP", ITHosts: []string{keyWS}, OTHosts: []string{keyPLC}, ITRefs: []evidence.Ref{ref(1)}, OTRefs: []evidence.Ref{ref(2)}}}
+	out := md(t, r)
+	if !strings.Contains(out, "`\"CORP\\\\alice\"`") {
+		t.Errorf("the account is not shown:\n%s", out)
+	}
+	r = reachResult()
+	r.Query = "undeclared-conduit"
+	r.Paths = nil
+	r.Flows = []graph.UndeclaredFlow{{From: keyWS, To: keyPLC, FromZone: "it-lan", ToZone: "ot-cell", Service: "tcp/502", Refs: []evidence.Ref{ref(1)}}}
+	out = md(t, r)
+	if !strings.Contains(out, "`\"tcp/502\"`") || !strings.Contains(out, "`\"ot-cell\"`") {
+		t.Errorf("the flow is not shown:\n%s", out)
+	}
+}
+
+func TestPathReport_DeterministicJSON(t *testing.T) {
+	a, b := js(t, vulnResult()), js(t, vulnResult())
+	if !bytes.Equal(a, b) {
+		t.Error("two builds of one result give different JSON")
+	}
+}
+
+// For any host name, code gives one printable-ASCII code span that unquotes to
+// the exact input, and a report with that name has ASCII JSON that decodes to
+// the exact input.
+func FuzzEscape(f *testing.F) {
+	f.Add("plain")
+	f.Add("a" + rlo + "b")
+	f.Add("``\n# Heading")
+	f.Add(`\x60 and \\x60`)
+	f.Add("emoji \U0001F600 and  ")
+	f.Fuzz(func(t *testing.T, s string) {
+		span := code(s)
+		inner, okStart := strings.CutPrefix(span, "`")
+		inner, okEnd := strings.CutSuffix(inner, "`")
+		if !okStart || !okEnd || strings.Contains(inner, "`") {
+			t.Fatalf("not one code span: %q", span)
+		}
+		for i := 0; i < len(span); i++ {
+			if span[i] < 0x20 || span[i] > 0x7e {
+				t.Fatalf("byte %d of the span is %#x", i, span[i])
+			}
+		}
+		if back, err := strconv.Unquote(inner); err != nil || back != s {
+			t.Fatalf("span %q unquotes to %q, %v", span, back, err)
+		}
+		if !utf8.ValidString(s) {
+			return // json refuses invalid UTF-8, and the parsers do too
+		}
+		r := reachResult()
+		r.Hosts[keyWS] = graph.HostRef{AssetID: s, Class: "IT", Zones: []string{s}, Verified: true}
+		b, err := Build(r, now, "t").JSON()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, c := range b {
+			if c >= utf8.RuneSelf {
+				t.Fatalf("JSON byte %d is not ASCII", i)
+			}
+		}
+		var back Report
+		if err := json.Unmarshal(b, &back); err != nil || back.Hosts[keyWS].AssetID != s {
+			t.Fatalf("JSON does not decode to the input: %v", err)
+		}
+	})
+}
