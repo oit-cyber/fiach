@@ -1,25 +1,57 @@
 // Command fiach is the Fiach triage kit. It makes no network calls.
 //
 //	fiach assess -zip C -asset-id A -inventory I -evidence S -out O (-collector B | -collector-sha256 H)
-//	fiach keygen -out K (-person NAME -roles R | -log)
-//	fiach plan -evidence S -zip-sha256 H -asset-id A -inventory I -people L -key K -actionlog G -logkey J -out P
-//	fiach approve -plan P -key K -people L -inventory I -request R -ticket T [-for D] -out O
-//	fiach approve -show -plan P -people L -inventory I -request R
-//	fiach respond -plan P -approval T -people L -inventory I -actionlog G -logkey J
+//	fiach keygen -out K (-person NAME -roles R | -log | -custodian)
+//	fiach customer make -id ID -name NAME -custodian-key HEX -out R
+//	fiach people init -customer R -log-key HEX -out L
+//	fiach people add -people L -key-id ID -person NAME -roles R -public-key HEX
+//	fiach people sign -people L -customer R -key K
+//	fiach log init -actionlog G -logkey J -people L -customer R
+//	fiach log verify -actionlog G -people L -customer R [-head N:HASH]
+//	fiach plan -evidence S -zip-sha256 H -asset-id A -inventory I -people L -customer R -key K -actionlog G -logkey J -out P
+//	fiach approve -plan P -key K -people L -customer R -inventory I -request R -ticket T [-for D] -out O
+//	fiach approve -show -plan P -people L -customer R -inventory I -request R
+//	fiach respond -plan P -approval T -people L -customer R -inventory I -actionlog G -logkey J
 //
 // assess is read-only: it stores the collection zip in the evidence store at
 // S, checks it, and writes report.json and report.md to O. It never replaces
 // an existing report.
 //
 // keygen makes an Ed25519 key in file K (mode 0600, never replaced) and
-// prints the people-list line for it.
+// prints the people-list line for it. With -custodian it makes the custodian
+// key and prints custodian_key,HEX,KEYID for the customer record.
+//
+// customer make writes the unsigned customer record to R (never replaced).
+// The release holder signs it with ssh-keygen -Y sign, which makes R.sig.
+//
+// people init starts a people list L for a customer. people add checks one
+// more row with the people list loader and then replaces L, and it refuses
+// when L.sig exists. people sign writes L.sig with the custodian key. init
+// and sign need R.sig and check it with the built-in release key.
+//
+// log init starts the action log G. It needs the trust chain, refuses a log
+// that exists, refuses a log key that is not the log_key of the people list,
+// and writes the init entry, which binds the log to the customer and the
+// people list SHA-256. log verify checks every entry of G with that log key,
+// checks that entry 1 is an init for the customer, prints the count of each
+// kind and the head line, and exits 1 if the log does not verify. With -head
+// N:HASH (a head line that a person kept), it also exits 1 unless entry N has
+// that hash, so a cut or rewritten log is caught. A bad -head is a usage error.
+// log init, log verify, plan and respond print the head as "Log head: N HASH".
 //
 // plan assesses a stored collection again, writes an operator-signed plan to
-// P (never replaced) and logs one proposal per item. It sends nothing.
+// P (never replaced) and logs one proposal per item. It sends nothing. It
+// refuses a log G that is missing or whose entry 1 is not an init for the
+// customer, and it never writes an init entry.
+// plan, approve and respond need -customer R. Each loads the whole trust
+// chain first: the release key, R and R.sig, then the people list and its
+// .sig. The plan, the token and respond bind the customer ID and the SHA-256
+// of R, so a file for one customer never runs for another.
 //
 // approve lets a second person read one plan item and sign a token for it
 // with their own key (-for sets the window, 1h by default, 4h at most). It
-// prints the people list SHA-256, the inventory SHA-256 and the item, then
+// prints the people list SHA-256, the inventory SHA-256, the customer and
+// the item, then
 // writes the token to O (never replaced). It never opens the action log.
 // With -show, approve needs no key, ticket or output: it prints the same
 // lines, writes nothing and exits 0, so a person can read before signing.
@@ -70,11 +102,17 @@ func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr, time.Now)) }
 
 const usageText = `usage:
   fiach assess -zip C -asset-id A -inventory I -evidence S -out O (-collector B | -collector-sha256 H)
-  fiach keygen -out K (-person NAME -roles R | -log)
-  fiach plan -evidence S -zip-sha256 H -asset-id A -inventory I -people L -key K -actionlog G -logkey J -out P
-  fiach approve -plan P -key K -people L -inventory I -request R -ticket T [-for D] -out O
-  fiach approve -show -plan P -people L -inventory I -request R
-  fiach respond -plan P -approval T -people L -inventory I -actionlog G -logkey J
+  fiach keygen -out K (-person NAME -roles R | -log | -custodian)
+  fiach customer make -id ID -name NAME -custodian-key HEX -out R
+  fiach people init -customer R -log-key HEX -out L
+  fiach people add -people L -key-id ID -person NAME -roles R -public-key HEX
+  fiach people sign -people L -customer R -key K
+  fiach log init -actionlog G -logkey J -people L -customer R
+  fiach log verify -actionlog G -people L -customer R [-head N:HASH]
+  fiach plan -evidence S -zip-sha256 H -asset-id A -inventory I -people L -customer R -key K -actionlog G -logkey J -out P
+  fiach approve -plan P -key K -people L -customer R -inventory I -request R -ticket T [-for D] -out O
+  fiach approve -show -plan P -people L -customer R -inventory I -request R
+  fiach respond -plan P -approval T -people L -customer R -inventory I -actionlog G -logkey J
 `
 
 func run(args []string, stdout, stderr io.Writer, now func() time.Time) int {
@@ -91,6 +129,12 @@ func run(args []string, stdout, stderr io.Writer, now func() time.Time) int {
 		code = exitCode(r)
 	case "keygen":
 		code, err = runKeygen(rest, stdout, stderr)
+	case "customer":
+		code, err = runCustomer(rest, stdout, stderr, now)
+	case "people":
+		code, err = runPeople(rest, stdout, stderr, now)
+	case "log":
+		code, err = runLog(rest, stdout, stderr, now)
 	case "plan":
 		code, err = runPlan(rest, stdout, stderr, now)
 	case "approve":
@@ -183,6 +227,11 @@ func runAssess(args []string, stdout, stderr io.Writer, now func() time.Time) (r
 	}
 	store, err := evidence.Open(f.evidence, f.maxZipBytes)
 	if err != nil {
+		return report.Report{}, err
+	}
+	// Probed after Open, which only makes the store's own folders, and
+	// before the report folder is made or any report is written.
+	if err := requireHardLinks(f.evidence); err != nil {
 		return report.Report{}, err
 	}
 	if err := os.MkdirAll(f.out, 0o700); err != nil {

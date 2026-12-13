@@ -21,6 +21,7 @@ import (
 	"github.com/oit-cyber/fiach/internal/asset"
 	"github.com/oit-cyber/fiach/internal/envelope"
 	"github.com/oit-cyber/fiach/internal/plan"
+	"github.com/oit-cyber/fiach/internal/trust"
 )
 
 // Errors that Execute returns. Messages name a rule and never carry input bytes.
@@ -30,7 +31,7 @@ var (
 	// ErrAlreadyUsed means the action log already holds an intent for the request ID.
 	ErrAlreadyUsed = errors.New("respond: the request already has an intent in the action log")
 	// ErrHashMismatch means a file given to Execute differs from the plan.
-	// The message names people_sha256 or inventory_sha256.
+	// The message names people_sha256, inventory_sha256, customer_id or customer_sha256.
 	ErrHashMismatch = errors.New("respond: file does not match the plan")
 	// ErrLogLocked means another Execute holds the lock file of the log, or a
 	// crash left a stale one.
@@ -38,6 +39,9 @@ var (
 	// ErrBadPayload means a proposal or intent entry in the log has a payload
 	// with no readable request_id.
 	ErrBadPayload = errors.New("respond: a proposal or intent entry has an undecodable payload")
+	// ErrNoLogInit means entry 1 of the action log is not a valid init entry
+	// for the customer of the plan, or the log does not exist.
+	ErrNoLogInit = errors.New("respond: the action log has no init entry for this customer")
 	// ErrSinkFailed means the sink returned an error. The result entry records it.
 	ErrSinkFailed = errors.New("respond: the sink failed")
 )
@@ -55,6 +59,10 @@ type Action struct {
 type Outcome struct {
 	Sent  bool
 	Lines []string
+	// Head is set by Execute, not by a sink: the log head after the last
+	// entry that Execute wrote. It is set on a failed run too, if Execute
+	// wrote any entry.
+	Head actionlog.Head
 }
 
 // Sink delivers one approved action.
@@ -101,10 +109,12 @@ type Config struct {
 	People          *approval.People
 	Inventory       *asset.Inventory
 	InventorySHA256 string
-	LogPath         string
-	LogKey          ed25519.PrivateKey
-	Sink            Sink
-	Now             time.Time
+	// CustomerID and CustomerSHA256 come from the verified customer record.
+	CustomerID, CustomerSHA256 string
+	LogPath                    string
+	LogKey                     ed25519.PrivateKey
+	Sink                       Sink
+	Now                        time.Time
 }
 
 // Execute runs the checks in order, then writes the intent, calls the sink
@@ -132,6 +142,12 @@ func Execute(ctx context.Context, cfg Config) (_ Outcome, err error) {
 	}
 	if signed.Body.InventorySHA256 != cfg.InventorySHA256 {
 		return Outcome{}, fmt.Errorf("%w: inventory_sha256", ErrHashMismatch)
+	}
+	if signed.Body.CustomerID != cfg.CustomerID {
+		return Outcome{}, fmt.Errorf("%w: customer_id", ErrHashMismatch)
+	}
+	if signed.Body.CustomerSHA256 != cfg.CustomerSHA256 {
+		return Outcome{}, fmt.Errorf("%w: customer_sha256", ErrHashMismatch)
 	}
 
 	requestID, err := tokenRequestID(cfg)
@@ -182,7 +198,8 @@ func deliver(ctx context.Context, cfg Config, l *actionlog.Log, tok approval.Tok
 		RequestID: item.RequestID, PlanHash: signed.Hash, TokenSHA256: tok.SHA256,
 		ApproverKeyID: tok.ApproverKeyID, ChangeTicket: tok.ChangeTicket, DryRun: dry,
 	}
-	if _, err := l.Append(actionlog.KindIntent, cfg.Now, intent); err != nil {
+	intentHead, err := l.Append(actionlog.KindIntent, cfg.Now, intent)
+	if err != nil {
 		return Outcome{}, fmt.Errorf("respond: write intent: %w", err)
 	}
 	out, sinkErr := cfg.Sink.Send(ctx, Action{RequestID: item.RequestID, Item: item})
@@ -191,12 +208,18 @@ func deliver(ctx context.Context, cfg Config, l *actionlog.Log, tok approval.Tok
 		res = Result{RequestID: item.RequestID, Error: resultSinkFailed}
 		out = Outcome{}
 	}
-	_, appendErr := l.Append(actionlog.KindResult, cfg.Now, res)
+	head, appendErr := l.Append(actionlog.KindResult, cfg.Now, res)
+	// The log changed even when the run failed, and the change ticket needs
+	// the head. It is the last entry that was written.
+	out.Head = intentHead
+	if appendErr == nil {
+		out.Head = head
+	}
 	switch {
 	case sinkErr != nil && appendErr != nil:
-		return Outcome{}, errors.Join(ErrSinkFailed, fmt.Errorf("respond: write result: %w", appendErr))
+		return out, errors.Join(ErrSinkFailed, fmt.Errorf("respond: write result: %w", appendErr))
 	case sinkErr != nil:
-		return Outcome{}, ErrSinkFailed
+		return out, ErrSinkFailed
 	case appendErr != nil:
 		return out, fmt.Errorf("respond: write result: %w", appendErr)
 	}
@@ -229,22 +252,31 @@ func tokenRequestID(cfg Config) (string, error) {
 func checkLog(cfg Config, requestID, planHash string) error {
 	f, err := os.Open(cfg.LogPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return ErrNoProposal
+		return ErrNoLogInit
 	}
 	if err != nil {
 		return fmt.Errorf("respond: read action log: %w", err)
 	}
 	defer f.Close() //nolint:errcheck // read-only file
-	return scanLog(f, cfg.People.LogKey(), requestID, planHash)
+	return scanLog(f, cfg.People.LogKey(), cfg.CustomerID, requestID, planHash)
 }
 
 // scanLog counts a proposal only when it names this request, this plan hash
 // and the needs-approval verdict. A proposal for another plan is no proposal
 // for this one. An intent counts as used on request_id alone, so a replay is
 // never easier than before.
-func scanLog(r io.Reader, pub ed25519.PublicKey, requestID, planHash string) error {
-	var proposed, used bool
+func scanLog(r io.Reader, pub ed25519.PublicKey, customerID, requestID, planHash string) error {
+	var proposed, used, initOK bool
 	_, err := actionlog.Verify(r, pub, actionlog.VerifyOptions{Visit: func(e actionlog.Entry) error {
+		// Entry 1 binds the log to a customer. Check it before any scan, so a
+		// log made for another customer never counts a proposal.
+		if e.Seq == 1 {
+			if err := trust.CheckInit(e, customerID); err != nil {
+				return fmt.Errorf("%w: %w", ErrNoLogInit, err)
+			}
+			initOK = true
+			return nil
+		}
 		if e.Kind != actionlog.KindProposal && e.Kind != actionlog.KindIntent {
 			return nil
 		}
@@ -271,6 +303,8 @@ func scanLog(r io.Reader, pub ed25519.PublicKey, requestID, planHash string) err
 	switch {
 	case err != nil:
 		return fmt.Errorf("respond: action log does not verify: %w", err)
+	case !initOK:
+		return ErrNoLogInit
 	case used:
 		return ErrAlreadyUsed
 	case !proposed:

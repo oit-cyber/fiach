@@ -168,3 +168,19 @@ func TestExitCode(t *testing.T) {
 		t.Fatalf("findings: %d", c)
 	}
 }
+
+func TestAssess_RefusesNoHardLinks(t *testing.T) {
+	s := stubLink(t)
+	s.fail = true
+	out := filepath.Join(t.TempDir(), "out")
+	code, _, stderr := runCLI(assessArgs(t, out))
+	if code != exitError || !strings.Contains(stderr, "not FAT or exFAT") {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	if s.calls == 0 {
+		t.Fatal("the probe did not run")
+	}
+	if _, err := os.Lstat(out); err == nil {
+		t.Fatal("the report folder was made")
+	}
+}

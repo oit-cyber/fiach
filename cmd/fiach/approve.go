@@ -17,9 +17,9 @@ import (
 )
 
 type approveFlags struct {
-	plan, key, people, inventory, request, ticket, out string
-	window                                             time.Duration
-	show                                               bool
+	plan, key, people, customer, inventory, request, ticket, out string
+	window                                                       time.Duration
+	show                                                         bool
 }
 
 func parseApproveFlags(args []string, stderr io.Writer) (approveFlags, error) {
@@ -29,6 +29,7 @@ func parseApproveFlags(args []string, stderr io.Writer) (approveFlags, error) {
 	fs.StringVar(&f.plan, "plan", "", "plan file")
 	fs.StringVar(&f.key, "key", "", "approver key file")
 	fs.StringVar(&f.people, "people", "", "people list")
+	fs.StringVar(&f.customer, "customer", "", "customer record (its .sig file sits beside it)")
 	fs.StringVar(&f.inventory, "inventory", "", "inventory CSV (version 2)")
 	fs.StringVar(&f.request, "request", "", "request ID of the plan item to approve")
 	fs.StringVar(&f.ticket, "ticket", "", "change ticket of the site change control")
@@ -46,12 +47,12 @@ func parseApproveFlags(args []string, stderr io.Writer) (approveFlags, error) {
 	case f.show && (set["key"] || set["out"] || set["ticket"] || set["for"]):
 		return f, fmt.Errorf("%w: -show takes no -key, -out, -ticket or -for", errUsage)
 	case f.show:
-		if f.plan == "" || f.people == "" || f.inventory == "" || f.request == "" {
-			return f, fmt.Errorf("%w: -show needs -plan, -people, -inventory and -request", errUsage)
+		if f.plan == "" || f.people == "" || f.customer == "" || f.inventory == "" || f.request == "" {
+			return f, fmt.Errorf("%w: -show needs -plan, -people, -customer, -inventory and -request", errUsage)
 		}
 		return f, nil
-	case f.plan == "" || f.key == "" || f.people == "" || f.inventory == "" || f.request == "" || f.ticket == "" || f.out == "":
-		return f, fmt.Errorf("%w: -plan, -key, -people, -inventory, -request, -ticket and -out are required", errUsage)
+	case f.plan == "" || f.key == "" || f.people == "" || f.customer == "" || f.inventory == "" || f.request == "" || f.ticket == "" || f.out == "":
+		return f, fmt.Errorf("%w: -plan, -key, -people, -customer, -inventory, -request, -ticket and -out are required", errUsage)
 	case f.window <= 0 || f.window > approval.MaxWindow:
 		return f, fmt.Errorf("%w: -for must be above zero and at most %s", errUsage, approval.MaxWindow)
 	}
@@ -67,10 +68,12 @@ func runApprove(args []string, stdout, stderr io.Writer, now func() time.Time) (
 	if err != nil {
 		return exitUsage, err
 	}
-	people, err := loadPeople(f.people)
+	// The trust chain comes first, before any key or file is read.
+	chain, err := loadChain(f.people, f.customer)
 	if err != nil {
 		return exitError, err
 	}
+	people := chain.People
 	var key ed25519.PrivateKey
 	if !f.show {
 		if key, err = actionlog.LoadKey(f.key); err != nil {
@@ -102,6 +105,12 @@ func runApprove(args []string, stdout, stderr io.Writer, now func() time.Time) (
 	if s.Body.InventorySHA256 != invSHA {
 		return exitError, fmt.Errorf("the plan was made for another inventory: inventory_sha256 differs: plan %s, file %s", s.Body.InventorySHA256, invSHA)
 	}
+	if s.Body.CustomerID != chain.Customer.CustomerID {
+		return exitError, errors.New("the plan was made for another customer: customer_id differs")
+	}
+	if s.Body.CustomerSHA256 != chain.RecordSHA256 {
+		return exitError, fmt.Errorf("the plan was made for another customer record: customer_sha256 differs: plan %s, file %s", s.Body.CustomerSHA256, chain.RecordSHA256)
+	}
 	item, req, err := s.Request(f.request)
 	if err != nil {
 		return exitError, err
@@ -111,6 +120,9 @@ func runApprove(args []string, stdout, stderr io.Writer, now func() time.Time) (
 	}
 
 	if err := printf(stdout, "People list SHA-256: %s\nInventory SHA-256: %s\nRequest: %s\n", people.SHA256(), invSHA, item.RequestID); err != nil {
+		return exitError, err
+	}
+	if err := printf(stdout, "Customer: %q (%s)\n", chain.Customer.CustomerName, chain.Customer.CustomerID); err != nil {
 		return exitError, err
 	}
 	for _, line := range plan.Render(item) {

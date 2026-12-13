@@ -2,15 +2,21 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
+	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/oit-cyber/fiach/internal/actionlog"
 	"github.com/oit-cyber/fiach/internal/approval"
 	"github.com/oit-cyber/fiach/internal/plan"
+	"github.com/oit-cyber/fiach/internal/respond"
+	"github.com/oit-cyber/fiach/internal/sshsig/sshsigtest"
+	"github.com/oit-cyber/fiach/internal/trust"
 )
 
 // respondEnv is a planEnv whose people list has three keys: Alex the
@@ -23,22 +29,13 @@ type respondEnv struct {
 
 func newRespondEnv(t *testing.T) respondEnv {
 	t.Helper()
-	e := respondEnv{planEnv: newPlanEnv(t)}
+	extra := []planPerson{
+		{"alex2.key", "Alex Operator", "approver"},
+		{"sam.key", "Sam Approver", "approver"},
+	}
+	e := respondEnv{planEnv: newPlanEnvPeople(t, fixtureZip, exitAttention, extra)}
 	e.alexApprover = filepath.Join(e.dir, "alex2.key")
 	e.samKey = filepath.Join(e.dir, "sam.key")
-	_, alexRow, _ := mustRun(t, "keygen", "-out", e.alexApprover, "-person", "Alex Operator", "-roles", "approver")
-	_, samRow, _ := mustRun(t, "keygen", "-out", e.samKey, "-person", "Sam Approver", "-roles", "approver")
-	// Append the rows: the plan command has not read the list yet.
-	f, err := os.OpenFile(e.people, os.O_APPEND|os.O_WRONLY, 0o600) //nolint:gosec // G304: a path the test builds.
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.WriteString(alexRow + samRow); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
 	return e
 }
 
@@ -100,12 +97,12 @@ func firstNeedingApproval(t *testing.T, s plan.Signed) plan.Item {
 }
 
 func (e respondEnv) approveArgs(planPath, inventory, key, requestID, out string) []string {
-	return []string{"approve", "-plan", planPath, "-key", key, "-people", e.people,
+	return []string{"approve", "-plan", planPath, "-key", key, "-people", e.people, "-customer", e.customer,
 		"-inventory", inventory, "-request", requestID, "-ticket", "CHG-1042", "-out", out}
 }
 
 func (e respondEnv) respondArgs(planPath, token string) []string {
-	return []string{"respond", "-plan", planPath, "-approval", token, "-people", e.people,
+	return []string{"respond", "-plan", planPath, "-approval", token, "-people", e.people, "-customer", e.customer,
 		"-inventory", fixtureInv, "-actionlog", e.actionLog, "-logkey", e.logKey}
 }
 
@@ -155,7 +152,7 @@ func TestLab_ApprovedITAndRefusedOT(t *testing.T) {
 	if code != exitClean {
 		t.Fatalf("approve IT: exit %d, %s", code, stderr)
 	}
-	for _, want := range append([]string{itPlan.Body.PeopleSHA256, itPlan.Body.InventorySHA256}, plan.Render(item)...) {
+	for _, want := range append([]string{itPlan.Body.PeopleSHA256, itPlan.Body.InventorySHA256, `Customer: "Acme Water" (acme-water)`}, plan.Render(item)...) {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("approve output lacks %q:\n%s", want, stdout)
 		}
@@ -191,7 +188,7 @@ func TestLab_ApprovedITAndRefusedOT(t *testing.T) {
 	}
 	got := logKinds(t, e.actionLog, logKey)
 	proposals := len(itPlan.Body.Items) + len(otPlan.Body.Items)
-	var want []actionlog.Kind
+	want := []actionlog.Kind{actionlog.KindInit}
 	for range proposals {
 		want = append(want, actionlog.KindProposal)
 	}
@@ -203,6 +200,11 @@ func TestLab_ApprovedITAndRefusedOT(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("log kinds %v, want %v", got, want)
 		}
+	}
+	// The whole run verifies against the customer, with one init entry.
+	_, verifyOut, _ := mustRun(t, e.verifyArgs()...)
+	if !strings.HasPrefix(verifyOut, "init 1\nproposal "+strconv.Itoa(proposals)+"\nintent 1\nresult 1\n") {
+		t.Fatalf("log verify output %q", verifyOut)
 	}
 }
 
@@ -231,10 +233,14 @@ func TestApprove_RefusesChangedFiles(t *testing.T) {
 		}
 	})
 	t.Run("people", func(t *testing.T) {
+		// A second list with one more person, signed by the custodian: the
+		// chain is valid, so only the plan's people_sha256 can refuse it.
 		changed := filepath.Join(e.dir, "people2.csv")
-		if err := os.WriteFile(changed, append(readFile(t, e.people), '\n'), 0o600); err != nil {
+		if err := os.WriteFile(changed, readFile(t, e.people), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		obRun(t, append([]string{"people", "add", "-people", changed}, e.ob.person(t, "jo.key", "Jo Extra", "approver")...)...)
+		obRun(t, "people", "sign", "-people", changed, "-customer", e.customer, "-key", e.ob.path("custodian.key"))
 		args := e.approveArgs(e.out, fixtureInv, e.samKey, id, token)
 		for i, a := range args {
 			if a == "-people" {
@@ -330,7 +336,7 @@ func TestRespond_UsageErrors(t *testing.T) {
 }
 
 func (e respondEnv) showArgs(requestID string) []string {
-	return []string{"approve", "-show", "-plan", e.out, "-people", e.people,
+	return []string{"approve", "-show", "-plan", e.out, "-people", e.people, "-customer", e.customer,
 		"-inventory", fixtureInv, "-request", requestID}
 }
 
@@ -357,7 +363,7 @@ func TestApprove_ShowPrintsAndWritesNothing(t *testing.T) {
 	if code != exitClean {
 		t.Fatalf("exit %d, %s", code, stderr)
 	}
-	for _, want := range []string{"People list SHA-256:", "Inventory SHA-256:", "Request: " + item.RequestID, "approval: required by the triage policy", "concern: ", "evidence observed:"} {
+	for _, want := range []string{"People list SHA-256:", "Inventory SHA-256:", `Customer: "Acme Water" (acme-water)`, "Request: " + item.RequestID, "approval: required by the triage policy", "concern: ", "evidence observed:"} {
 		if !strings.Contains(stdout, want) {
 			t.Errorf("stdout lacks %q:\n%s", want, stdout)
 		}
@@ -445,5 +451,125 @@ func TestApprove_RefusesUnverifiedHost(t *testing.T) {
 	}
 	if _, err := os.Lstat(token); err == nil {
 		t.Fatal("a token was written")
+	}
+}
+
+// otherCustomer makes a second chain: the same people bytes under a record for
+// another customer. The people hash is the same, so only the customer fields
+// can tell the two chains apart. It returns the paths of the record and the list.
+func (e respondEnv) otherCustomer(t *testing.T) (customer, people string) {
+	t.Helper()
+	customer = e.ob.path("customer-b.json")
+	people = e.ob.path("people-b.csv")
+	obRun(t, "customer", "make", "-id", "other-water", "-name", "Other Water", "-custodian-key", e.custodianHex, "-out", customer)
+	sig := sshsigtest.Sign(t, e.ob.releasePrv, trust.RecordNamespace, readFile(t, customer))
+	if err := os.WriteFile(customer+".sig", sig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(people, readFile(t, e.people), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	obRun(t, "people", "sign", "-people", people, "-customer", customer, "-key", e.ob.path("custodian.key"))
+	return customer, people
+}
+
+// withFlag returns args with the value of flag replaced.
+func withFlag(t *testing.T, args []string, flag, value string) []string {
+	t.Helper()
+	out := append([]string{}, args...)
+	for i, a := range out {
+		if a == flag {
+			out[i+1] = value
+			return out
+		}
+	}
+	t.Fatalf("no %s in %v", flag, args)
+	return nil
+}
+
+func TestRespond_RefusesOtherCustomer(t *testing.T) {
+	e := newRespondEnv(t)
+	_, token := e.approvedIT(t)
+	customerB, peopleB := e.otherCustomer(t)
+	argsB := withFlag(t, withFlag(t, e.respondArgs(e.out, token), "-customer", customerB), "-people", peopleB)
+
+	before := readFile(t, e.actionLog)
+	code, _, stderr := runCLI(argsB)
+	if code != exitError || !strings.Contains(stderr, "customer_id") {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	if !bytes.Equal(before, readFile(t, e.actionLog)) {
+		t.Fatal("the refused run changed the log")
+	}
+	// approve -show and approve refuse the same plan for the other customer.
+	if code, _, stderr := runCLI(withFlag(t, withFlag(t, e.showArgs(firstNeedingApproval(t, e.readPlan(t, e.out)).RequestID), "-customer", customerB), "-people", peopleB)); code != exitError || !strings.Contains(stderr, "customer_id") {
+		t.Fatalf("approve -show: exit %d, stderr %s", code, stderr)
+	}
+	// Positive control: the same files with the right customer run, so the
+	// refusal above came from the customer and nothing else.
+	if code, _, stderr := runCLI(e.respondArgs(e.out, token)); code != exitClean {
+		t.Fatalf("control: exit %d, %s", code, stderr)
+	}
+}
+
+func TestApprove_RefusesUnsignedPeople(t *testing.T) {
+	e := newRespondEnv(t)
+	s := e.planWith(t, fixtureInv, e.out)
+	id := firstNeedingApproval(t, s).RequestID
+	token := filepath.Join(e.dir, "token.json")
+	if err := os.Remove(e.people + ".sig"); err != nil {
+		t.Fatal(err)
+	}
+	for name, args := range map[string][]string{
+		"approve":      e.approveArgs(e.out, fixtureInv, e.samKey, id, token),
+		"approve show": e.showArgs(id),
+	} {
+		t.Run(name, func(t *testing.T) {
+			code, stdout, stderr := runCLI(args)
+			if code != exitError || !strings.Contains(stderr, "people list signature") {
+				t.Fatalf("exit %d, stderr %s", code, stderr)
+			}
+			if stdout != "" {
+				t.Fatalf("stdout %q", stdout)
+			}
+		})
+	}
+	if _, err := os.Lstat(token); err == nil {
+		t.Fatal("a token was written")
+	}
+	// Positive control: with the signature back, the same command signs.
+	e2 := newRespondEnv(t)
+	s2 := e2.planWith(t, fixtureInv, e2.out)
+	mustRun(t, e2.approveArgs(e2.out, fixtureInv, e2.samKey, firstNeedingApproval(t, s2).RequestID, filepath.Join(e2.dir, "token.json"))...)
+}
+
+// failingSink fails every send.
+type failingSink struct{}
+
+func (failingSink) Send(context.Context, respond.Action) (respond.Outcome, error) {
+	return respond.Outcome{}, errors.New("sink down")
+}
+
+func TestRespond_SinkFailurePrintsHead(t *testing.T) {
+	e := newRespondEnv(t)
+	_, token := e.approvedIT(t)
+	old := respondSink
+	respondSink = failingSink{}
+	t.Cleanup(func() { respondSink = old })
+	code, stdout, stderr := runCLI(e.respondArgs(e.out, token))
+	if code != exitError || !strings.Contains(stderr, "the sink failed") {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	_, verifyOut, _ := mustRun(t, e.verifyArgs()...)
+	if headOf(t, stdout) != headOf(t, verifyOut) {
+		t.Fatalf("respond head %q, verify head %q", headOf(t, stdout), headOf(t, verifyOut))
+	}
+	// Positive control: the dry-run sink exits 0 and prints a head too.
+	respondSink = respond.DryRunSink{}
+	e2 := newRespondEnv(t)
+	_, token2 := e2.approvedIT(t)
+	code, stdout, stderr = runCLI(e2.respondArgs(e2.out, token2))
+	if code != exitClean || !headLine.MatchString(stdout) {
+		t.Fatalf("control: exit %d, stdout %q, stderr %s", code, stdout, stderr)
 	}
 }

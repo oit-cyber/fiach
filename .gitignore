@@ -29,3 +29,6 @@ actionlog*.jsonl
 velociraptor-v*
 
 .remember/
+
+# Release kits.
+/dist/

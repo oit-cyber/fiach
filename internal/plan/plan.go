@@ -23,6 +23,7 @@ import (
 	"github.com/oit-cyber/fiach/internal/detect"
 	"github.com/oit-cyber/fiach/internal/envelope"
 	"github.com/oit-cyber/fiach/internal/policy"
+	"github.com/oit-cyber/fiach/internal/trust"
 )
 
 // Wire constants and limits.
@@ -77,6 +78,8 @@ type Body struct {
 	CollectorSHA256 string    `json:"collector_sha256"`
 	InventorySHA256 string    `json:"inventory_sha256"`
 	PeopleSHA256    string    `json:"people_sha256"`
+	CustomerID      string    `json:"customer_id"`
+	CustomerSHA256  string    `json:"customer_sha256"`
 	PolicyHash      string    `json:"policy_hash"`
 	Items           []Item    `json:"items"`
 }
@@ -99,7 +102,10 @@ type Input struct {
 	ZipSHA256       string
 	CollectorSHA256 string
 	InventorySHA256 string
-	People          *approval.People
+	// CustomerID and CustomerSHA256 come from the verified customer record.
+	CustomerID     string
+	CustomerSHA256 string
+	People         *approval.People
 	// Rand gives the plan ID and the request IDs. Nil means crypto/rand.
 	Rand io.Reader
 }
@@ -181,6 +187,7 @@ func Build(in Input, operatorKey ed25519.PrivateKey) ([]byte, Signed, error) {
 		Format: Format, PlanID: planID, CreatedAt: in.Now.UTC(), OperatorKeyID: keyID,
 		ToolVersion: in.ToolVersion, ZipSHA256: in.ZipSHA256, CollectorSHA256: in.CollectorSHA256,
 		InventorySHA256: in.InventorySHA256, PeopleSHA256: in.People.SHA256(),
+		CustomerID: in.CustomerID, CustomerSHA256: in.CustomerSHA256,
 		PolicyHash: in.Policy.Hash(), Items: items,
 	}
 	raw, err := envelope.Seal(Domain, operatorKey, body)
@@ -285,8 +292,10 @@ func checkBody(b Body, keyID string) string {
 		return "operator_key_id is not the signing key"
 	case !printable(b.ToolVersion, MaxToolVersion):
 		return "tool_version is not 1 to 128 printable ASCII bytes"
+	case !trust.ValidCustomerID(b.CustomerID):
+		return "customer_id is not 1 to 64 lowercase letters, digits and hyphens"
 	case !isHex(b.ZipSHA256, 64), !isHex(b.CollectorSHA256, 64), !isHex(b.InventorySHA256, 64),
-		!isHex(b.PeopleSHA256, 64), !isHex(b.PolicyHash, 64):
+		!isHex(b.PeopleSHA256, 64), !isHex(b.CustomerSHA256, 64), !isHex(b.PolicyHash, 64):
 		return "a hash field is not 64 lowercase hex"
 	case len(b.Items) > MaxItems:
 		return "too many items"
@@ -443,6 +452,7 @@ func (s Signed) Request(requestID string) (Item, approval.Request, error) {
 			RequestID: it.RequestID, PlanHash: s.Hash, Action: it.Action, AssetID: it.AssetID,
 			Target: it.Target, EvidenceHash: it.EvidenceHash, PolicyHash: s.Body.PolicyHash,
 			PeopleSHA256: s.Body.PeopleSHA256, InventorySHA256: s.Body.InventorySHA256,
+			CustomerID: s.Body.CustomerID, CustomerSHA256: s.Body.CustomerSHA256,
 		}, nil
 	}
 	return Item{}, approval.Request{}, errors.New("plan: no item has this request ID")

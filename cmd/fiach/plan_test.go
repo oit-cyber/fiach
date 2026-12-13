@@ -21,7 +21,9 @@ import (
 	"github.com/oit-cyber/fiach/internal/ingest/velociraptor"
 	"github.com/oit-cyber/fiach/internal/plan"
 	"github.com/oit-cyber/fiach/internal/policy"
+	"github.com/oit-cyber/fiach/internal/release"
 	"github.com/oit-cyber/fiach/internal/report"
+	"github.com/oit-cyber/fiach/internal/trust"
 )
 
 func TestKeygen_WritesSeedAndRow(t *testing.T) {
@@ -92,18 +94,37 @@ func TestKeygen_UsageErrors(t *testing.T) {
 // planEnv holds a store with the fixture assessed, keys and a people list.
 type planEnv struct {
 	dir, store, zipSHA, people, opKey, logKey, actionLog, out string
+	// customer is the signed customer record. ob made it and the people
+	// list through the onboarding commands, and it holds the test release key.
+	customer     string
+	custodianHex string
+	ob           obEnv
 }
+
+// planPerson is one extra person that the people list holds.
+type planPerson struct{ file, name, roles string }
 
 func newPlanEnv(t *testing.T) planEnv { return newPlanEnvFor(t, fixtureZip, exitAttention) }
 
 // newPlanEnvFor assesses zipPath, which must give assessExit.
 func newPlanEnvFor(t *testing.T, zipPath string, assessExit int) planEnv {
 	t.Helper()
-	dir := t.TempDir()
+	return newPlanEnvPeople(t, zipPath, assessExit, nil)
+}
+
+// newPlanEnvPeople onboards through the commands: a signed customer record,
+// a people list with the operator and the extra people, and the custodian
+// signature on that list. The list is final after this call, because a signed
+// list refuses any later row.
+func newPlanEnvPeople(t *testing.T, zipPath string, assessExit int, extra []planPerson) planEnv {
+	t.Helper()
+	ob := newObEnv(t)
+	dir := ob.dir
 	e := planEnv{
 		dir: dir, store: filepath.Join(dir, "store"), people: filepath.Join(dir, "people.csv"),
 		opKey: filepath.Join(dir, "op.key"), logKey: filepath.Join(dir, "log.key"),
 		actionLog: filepath.Join(dir, "action.log"), out: filepath.Join(dir, "plan.json"),
+		customer: ob.path("customer.json"), ob: ob,
 	}
 	rep := filepath.Join(dir, "report")
 	args := []string{"assess", "-zip", zipPath, "-asset-id", "WS-OFF-17", "-inventory", fixtureInv,
@@ -117,12 +138,16 @@ func newPlanEnvFor(t *testing.T, zipPath string, assessExit int) planEnv {
 	}
 	e.zipSHA = r.Collection.ZipSHA256
 
-	_, row, _ := mustRun(t, "keygen", "-out", e.opKey, "-person", "Alex Operator", "-roles", "operator")
-	_, logLine, _ := mustRun(t, "keygen", "-out", e.logKey, "-log")
-	list := "format,fiach.people.v1\n" + logLine + "key_id,person,roles,public_key_hex\n" + row
-	if err := os.WriteFile(e.people, []byte(list), 0o600); err != nil {
-		t.Fatal(err)
+	e.custodianHex = ob.custodian(t)
+	ob.record(t, e.custodianHex)
+	ob.peopleInit(t)
+	ob.add(t, ob.person(t, "op.key", "Alex Operator", "operator"))
+	for _, p := range extra {
+		ob.add(t, ob.person(t, p.file, p.name, p.roles))
 	}
+	obRun(t, "people", "sign", "-people", e.people, "-customer", e.customer, "-key", ob.path("custodian.key"))
+	// Every log starts with an init entry, so plan and respond have a log to use.
+	obRun(t, e.initArgs()...)
 	return e
 }
 
@@ -137,7 +162,7 @@ func mustRun(t *testing.T, args ...string) (int, string, string) {
 
 func (e planEnv) args() []string {
 	return []string{"plan", "-evidence", e.store, "-zip-sha256", e.zipSHA, "-asset-id", "WS-OFF-17",
-		"-inventory", fixtureInv, "-people", e.people, "-key", e.opKey,
+		"-inventory", fixtureInv, "-people", e.people, "-customer", e.customer, "-key", e.opKey,
 		"-actionlog", e.actionLog, "-logkey", e.logKey, "-out", e.out}
 }
 
@@ -167,8 +192,8 @@ func TestPlan_EndToEnd(t *testing.T) {
 		}
 	}
 	lg := readFile(t, e.actionLog)
-	if n := bytes.Count(lg, []byte("\n")); n != len(s.Body.Items) {
-		t.Fatalf("log has %d lines, want %d", n, len(s.Body.Items))
+	if n := bytes.Count(lg, []byte("\n")); n != len(s.Body.Items)+1 {
+		t.Fatalf("log has %d lines, want the init entry and %d proposals", n, len(s.Body.Items))
 	}
 	for _, it := range s.Body.Items {
 		if !bytes.Contains(lg, []byte(it.RequestID)) {
@@ -188,8 +213,8 @@ func TestPlan_RefusesExistingOut(t *testing.T) {
 	if string(readFile(t, e.out)) != "kept" {
 		t.Fatal("the plan file was replaced")
 	}
-	if _, err := os.Lstat(e.actionLog); err == nil {
-		t.Fatal("the action log was written")
+	if n := bytes.Count(readFile(t, e.actionLog), []byte("\n")); n != 1 {
+		t.Fatalf("the action log holds %d entries, want only the init entry", n)
 	}
 }
 
@@ -305,7 +330,7 @@ func TestPlan_NoItemsExitsClean(t *testing.T) {
 func TestPlan_LogFailureLeavesNoPlan(t *testing.T) {
 	skipIfRoot(t)
 	e := newPlanEnv(t)
-	if err := os.WriteFile(e.actionLog, nil, 0o400); err != nil {
+	if err := os.Chmod(e.actionLog, 0o400); err != nil {
 		t.Fatal(err)
 	}
 	code, _, stderr := runCLI(e.args())
@@ -465,10 +490,11 @@ func TestPublishPlan_NeverReplacesExistingOut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	people, err := loadPeople(e.people)
+	chain, err := loadChain(e.people, e.customer)
 	if err != nil {
 		t.Fatal(err)
 	}
+	people := chain.People
 	// A real plan from an earlier run, so Read gives a valid Signed.
 	other := e
 	other.out = filepath.Join(e.dir, "other.json")
@@ -480,9 +506,14 @@ func TestPublishPlan_NeverReplacesExistingOut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = publishPlan(e.out, raw, e.actionLog, logKey, signed, signed.Body.CreatedAt)
+	head, err := publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
 	if err == nil || !strings.Contains(err.Error(), "proposals are logged but the plan is not published") {
 		t.Fatalf("err = %v", err)
+	}
+	// The proposals are in the log, so the head must come back with the error.
+	_, verifyOut, _ := mustRun(t, e.verifyArgs()...)
+	if got := fmt.Sprintf("%d:%s", head.Seq, head.Hash); got != headOf(t, verifyOut) {
+		t.Fatalf("head %q, verify head %q", got, headOf(t, verifyOut))
 	}
 	if string(readFile(t, e.out)) != "kept" {
 		t.Fatal("the plan was replaced")
@@ -522,5 +553,203 @@ func TestTriagePolicy_NeverAuto(t *testing.T) {
 	// The policy, not the build tag, holds Auto back.
 	if d.Reason == policy.ReasonAutoNotBuilt || d.Reason == policy.ReasonAllChecksPassed {
 		t.Fatalf("reason = %s: only the build tag holds Auto back", d.Reason)
+	}
+}
+
+// logState reads the log bytes, or "<absent>" when no log exists yet.
+func logState(t *testing.T, e planEnv) string { return fileState(t, e.actionLog)[e.actionLog] }
+
+func TestPlan_RefusesWithoutReleaseKey(t *testing.T) {
+	e := newPlanEnv(t)
+	// Positive control first, on a copy of the output name, so the refusal
+	// below is the only difference.
+	control := e.args()
+	control[len(control)-1] = filepath.Join(e.dir, "control.json")
+	if code, _, stderr := runCLI(control); code != exitAttention {
+		t.Fatalf("control: exit %d, %s", code, stderr)
+	}
+	before := logState(t, e)
+
+	old := releaseKey
+	releaseKey = func() (ed25519.PublicKey, error) { return nil, release.ErrNoKey }
+	t.Cleanup(func() { releaseKey = old })
+
+	code, stdout, stderr := runCLI(e.args())
+	if code != exitError {
+		t.Fatalf("exit %d, want %d", code, exitError)
+	}
+	if stderr != "fiach plan: this build has no release key\n" {
+		t.Fatalf("stderr %q", stderr)
+	}
+	if stdout != "" {
+		t.Fatalf("stdout %q", stdout)
+	}
+	if _, err := os.Lstat(e.out); err == nil {
+		t.Fatal("a plan was written")
+	}
+	if logState(t, e) != before {
+		t.Fatal("the log changed")
+	}
+}
+
+func TestPlan_RefusesMissingPeopleSig(t *testing.T) {
+	e := newPlanEnv(t)
+	if err := os.Remove(e.people + ".sig"); err != nil {
+		t.Fatal(err)
+	}
+	before := logState(t, e)
+	code, stdout, stderr := runCLI(e.args())
+	if code != exitError || !strings.Contains(stderr, "people list signature") {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	if stdout != "" {
+		t.Fatalf("stdout %q", stdout)
+	}
+	if _, err := os.Lstat(e.out); err == nil {
+		t.Fatal("a plan was written")
+	}
+	if logState(t, e) != before {
+		t.Fatal("the log changed")
+	}
+}
+
+func TestPlan_BindsTheCustomer(t *testing.T) {
+	e := newPlanEnv(t)
+	if code, _, stderr := runCLI(e.args()); code != exitAttention {
+		t.Fatalf("exit %d, %s", code, stderr)
+	}
+	chain, err := loadChain(e.people, e.customer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := plan.Read(readFile(t, e.out), chain.People)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Body.CustomerID != "acme-water" || s.Body.CustomerSHA256 != chain.RecordSHA256 {
+		t.Fatalf("plan binds %q %q, want acme-water %s", s.Body.CustomerID, s.Body.CustomerSHA256, chain.RecordSHA256)
+	}
+}
+
+// The probe runs before any write, so a FAT store refuses the plan: no plan
+// file, and the log is unchanged.
+func TestPlan_RefusesNoHardLinks(t *testing.T) {
+	e := newPlanEnv(t)
+	before := logState(t, e)
+	s := stubLink(t)
+	s.fail = true
+	code, stdout, stderr := runCLI(e.args())
+	if code != exitError || !strings.Contains(stderr, "the case folder must be on a disk that supports hard links (not FAT or exFAT)") {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	if stdout != "" || s.calls == 0 {
+		t.Fatalf("stdout %q, link calls %d", stdout, s.calls)
+	}
+	if _, err := os.Lstat(e.out); err == nil {
+		t.Fatal("a plan was written")
+	}
+	if logState(t, e) != before {
+		t.Fatal("the action log changed")
+	}
+	// Positive control: the same command succeeds once links work.
+	s.fail = false
+	if code, _, stderr := runCLI(e.args()); code != exitAttention {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+}
+
+// stubAppend replaces appendProposals for one test. It appends the first
+// `keep` proposals through the real code, then fails.
+func stubAppend(t *testing.T, keep int) {
+	t.Helper()
+	orig := appendProposals
+	appendProposals = func(l *actionlog.Log, s plan.Signed, at time.Time) error {
+		part := s
+		part.Body.Items = s.Body.Items[:keep]
+		if err := orig(l, part, at); err != nil {
+			return err
+		}
+		return errors.New("stub: append failed")
+	}
+	t.Cleanup(func() { appendProposals = orig })
+}
+
+// publishInputs gives publishPlan its arguments from a plan that an earlier
+// run wrote to another file, so Read returns a valid Signed.
+func publishInputs(t *testing.T, e planEnv) ([]byte, ed25519.PrivateKey, trust.Chain, plan.Signed) {
+	t.Helper()
+	logKey, err := actionlog.LoadKey(e.logKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain, err := loadChain(e.people, e.customer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := e
+	other.out = filepath.Join(e.dir, "other.json")
+	if code, _, stderr := runCLI(other.args()); code != exitAttention {
+		t.Fatalf("plan: exit %d, %s", code, stderr)
+	}
+	raw := readFile(t, other.out)
+	signed, err := plan.Read(raw, chain.People)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(signed.Body.Items) < 2 {
+		t.Fatalf("%d items, the test needs at least 2", len(signed.Body.Items))
+	}
+	return raw, logKey, chain, signed
+}
+
+// Some proposals reached the log, then the append failed. The log changed, so
+// publishPlan must return the head that the log now has.
+func TestPublishPlan_PartialLogReturnsHead(t *testing.T) {
+	e := newPlanEnv(t)
+	raw, logKey, chain, signed := publishInputs(t, e)
+	stubAppend(t, 1)
+	head, err := publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
+	if err == nil || !strings.Contains(err.Error(), "(1 of 2)") {
+		t.Fatalf("err = %v", err)
+	}
+	_, verifyOut, _ := mustRun(t, e.verifyArgs()...)
+	if got := fmt.Sprintf("%d:%s", head.Seq, head.Hash); got != headOf(t, verifyOut) {
+		t.Fatalf("head %q, verify head %q", got, headOf(t, verifyOut))
+	}
+	for _, p := range []string{e.out, e.out + ".tmp"} {
+		if _, statErr := os.Lstat(p); statErr == nil {
+			t.Fatalf("%q exists", p)
+		}
+	}
+}
+
+// Positive control: when nothing reached the log, the head stays empty. A
+// test that always returned a head would also pass the test above.
+func TestPublishPlan_NoneLoggedReturnsNoHead(t *testing.T) {
+	e := newPlanEnv(t)
+	raw, logKey, chain, signed := publishInputs(t, e)
+	orig := appendProposals
+	appendProposals = func(*actionlog.Log, plan.Signed, time.Time) error { return errors.New("stub: append failed") }
+	t.Cleanup(func() { appendProposals = orig })
+	head, err := publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
+	if err == nil || !strings.Contains(err.Error(), "(0 of 2)") {
+		t.Fatalf("err = %v", err)
+	}
+	if head.Seq != 0 {
+		t.Fatalf("head %+v, want none", head)
+	}
+}
+
+// At command level, the head line must reach stdout when the log changed.
+func TestPlan_PartialLogPrintsHead(t *testing.T) {
+	e := newPlanEnv(t)
+	stubAppend(t, 1)
+	code, stdout, stderr := runCLI(e.args())
+	if code != exitError || !strings.Contains(stderr, "(1 of 2)") {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	_, verifyOut, _ := mustRun(t, e.verifyArgs()...)
+	if headOf(t, stdout) != headOf(t, verifyOut) {
+		t.Fatalf("plan head %q, verify head %q", headOf(t, stdout), headOf(t, verifyOut))
 	}
 }

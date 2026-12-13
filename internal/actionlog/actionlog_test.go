@@ -565,3 +565,69 @@ func TestAppend_AcceptsProposal(t *testing.T) {
 		t.Fatalf("kinds = %v, want %v", kinds, want)
 	}
 }
+
+func TestAppend_InitOnlyFirst(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.jsonl")
+	l, err := Open(path, key(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := l.Append(KindInit, t0, payload{"init", 0})
+	if err != nil || h.Seq != 1 {
+		t.Fatalf("init on empty log: head=%+v err=%v", h, err)
+	}
+	if _, err := l.Append(KindIntent, t0, payload{"kill", 1}); err != nil {
+		t.Fatal(err)
+	}
+	before := readFile(t, path)
+	if _, err := l.Append(KindInit, t0, payload{"init", 2}); !errors.Is(err, ErrInitNotFirst) {
+		t.Fatalf("init after entries: err = %v, want ErrInitNotFirst", err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(readFile(t, path), before) {
+		t.Fatal("refused init changed the log")
+	}
+}
+
+// signedBody returns a line that Verify accepts as the entry seq, with the
+// given prev and kind. The line is hand-signed, which Append never does for
+// an out-of-place entry.
+func signedBody(k ed25519.PrivateKey, seq int, prev, kind string) []byte {
+	return signLine(k, fmt.Sprintf(`{"seq":%d,"prev":%q,"time":"2026-12-12T09:00:00Z","kind":%q,"payload":{}}`, seq, prev, kind))
+}
+
+func TestVerify_RefusesLateInit(t *testing.T) {
+	k := key(1)
+	zero := strings.Repeat("0", 64)
+	intent1 := signedBody(k, 1, zero, "intent")
+
+	// Negative: init at seq 2, after a valid entry 1. The chain is intact, so
+	// only the init position rule can refuse it.
+	h1 := lineHash(t, intent1)
+	late := append(bytes.Clone(intent1), signedBody(k, 2, h1, "init")...)
+	if _, err := verify(late, pub(k), Head{}); !errors.Is(err, ErrInitNotFirst) {
+		t.Fatalf("init at seq 2: err = %v, want ErrInitNotFirst", err)
+	}
+
+	// Control: the same two entries, with init at seq 1 and intent at seq 2,
+	// verify. The refusal is about position, not about the bytes.
+	init1 := signedBody(k, 1, zero, "init")
+	h := lineHash(t, init1)
+	ok := append(bytes.Clone(init1), signedBody(k, 2, h, "intent")...)
+	if _, err := verify(ok, pub(k), Head{}); err != nil {
+		t.Fatalf("control: %v", err)
+	}
+}
+
+// lineHash is the hash field of a hand-signed line, as Verify computes it.
+func lineHash(t *testing.T, line []byte) string {
+	t.Helper()
+	body, err := bodyOf(line)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := entryHash(body)
+	return hex.EncodeToString(sum[:])
+}

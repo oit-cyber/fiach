@@ -288,7 +288,7 @@ over `fiach/approval/v1/` plus the body bytes. Body fields, fixed order:
 `inventory_sha256`, `change_ticket`, `approver_key_id`, `not_before`,
 `not_after`.
 
-`fiach approve -plan P -key K -people L -inventory I -request R -ticket T [-for D]`:
+`fiach approve -plan P -key K -people L -customer C -inventory I -request R -ticket T [-for D]`:
 checks the plan, prints the people list SHA-256, the inventory SHA-256 and
 the item's diff, and writes one token. It refuses an item that is not
 NeedsApproval, a plan whose `people_sha256` or `inventory_sha256` differs
@@ -334,7 +334,7 @@ the action log, the sink and the time, and runs in this order:
 If step 4 fails, the sink is never called. A dry-run consumes the token: a
 later real delivery needs a new token.
 
-`fiach respond -plan P -approval T -people L -inventory I -actionlog A -key K` prints the
+`fiach respond -plan P -approval T -people L -customer C -inventory I -actionlog A -logkey K` prints the
 outcome. The `respond` package gets no network code in task 8.
 
 ### Exit status

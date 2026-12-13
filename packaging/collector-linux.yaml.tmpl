@@ -1,0 +1,31 @@
+# Velociraptor offline collector spec for Linux. scripts/release.sh replaces
+# the @@RULES@@ line with the rule file text, indented under Rules.
+OS: Linux
+Artifacts:
+ Custom.Fiach.YaraHits:
+   PathGlobs: |
+     Glob
+     /home/**
+     /root/**
+     /tmp/**
+   Rules: |2
+@@RULES@@
+Target: ZIP
+EncryptionScheme: None
+EncryptionArgs: {}
+OptVerbose: N
+OptBanner: N
+OptPrompt: N
+OptAdmin: Y
+OptTempdir: ""
+OptLevel: 5
+OptConcurrency: 2
+OptFilenameTemplate: "Collection-%Hostname%-%TIMESTAMP%"
+OptCollectorTemplate: ""
+OptFormat: jsonl
+OptOutputDirectory: ""
+OptCpuLimit: 0
+OptProgressTimeout: 1800
+OptTimeout: 0
+OptVersion: ""
+OptDeleteAtExit: N
