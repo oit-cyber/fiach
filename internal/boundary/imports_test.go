@@ -1,6 +1,7 @@
 // Package boundary holds tests that guard the package import rules in
-// CLAUDE.md: only internal/respond has network access, and only
-// internal/graph imports graphdb.
+// CLAUDE.md: only internal/respond has network access, only internal/graph
+// imports graphdb, and internal/policy, internal/respond and
+// internal/approval never import internal/graph.
 package boundary
 
 import (
@@ -170,4 +171,86 @@ func TestImports_ListNamesTestImports(t *testing.T) {
 	if !seen {
 		t.Fatal("the import list has no test line for internal/boundary")
 	}
+}
+
+// noGraphPkgs never import internal/graph, directly or through another
+// package, in their code or their tests.
+var noGraphPkgs = []string{"internal/policy", "internal/respond", "internal/approval"}
+
+func TestImports_NoGraphInPolicyRespondApproval(t *testing.T) {
+	deps := depsByPackage(t)
+	for _, pkg := range noGraphPkgs {
+		if bad := graphDeps(pkg, deps[pkg]); len(bad) > 0 {
+			t.Errorf("%s depends on internal/graph: %q", pkg, bad)
+		}
+	}
+	// Positive control on real code: cmd/fiach imports internal/graph, so the
+	// same list and check report it.
+	if bad := graphDeps("cmd/fiach", deps["cmd/fiach"]); len(bad) == 0 {
+		t.Error("control: the check does not see internal/graph in the deps of cmd/fiach")
+	}
+	// Positive control on crafted lines: a direct and a test-only dependency
+	// are each caught, and a package that only shares the prefix is not.
+	crafted := []string{
+		fiachPrefix + "internal/policy",
+		graphPkg,
+		graphPkg, "[" + fiachPrefix + "internal/policy.test]",
+		graphPkg + "x",
+	}
+	if bad := graphDeps("internal/policy", crafted); len(bad) != 2 {
+		t.Errorf("control: crafted lines gave %q, want two", bad)
+	}
+}
+
+// depsByPackage runs go list -test from the repo root for the three
+// packages and for cmd/fiach (the control), and returns every dependency of
+// each, its tests included. go list gives one line for the package, one for
+// its test copy and one for its test binary. A test copy in Deps has the
+// form "path [pkg.test]", which splits into "path" and "[pkg.test]".
+func depsByPackage(t *testing.T) map[string][]string {
+	t.Helper()
+	cmd := exec.Command("go", "list", "-mod=vendor", "-test", "-f", "{{.ImportPath}}|{{join .Deps \" \"}}",
+		"./internal/policy", "./internal/respond", "./internal/approval", "./cmd/fiach")
+	cmd.Dir = "../.."
+	out, err := cmd.Output()
+	if err != nil {
+		var stderr []byte
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			stderr = ee.Stderr
+		}
+		t.Fatalf("go list failed: %v: %s", err, stderr)
+	}
+	deps := map[string][]string{}
+	for line := range strings.Lines(string(out)) {
+		path, list, ok := strings.Cut(strings.TrimSpace(line), "|")
+		if !ok {
+			t.Fatalf("go list gave a line with no separator: %q", line)
+		}
+		for _, pkg := range append(slices.Clone(noGraphPkgs), "cmd/fiach") {
+			full := fiachPrefix + pkg
+			if path == full || path == full+".test" || strings.HasPrefix(path, full+" [") {
+				deps[pkg] = append(deps[pkg], strings.Fields(list)...)
+			}
+		}
+	}
+	// An empty answer would pass the check, so each package must have deps.
+	for _, pkg := range append(slices.Clone(noGraphPkgs), "cmd/fiach") {
+		if len(deps[pkg]) == 0 {
+			t.Fatalf("go list gave no dependency for %s: %q", pkg, out)
+		}
+	}
+	return deps
+}
+
+// graphDeps returns the dependencies that are internal/graph, as the
+// package or as a test-only copy of it.
+func graphDeps(pkg string, deps []string) []string {
+	var bad []string
+	for _, d := range deps {
+		if d == graphPkg {
+			bad = append(bad, pkg+" needs "+d)
+		}
+	}
+	return bad
 }
