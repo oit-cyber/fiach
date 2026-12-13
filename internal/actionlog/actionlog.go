@@ -51,11 +51,13 @@ const (
 	KindProposal Kind = "proposal"
 	KindIntent   Kind = "intent"
 	KindResult   Kind = "result"
+	// KindInit opens a log. It is allowed only as the first entry.
+	KindInit Kind = "init"
 )
 
 // valid reports whether k is a kind Append writes and Verify accepts.
 func (k Kind) valid() bool {
-	return k == KindProposal || k == KindIntent || k == KindResult
+	return k == KindProposal || k == KindIntent || k == KindResult || k == KindInit
 }
 
 // MaxEntryBytes is the longest line, newline excluded.
@@ -75,6 +77,8 @@ var (
 	// ErrChainBroken means an entry is valid alone but out of place: a gap,
 	// a move or a copy.
 	ErrChainBroken = errors.New("actionlog: chain broken")
+	// ErrInitNotFirst means an init entry is not at seq 1.
+	ErrInitNotFirst = errors.New("actionlog: init is not the first entry")
 	// ErrCheckpointMissing means the log does not hold the checkpoint entry.
 	ErrCheckpointMissing = errors.New("actionlog: checkpoint not in log")
 )
@@ -173,6 +177,9 @@ func (l *Log) Append(kind Kind, at time.Time, payload any) (Head, error) {
 	if l.f == nil || l.broken {
 		return Head{}, errors.New("actionlog: log is closed or broken")
 	}
+	if kind == KindInit && l.head.Seq != 0 {
+		return Head{}, ErrInitNotFirst
+	}
 	b, err := json.Marshal(body{Seq: l.head.Seq + 1, Prev: prevOf(l.head), Time: at.UTC(), Kind: kind, Payload: p}, json.Deterministic(true))
 	if err != nil {
 		return Head{}, fmt.Errorf("actionlog: encode entry: %w", err)
@@ -248,6 +255,9 @@ func Verify(r io.Reader, pub ed25519.PublicKey, opts VerifyOptions) (Head, error
 		}
 		if e.Seq != head.Seq+1 || e.Prev != prevOf(head) {
 			return head, fmt.Errorf("%w: line %d: seq or prev does not follow the entry before", ErrChainBroken, n)
+		}
+		if e.Kind == KindInit && e.Seq != 1 {
+			return head, fmt.Errorf("%w: line %d", ErrInitNotFirst, n)
 		}
 		if e.Seq == opts.Checkpoint.Seq {
 			if e.Hash != opts.Checkpoint.Hash {

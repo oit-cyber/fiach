@@ -596,3 +596,35 @@ func TestExecute_ProposalMustMatchPlanAndVerdict(t *testing.T) {
 		t.Fatalf("control: %v", err)
 	}
 }
+
+// An init entry at seq 1 is not a proposal or an intent, so scanLog skips
+// it and still finds the proposal behind it.
+func TestScanLog_SkipsInitAtSeqOne(t *testing.T) {
+	k := privKey(1)
+	path := filepath.Join(t.TempDir(), "a.jsonl")
+	l, err := actionlog.Open(path, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Append(actionlog.KindInit, now, map[string]string{"note": "start"}); err != nil {
+		t.Fatal(err)
+	}
+	proposal := map[string]string{"request_id": "r1", "plan_hash": "h1", "verdict": "needs-approval"}
+	if _, err := l.Append(actionlog.KindProposal, now, proposal); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path) //nolint:gosec // a test temp file
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := ed25519.PublicKey(k[ed25519.SeedSize:])
+	if err := scanLog(bytes.NewReader(b), pub, "r1", "h1"); err != nil {
+		t.Fatalf("control: scanLog after init: %v", err)
+	}
+	if err := scanLog(bytes.NewReader(b), pub, "r2", "h1"); !errors.Is(err, ErrNoProposal) {
+		t.Fatalf("unknown request: err = %v, want ErrNoProposal", err)
+	}
+}
