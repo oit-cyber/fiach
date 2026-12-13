@@ -151,7 +151,11 @@ func runAssess(args []string, stdout, stderr io.Writer, now func() time.Time) (r
 			return report.Report{}, err
 		}
 	}
-	inv, err := loadInventory(f.inventory, stderr)
+	invBytes, err := readInventory(f.inventory)
+	if err != nil {
+		return report.Report{}, err
+	}
+	inv, err := parseInventory(invBytes, "assess", stderr)
 	if err != nil {
 		return report.Report{}, err
 	}
@@ -208,19 +212,34 @@ func hashFile(path string) (_ string, err error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// loadInventory reports rejected rows on stderr: an asset on a rejected row
-// is unknown, so any collection from it shows as unverified.
-func loadInventory(path string, stderr io.Writer) (*asset.Inventory, error) {
-	data, err := os.ReadFile(path) //nolint:gosec // G304: the operator names the inventory.
+// readInventory reads the inventory file once, with a size limit. The caller
+// hashes and parses the same bytes.
+func readInventory(path string) (_ []byte, err error) {
+	f, err := os.Open(path) //nolint:gosec // G304: the operator names the inventory.
 	if err != nil {
 		return nil, fmt.Errorf("read inventory: %w", err)
 	}
+	defer func() { err = errors.Join(err, f.Close()) }()
+	data, err := io.ReadAll(io.LimitReader(f, asset.MaxInventoryBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read inventory: %w", err)
+	}
+	if len(data) > asset.MaxInventoryBytes {
+		return nil, fmt.Errorf("inventory exceeds %d bytes", asset.MaxInventoryBytes)
+	}
+	return data, nil
+}
+
+// parseInventory reports rejected rows on stderr, under the command's name:
+// an asset on a rejected row is unknown, so any collection from it shows as
+// unverified.
+func parseInventory(data []byte, cmd string, stderr io.Writer) (*asset.Inventory, error) {
 	inv, rejected, err := asset.Load(bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
 	for _, r := range rejected {
-		if _, err := fmt.Fprintf(stderr, "fiach assess: inventory line %d rejected: %v\n", r.Line, r.Err); err != nil {
+		if _, err := fmt.Fprintf(stderr, "fiach %s: inventory line %d rejected: %v\n", cmd, r.Line, r.Err); err != nil {
 			return nil, fmt.Errorf("write warning: %w", err)
 		}
 	}

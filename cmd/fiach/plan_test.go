@@ -1,9 +1,11 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"crypto/ed25519"
 	"encoding/json/v2"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +13,9 @@ import (
 
 	"github.com/oit-cyber/fiach/internal/actionlog"
 	"github.com/oit-cyber/fiach/internal/approval"
+	"github.com/oit-cyber/fiach/internal/assess"
+	"github.com/oit-cyber/fiach/internal/asset"
+	"github.com/oit-cyber/fiach/internal/ingest/velociraptor"
 	"github.com/oit-cyber/fiach/internal/plan"
 	"github.com/oit-cyber/fiach/internal/report"
 )
@@ -85,7 +90,10 @@ type planEnv struct {
 	dir, store, zipSHA, people, opKey, logKey, actionLog, out string
 }
 
-func newPlanEnv(t *testing.T) planEnv {
+func newPlanEnv(t *testing.T) planEnv { return newPlanEnvFor(t, fixtureZip, exitAttention) }
+
+// newPlanEnvFor assesses zipPath, which must give assessExit.
+func newPlanEnvFor(t *testing.T, zipPath string, assessExit int) planEnv {
 	t.Helper()
 	dir := t.TempDir()
 	e := planEnv{
@@ -94,9 +102,9 @@ func newPlanEnv(t *testing.T) planEnv {
 		actionLog: filepath.Join(dir, "action.log"), out: filepath.Join(dir, "plan.json"),
 	}
 	rep := filepath.Join(dir, "report")
-	args := []string{"assess", "-zip", fixtureZip, "-asset-id", "WS-OFF-17", "-inventory", fixtureInv,
+	args := []string{"assess", "-zip", zipPath, "-asset-id", "WS-OFF-17", "-inventory", fixtureInv,
 		"-collector-sha256", collectorHex, "-evidence", e.store, "-out", rep}
-	if code, _, stderr := runCLI(args); code != exitAttention {
+	if code, _, stderr := runCLI(args); code != assessExit {
 		t.Fatalf("assess: exit %d, %s", code, stderr)
 	}
 	var r report.Report
@@ -235,5 +243,131 @@ func TestTriagePolicy(t *testing.T) {
 	p := triagePolicy()
 	if p.Live || p.Stop || len(p.MinConfidence) != 0 || p.WindowLimit != 0 || p.MaxEvidenceAge.Hours() != 24 {
 		t.Fatalf("policy = %+v", p)
+	}
+}
+
+// cleanZip builds a real-shaped collection with no hits, from the
+// Velociraptor 0.77.4 layout of internal/assess/fixture_test.go.
+func cleanZip(t *testing.T) string {
+	t.Helper()
+	const rules = `rule Fiach_Benign_Test { strings: $a = "FIACH-BENIGN-TEST-STRING" condition: $a }`
+	files := []struct{ name, body string }{
+		{"client_info.json", `{"Hostname":"ws-off-17","Fqdn":"ws-off-17.corp.example","HostID":"9e8d7c6b-5a49-4382-8170-6f5e4d3c2b1a","OS":"windows","IsAdmin":true}`},
+		{"collection_context.json", fmt.Sprintf(`{"session_id":"F.CLEAN001","request":{"artifacts":["%[1]s"],`+
+			`"specs":[{"artifact":"%[1]s","parameters":{"env":[{"key":"Rules","value":%[2]q}]}}]},`+
+			`"create_time":1797074254897412226,"total_collected_rows":1,"state":2,`+
+			`"query_stats":[{"duration":9,"names_with_response":["%[1]s"],"log_rows":2,"result_rows":1}]}`, assess.Artifact, rules)},
+		{"log.json", `{"_ts":1797074254,"level":"DEFAULT","message":"Starting collection of ` + assess.Artifact + `\n"}` + "\n" +
+			fmt.Sprintf(`{"_ts":1797074255,"level":"DEFAULT","message":"Collected 1 rows for %s\n"}`, assess.Artifact) + "\n"},
+		{"results/" + assess.Artifact + ".json", velociraptor.EndRow},
+	}
+	var buf bytes.Buffer
+	w := zip.NewWriter(&buf)
+	for _, f := range files {
+		fw, err := w.Create(f.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fw.Write([]byte(f.body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "clean.zip")
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestPlan_NoItemsExitsClean(t *testing.T) {
+	e := newPlanEnvFor(t, cleanZip(t), exitClean)
+	code, stdout, stderr := runCLI(e.args())
+	if code != exitClean {
+		t.Fatalf("exit %d, stdout %s, stderr %s", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "(0 items)") {
+		t.Fatalf("stdout = %q", stdout)
+	}
+	if _, err := os.Stat(e.out); err != nil {
+		t.Fatalf("an empty plan must still be written: %v", err)
+	}
+}
+
+// A log that cannot be written must leave no plan file: the plan is
+// published only after its proposals are logged.
+func TestPlan_LogFailureLeavesNoPlan(t *testing.T) {
+	e := newPlanEnv(t)
+	if err := os.WriteFile(e.actionLog, nil, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr := runCLI(e.args())
+	if code != exitError || !strings.Contains(stderr, "proposals not fully logged (0 of 2); no plan written") {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	for _, p := range []string{e.out, e.out + ".tmp"} {
+		if _, err := os.Lstat(p); err == nil {
+			t.Fatalf("%s exists", p)
+		}
+	}
+}
+
+func TestPlan_RefusesExistingTmp(t *testing.T) {
+	e := newPlanEnv(t)
+	if err := os.WriteFile(e.out+".tmp", []byte("kept"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := runCLI(e.args()); code != exitError || !strings.Contains(stderr, "exists") {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	if string(readFile(t, e.out+".tmp")) != "kept" {
+		t.Fatal("the tmp file was replaced")
+	}
+}
+
+func TestSameZip(t *testing.T) {
+	h := strings.Repeat("a", 64)
+	if err := sameZip(h, h); err != nil {
+		t.Fatalf("equal hashes: %v", err)
+	}
+	if err := sameZip(strings.Repeat("b", 64), h); err == nil {
+		t.Fatal("different hashes were accepted")
+	}
+}
+
+func TestPlan_OversizeInventory(t *testing.T) {
+	e := newPlanEnv(t)
+	big := filepath.Join(e.dir, "big.csv")
+	if err := os.WriteFile(big, bytes.Repeat([]byte("x"), asset.MaxInventoryBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args := e.args()
+	for i, a := range args {
+		if a == "-inventory" {
+			args[i+1] = big
+		}
+	}
+	if code, _, stderr := runCLI(args); code != exitError || !strings.Contains(stderr, "inventory exceeds") {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+}
+
+func TestPlan_BadMaxZipBytes(t *testing.T) {
+	e := newPlanEnv(t)
+	if code, _, _ := runCLI(append(e.args(), "-max-zip-bytes", "0")); code != exitUsage {
+		t.Fatalf("exit %d, want %d", code, exitUsage)
+	}
+}
+
+func TestKeygen_RefusedRowWritesNoKey(t *testing.T) {
+	k := filepath.Join(t.TempDir(), "k")
+	code, stdout, stderr := runCLI([]string{"keygen", "-out", k, "-person", "Alex  Operator", "-roles", "operator"})
+	if code != exitError || stdout != "" || !strings.Contains(stderr, "loader refuses") {
+		t.Fatalf("exit %d, stdout %q, stderr %s", code, stdout, stderr)
+	}
+	if _, err := os.Lstat(k); err == nil {
+		t.Fatal("a key file was written")
 	}
 }

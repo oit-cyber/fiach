@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/oit-cyber/fiach/internal/actionlog"
@@ -32,6 +33,7 @@ func triagePolicy() policy.Policy {
 type planFlags struct {
 	evidence, zipSHA, assetID, inventory string
 	people, key, actionLog, logKey, out  string
+	maxZipBytes                          int64
 }
 
 func parsePlanFlags(args []string, stderr io.Writer) (planFlags, error) {
@@ -47,6 +49,7 @@ func parsePlanFlags(args []string, stderr io.Writer) (planFlags, error) {
 	fs.StringVar(&f.actionLog, "actionlog", "", "action log file")
 	fs.StringVar(&f.logKey, "logkey", "", "action log key file")
 	fs.StringVar(&f.out, "out", "", "plan file to create")
+	fs.Int64Var(&f.maxZipBytes, "max-zip-bytes", 1<<30, "largest zip the evidence store accepts")
 	if err := fs.Parse(args); err != nil {
 		return f, fmt.Errorf("%w: %w", errUsage, err)
 	}
@@ -58,6 +61,8 @@ func parsePlanFlags(args []string, stderr io.Writer) (planFlags, error) {
 		return f, fmt.Errorf("%w: -evidence, -zip-sha256, -asset-id, -inventory, -people, -key, -actionlog, -logkey and -out are required", errUsage)
 	case !evidence.IsSHA256Hex(f.zipSHA):
 		return f, fmt.Errorf("%w: -zip-sha256 is not 64 lowercase hex characters", errUsage)
+	case f.maxZipBytes <= 0:
+		return f, fmt.Errorf("%w: -max-zip-bytes must be positive", errUsage)
 	}
 	return f, nil
 }
@@ -90,23 +95,25 @@ func runPlan(args []string, stdout, stderr io.Writer, now func() time.Time) (int
 	if !bytes.Equal(logKey[ed25519.SeedSize:], people.LogKey()) {
 		return exitError, errors.New("the log key is not the log_key of the people list")
 	}
-	// Refuse before the work, so an existing plan is never replaced. The
-	// O_EXCL create below still guards a plan that appears later.
-	if _, err := os.Lstat(f.out); err == nil {
-		return exitError, fmt.Errorf("%q exists: choose a new -out file", f.out)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return exitError, fmt.Errorf("check plan file: %w", err)
+	// Refuse before the work, so an existing plan is never replaced.
+	tmp := f.out + ".tmp"
+	for _, p := range []string{f.out, tmp} {
+		if _, err := os.Lstat(p); err == nil {
+			return exitError, fmt.Errorf("%q exists: choose a new -out file", p)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return exitError, fmt.Errorf("check plan file: %w", err)
+		}
 	}
 
-	invBytes, err := os.ReadFile(f.inventory) //nolint:gosec // G304: the operator names the inventory.
-	if err != nil {
-		return exitError, fmt.Errorf("read inventory: %w", err)
-	}
-	inv, err := loadInventory(f.inventory, stderr)
+	invBytes, err := readInventory(f.inventory)
 	if err != nil {
 		return exitError, err
 	}
-	store, err := evidence.Open(f.evidence, 1<<30)
+	inv, err := parseInventory(invBytes, "plan", stderr)
+	if err != nil {
+		return exitError, err
+	}
+	store, err := evidence.Open(f.evidence, f.maxZipBytes)
 	if err != nil {
 		return exitError, err
 	}
@@ -126,8 +133,8 @@ func runPlan(args []string, stdout, stderr io.Writer, now func() time.Time) (int
 	if err := errors.Join(runErr, zf.Close()); err != nil {
 		return exitError, err
 	}
-	if a.ZipSHA256 != f.zipSHA {
-		return exitError, errors.New("the analysed zip is not the zip that -zip-sha256 names")
+	if err := sameZip(a.ZipSHA256, f.zipSHA); err != nil {
+		return exitError, err
 	}
 
 	invSum := sha256.Sum256(invBytes)
@@ -139,10 +146,7 @@ func runPlan(args []string, stdout, stderr io.Writer, now func() time.Time) (int
 	if err != nil {
 		return exitError, err
 	}
-	if err := writeNew(f.out, raw); err != nil {
-		return exitError, err
-	}
-	if err := logProposals(f.actionLog, logKey, signed, at); err != nil {
+	if err := publishPlan(f.out, raw, f.actionLog, logKey, signed, at); err != nil {
 		return exitError, err
 	}
 
@@ -165,6 +169,47 @@ func runPlan(args []string, stdout, stderr io.Writer, now func() time.Time) (int
 	return exitAttention, nil
 }
 
+// publishPlan writes the plan to out+".tmp", logs the proposals, and only
+// then renames the file to out. A plan file therefore exists only when the
+// log names it. On a log failure the tmp file is removed and the error says
+// how many proposals reached the log.
+func publishPlan(out string, raw []byte, logPath string, key ed25519.PrivateKey, s plan.Signed, at time.Time) error {
+	tmp := out + ".tmp"
+	if err := writeNew(tmp, raw); err != nil {
+		return err
+	}
+	before := logSeq(logPath, key)
+	if err := logProposals(logPath, key, s, at); err != nil {
+		logged := logSeq(logPath, key) - before
+		return errors.Join(
+			fmt.Errorf("proposals not fully logged (%d of %d); no plan written: %w", logged, len(s.Body.Items), err),
+			os.Remove(tmp))
+	}
+	if err := os.Rename(tmp, out); err != nil {
+		return errors.Join(fmt.Errorf("publish plan: %w", err), os.Remove(tmp))
+	}
+	d, err := os.Open(filepath.Dir(out)) //nolint:gosec // G304: the directory of the operator's -out.
+	if err != nil {
+		return fmt.Errorf("sync plan directory: %w", err)
+	}
+	return errors.Join(d.Sync(), d.Close())
+}
+
+// logSeq is the number of entries that the log holds, or 0 when it cannot be
+// read. It only counts: Open is the check.
+func logSeq(path string, key ed25519.PrivateKey) uint64 {
+	f, err := os.Open(path) //nolint:gosec // G304: the operator's log path.
+	if err != nil {
+		return 0
+	}
+	defer f.Close() //nolint:errcheck // read-only file
+	h, err := actionlog.Verify(f, ed25519.PublicKey(key[ed25519.SeedSize:]), actionlog.VerifyOptions{})
+	if err != nil {
+		return 0
+	}
+	return h.Seq
+}
+
 func logProposals(path string, key ed25519.PrivateKey, s plan.Signed, at time.Time) (err error) {
 	l, err := actionlog.Open(path, key)
 	if err != nil {
@@ -184,4 +229,13 @@ func loadPeople(path string) (*approval.People, error) {
 		return nil, err
 	}
 	return p, nil
+}
+
+// sameZip is a guard: OpenInput already checks the stored bytes against the
+// hash, so a difference means the store or Analyse broke its contract.
+func sameZip(analysed, named string) error {
+	if analysed != named {
+		return errors.New("the analysed zip is not the zip that -zip-sha256 names")
+	}
+	return nil
 }
