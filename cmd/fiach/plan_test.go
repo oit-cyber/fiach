@@ -450,3 +450,41 @@ func TestPlan_HeldLockRefusesAndWritesNothing(t *testing.T) {
 		t.Fatal("the lock file changed")
 	}
 }
+
+// publishPlan must never replace a plan that appeared after the start check.
+// The proposals are already logged by then, so the error must say so.
+func TestPublishPlan_NeverReplacesExistingOut(t *testing.T) {
+	e := newPlanEnv(t)
+	if err := os.WriteFile(e.out, []byte("kept"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logKey, err := actionlog.LoadKey(e.logKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	people, err := loadPeople(e.people)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A real plan from an earlier run, so Read gives a valid Signed.
+	other := e
+	other.out = filepath.Join(e.dir, "other.json")
+	if code, _, stderr := runCLI(other.args()); code != exitAttention {
+		t.Fatalf("plan: exit %d, %s", code, stderr)
+	}
+	raw := readFile(t, other.out)
+	signed, err := plan.Read(raw, people)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = publishPlan(e.out, raw, e.actionLog, logKey, signed, signed.Body.CreatedAt)
+	if err == nil || !strings.Contains(err.Error(), "proposals are logged but the plan is not published") {
+		t.Fatalf("err = %v", err)
+	}
+	if string(readFile(t, e.out)) != "kept" {
+		t.Fatal("the plan was replaced")
+	}
+	if _, statErr := os.Lstat(e.out + ".tmp"); statErr == nil {
+		t.Fatal("the tmp file remains")
+	}
+}

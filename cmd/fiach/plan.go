@@ -173,7 +173,7 @@ func runPlan(args []string, stdout, stderr io.Writer, now func() time.Time) (int
 }
 
 // publishPlan writes the plan to out+".tmp", logs the proposals, and only
-// then renames the file to out. A plan file therefore exists only when the
+// then links the file to out (a link never replaces). A plan file therefore exists only when the
 // log names it. On a log failure the tmp file is removed and the error says
 // how many proposals reached the log.
 func publishPlan(out string, raw []byte, logPath string, key ed25519.PrivateKey, s plan.Signed, at time.Time) (err error) {
@@ -200,8 +200,13 @@ func publishPlan(out string, raw []byte, logPath string, key ed25519.PrivateKey,
 			fmt.Errorf("proposals not fully logged (%s); no plan written: %w", count, err),
 			beforeErr, afterErr, os.Remove(tmp))
 	}
-	if err := os.Rename(tmp, out); err != nil {
-		return errors.Join(fmt.Errorf("publish plan: %w", err), os.Remove(tmp))
+	// Link fails when out exists, so a plan is never replaced. Rename would
+	// replace it without notice.
+	if err := os.Link(tmp, out); err != nil {
+		return errors.Join(fmt.Errorf("proposals are logged but the plan is not published: %q was not written (%w); the request IDs in the log have no plan file; the tmp file is removed", out, err), os.Remove(tmp))
+	}
+	if err := os.Remove(tmp); err != nil {
+		return fmt.Errorf("plan is published at %q but removing the tmp file failed: %w", out, err)
 	}
 	d, err := os.Open(filepath.Dir(out)) //nolint:gosec // G304: the directory of the operator's -out.
 	if err != nil {
