@@ -3,6 +3,7 @@ package graph
 import (
 	"errors"
 	"fmt"
+	"sync/atomic"
 
 	"github.com/dd0wney/graphdb/pkg/encryption"
 	"github.com/dd0wney/graphdb/pkg/storage"
@@ -21,6 +22,10 @@ type Store struct {
 	// AFFECTED_BY edges included) and before the CVE stamps. It is nil in
 	// production. afterStamps is the same, after the stamps and before Meta.
 	afterData, afterStamps func() error
+
+	// loadGen counts the Loads that began. A View records it and refuses to
+	// answer once it moved (see ErrStaleView).
+	loadGen atomic.Uint64
 }
 
 // Open opens the encrypted store in dir, creating it if absent. The tenant is

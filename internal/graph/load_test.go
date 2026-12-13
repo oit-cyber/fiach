@@ -1789,18 +1789,62 @@ func TestView_IsOneSnapshot(t *testing.T) {
 	if out, err := before.VisibleOutgoing(ws.ID, EdgeFlowsTo); err != nil || len(out) != 0 {
 		t.Fatalf("control: an open collection shows %d edges (err %v)", len(out), err)
 	}
-	// The collection completes after the view was taken.
+	// The collection completes after the view was taken. The old view must
+	// not answer: it would show the data of a load that is now gone.
 	e.s.afterData = nil
 	e.load(ref)
-	if out, err := before.VisibleOutgoing(ws.ID, EdgeFlowsTo); err != nil || len(out) != 0 {
-		t.Errorf("the old view shows %d edges (err %v), want the snapshot of its own time", len(out), err)
+	if _, err := before.VisibleOutgoing(ws.ID, EdgeFlowsTo); !errors.Is(err, ErrStaleView) {
+		t.Errorf("the old view walk error = %v, want ErrStaleView", err)
 	}
-	if cov, err := before.CoverageOf(ws.ID); err != nil || cov.Collected {
-		t.Errorf("the old view coverage = %+v (err %v), want not collected", cov, err)
+	if _, err := before.CoverageOf(ws.ID); !errors.Is(err, ErrStaleView) {
+		t.Errorf("the old view coverage error = %v, want ErrStaleView", err)
 	}
 	// Positive control: a new view sees the complete collection.
 	if out, err := e.view().VisibleOutgoing(ws.ID, EdgeFlowsTo); err != nil || len(out) != 1 {
 		t.Errorf("control: the new view shows %d edges (err %v), want 1", len(out), err)
+	}
+}
+
+// A View taken before a load must not answer after it. After a load that
+// drops the inventory firmware row, the old View read the firmware as
+// "checked, no CVE" because its stamp kept the old basis.
+func TestView_StaleAfterALoad(t *testing.T) {
+	e := newLoadEnv(t, invWS, invPLC)
+	b1, _, _ := bundleAt(t, commitOne, recPLC)
+	in := e.input()
+	in.Bundle = b1
+	if _, err := e.s.Load(in); err != nil {
+		t.Fatal(err)
+	}
+	firmware := e.node(LabelSoftware, "inventory", "Example Controls", "exampleplc", "2.1.0")
+	ws := e.node(LabelHost, "WS-ENG-1")
+	v0 := e.view()
+	if r, err := v0.CVEResultOf(firmware.ID); err != nil || !r.Checked || !slices.Equal(cveIDs(r), []string{"CVE-2099-0200"}) {
+		t.Fatalf("control: v0 firmware = %+v (err %v), want CVE-2099-0200", r, err)
+	}
+	// The inventory loses the firmware row, and a new bundle comes in.
+	e.setInventory(invWS)
+	b2, _, _ := bundleAt(t, commitTwo, recEditor)
+	in = e.input()
+	in.Bundle = b2
+	if _, err := e.s.Load(in); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := v0.CVEResultOf(firmware.ID); !errors.Is(err, ErrStaleView) || r.Checked {
+		t.Errorf("v0 CVEResultOf = %+v (err %v), want ErrStaleView", r, err)
+	}
+	if _, err := v0.VisibleOutgoing(ws.ID, EdgeFlowsTo); !errors.Is(err, ErrStaleView) {
+		t.Errorf("v0 VisibleOutgoing error = %v, want ErrStaleView", err)
+	}
+	if _, err := v0.VisibleIncoming(ws.ID, EdgeLoggedOn); !errors.Is(err, ErrStaleView) {
+		t.Errorf("v0 VisibleIncoming error = %v, want ErrStaleView", err)
+	}
+	if _, err := v0.CoverageOf(ws.ID); !errors.Is(err, ErrStaleView) {
+		t.Errorf("v0 CoverageOf error = %v, want ErrStaleView", err)
+	}
+	// Positive control: a fresh View answers, and the firmware is not checked.
+	if r, err := e.view().CVEResultOf(firmware.ID); err != nil || r.Checked {
+		t.Errorf("control: fresh View firmware = %+v (err %v), want not checked", r, err)
 	}
 }
 

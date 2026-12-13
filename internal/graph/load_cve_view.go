@@ -42,6 +42,9 @@ type CVEResult struct {
 // basis wrote it, or a load stopped before it wrote Meta. Stale edges stay
 // in the store and are never read.
 func (v *View) CVEResultOf(software uint64) (CVEResult, error) {
+	if err := v.fresh(); err != nil {
+		return CVEResult{}, err
+	}
 	meta := v.meta
 	if meta == nil {
 		return CVEResult{}, nil

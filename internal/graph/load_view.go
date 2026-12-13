@@ -41,14 +41,21 @@ func (s *Store) completeCollections() (map[string]bool, error) {
 	return keys, err
 }
 
+// ErrStaleView means a Load began after the View was taken. A View answers
+// no question after that: the Collections, the Meta node and the stamps that
+// it reads no longer belong together.
+var ErrStaleView = errors.New("graph: the View is stale: a Load began after it was taken")
+
 // View is the reading side of a Store. It holds the complete Collection set
 // and the Meta node as they were when View returned, so a walk of many nodes
-// reads them once and not once for each call. It is a snapshot: a Load after
-// View is not seen, and a caller that loads takes a new View. Every method
-// reads under the tenant of the Store. Task 11 reads the graph only through
-// a View, never through the raw edges.
+// reads them once and not once for each call. It is valid until the next
+// Load begins: after that, every method returns ErrStaleView, and a caller
+// takes a new View. Every method reads under the tenant of the Store. Task 11
+// reads the graph only through a View, never through the raw edges.
 type View struct {
 	s *Store
+	// gen is the load generation of the Store when the View was made.
+	gen uint64
 	// complete holds the complete Collection nodes by node ID, and done their
 	// keys.
 	complete map[uint64]*storage.Node
@@ -59,6 +66,9 @@ type View struct {
 
 // View reads the complete Collection set and the CVE Meta node once.
 func (s *Store) View() (*View, error) {
+	// The generation is read before the data, so a Load that begins during
+	// the reads makes the View stale and not silently mixed.
+	gen := s.loadGen.Load()
 	byID, keys, err := s.completeCollectionNodes()
 	if err != nil {
 		return nil, err
@@ -67,13 +77,21 @@ func (s *Store) View() (*View, error) {
 	if err != nil {
 		return nil, errors.New("graph: read the Meta node")
 	}
-	v := &View{s: s, complete: byID, done: keys}
+	v := &View{s: s, gen: gen, complete: byID, done: keys}
 	for _, m := range metas {
 		if key, err := m.Properties[keyProperty].AsString(); err == nil && key == Key(LabelMeta, "cve") {
 			v.meta = m
 		}
 	}
 	return v, nil
+}
+
+// fresh returns ErrStaleView when a Load began after the View was made.
+func (v *View) fresh() error {
+	if v.s.loadGen.Load() != v.gen {
+		return ErrStaleView
+	}
+	return nil
 }
 
 // visibleView returns the view of a raw edge that a query may use: the edge
@@ -144,6 +162,9 @@ func (v *View) visibleEdges(edgeType string) ([]*storage.Edge, error) {
 // label scan to find them: walk from a known node with this method or with
 // VisibleIncoming.
 func (v *View) VisibleOutgoing(from uint64, types ...string) ([]*storage.Edge, error) {
+	if err := v.fresh(); err != nil {
+		return nil, err
+	}
 	raw, err := v.s.gs.GetOutgoingEdgesForTenant(from, v.s.tenant)
 	if err != nil {
 		return nil, errors.New("graph: read edges")
@@ -156,6 +177,9 @@ func (v *View) VisibleOutgoing(from uint64, types ...string) ([]*storage.Edge, e
 // goes from an Account to a Host, so a walk from a Host to its Accounts uses
 // this method. Never list nodes by label scan: see VisibleOutgoing.
 func (v *View) VisibleIncoming(to uint64, types ...string) ([]*storage.Edge, error) {
+	if err := v.fresh(); err != nil {
+		return nil, err
+	}
 	raw, err := v.s.gs.GetIncomingEdgesForTenant(to, v.s.tenant)
 	if err != nil {
 		return nil, errors.New("graph: read edges")
@@ -217,6 +241,9 @@ type HostCoverageView struct {
 // reopened it. Task 11 reads host coverage and findings only through this
 // function.
 func (v *View) CoverageOf(host uint64) (HostCoverageView, error) {
+	if err := v.fresh(); err != nil {
+		return HostCoverageView{}, err
+	}
 	hostNode, err := v.s.gs.GetNodeForTenant(host, v.s.tenant)
 	if err != nil {
 		return HostCoverageView{}, errors.New("graph: read a Host node")
