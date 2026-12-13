@@ -1,6 +1,11 @@
 // Package envelope is the signed JSON container for a plan file and an
-// approval token. One encoding is valid, so a reader can reject anything
+// approval token. Open accepts one frame encoding only, and rejects anything
 // else byte for byte, as the action log does.
+//
+// Open checks the frame only. It returns the body bytes as signed. A body
+// with other spacing or member order that a key holder signed still opens.
+// Each caller must decode the body strictly into its typed struct and
+// require that a deterministic re-marshal equals the body bytes.
 //
 // Wire form: {"body":<body>,"key_id":"<hex>","sig":"<base64>"} and one
 // newline. The signature covers the domain prefix and the body bytes. The
@@ -53,13 +58,18 @@ func Seal(domain string, key ed25519.PrivateKey, body any) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("envelope: encode body: %w", err)
 	}
+	if len(key) != ed25519.PrivateKeySize {
+		return nil, errors.New("envelope: private key has the wrong length")
+	}
 	pub := ed25519.PublicKey(key[ed25519.SeedSize:])
 	sig := ed25519.Sign(key, signed(domain, b))
 	return encode(b, KeyID(pub), sig), nil
 }
 
 // Open checks the form, the key and the signature, and returns the body
-// bytes and the key ID. It never repairs: any difference from the one
+// bytes as signed and the key ID. It does not check the body form: the
+// caller must decode it strictly and compare a deterministic re-marshal.
+// It never repairs: any difference from the one
 // encoding is ErrMalformed. Errors name a rule and never carry input bytes.
 func Open(domain string, raw []byte, maxBytes int, keyOf func(keyID string) (ed25519.PublicKey, bool)) ([]byte, string, error) {
 	if len(raw) > maxBytes {
@@ -85,9 +95,13 @@ func Open(domain string, raw []byte, maxBytes int, keyOf func(keyID string) (ed2
 	if !bytes.Equal(raw, encode(w.Body, w.KeyID, sig)) {
 		return nil, "", fmt.Errorf("%w: not in canonical form", ErrMalformed)
 	}
+	if keyOf == nil {
+		return nil, "", fmt.Errorf("%w: no key lookup", ErrUnknownKey)
+	}
 	pub, ok := keyOf(w.KeyID)
+	// The key must hash to the claimed ID, so a lookup cannot swap in a key.
 	if !ok || len(pub) != ed25519.PublicKeySize || KeyID(pub) != w.KeyID {
-		return nil, "", fmt.Errorf("%w: key_id", ErrUnknownKey)
+		return nil, "", fmt.Errorf("%w: no key for this key_id", ErrUnknownKey)
 	}
 	if !ed25519.Verify(pub, signed(domain, w.Body), sig) {
 		return nil, "", fmt.Errorf("%w: signature does not match", ErrBadSignature)

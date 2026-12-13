@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json/v2"
 	"errors"
 	"strings"
 	"testing"
@@ -70,7 +71,7 @@ func TestHash_UsesDomain(t *testing.T) {
 	}
 }
 
-func seal2(t *testing.T, priv ed25519.PrivateKey) []byte {
+func sealApproval(t *testing.T, priv ed25519.PrivateKey) []byte {
 	t.Helper()
 	raw, err := Seal("fiach/approval/v1/", priv, testBody{Name: "a", N: 1})
 	if err != nil {
@@ -99,7 +100,7 @@ func TestOpen_Rejects(t *testing.T) {
 		{"spaces", []byte(`{"body": {"name":"a","n":1},"key_id":"` + id + `","sig":"` + sig + `"}` + "\n"), 1 << 16, ErrMalformed},
 		{"unknown key", []byte(`{"body":{"name":"a","n":1},"key_id":"` + strings.Repeat("0", 64) + `","sig":"` + sig + `"}` + "\n"), 1 << 16, ErrUnknownKey},
 		{"body byte changed", []byte(strings.Replace(string(good), `"n":1`, `"n":2`, 1)), 1 << 16, ErrBadSignature},
-		{"other domain", seal2(t, priv), 1 << 16, ErrBadSignature},
+		{"other domain", sealApproval(t, priv), 1 << 16, ErrBadSignature},
 		{"short sig", []byte(`{"body":{"name":"a","n":1},"key_id":"` + id + `","sig":"` + base64.StdEncoding.EncodeToString([]byte("short")) + `"}` + "\n"), 1 << 16, ErrMalformed},
 		{"key id not hex", []byte(`{"body":{"name":"a","n":1},"key_id":"` + strings.Repeat("g", 64) + `","sig":"` + sig + `"}` + "\n"), 1 << 16, ErrMalformed},
 		{"key id uppercase", []byte(`{"body":{"name":"a","n":1},"key_id":"` + strings.ToUpper(id) + `","sig":"` + sig + `"}` + "\n"), 1 << 16, ErrMalformed},
@@ -148,24 +149,81 @@ func TestOpen_ErrorsDoNotCopyInput(t *testing.T) {
 	}
 }
 
+func TestOpen_KeyBinding(t *testing.T) {
+	pub, priv := newKey(t)
+	other, _ := newKey(t)
+	good := seal(t, priv, testBody{Name: "a", N: 1})
+	cases := map[string]func(string) (ed25519.PublicKey, bool){
+		"wrong length": func(string) (ed25519.PublicKey, bool) { return pub[:31], true },
+		"other key":    func(string) (ed25519.PublicKey, bool) { return other, true },
+		"nil keyOf":    nil,
+	}
+	if _, _, err := Open(testDomain, good, 1<<16, keyring(pub)); err != nil {
+		t.Fatalf("control did not open: %v", err)
+	}
+	for name, keys := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, _, err := Open(testDomain, good, 1<<16, keys)
+			if !errors.Is(err, ErrUnknownKey) {
+				t.Fatalf("err = %v, want ErrUnknownKey", err)
+			}
+		})
+	}
+}
+
+func TestSeal_BadKeyLengthIsAnError(t *testing.T) {
+	if _, err := Seal(testDomain, ed25519.PrivateKey("short"), testBody{}); err == nil {
+		t.Fatal("want an error for a short private key")
+	}
+}
+
+// Open checks the frame only. A body with other spacing that the key holder
+// signed comes back as signed; the caller checks the body form.
+func TestOpen_ReturnsSignedBodyBytes(t *testing.T) {
+	pub, priv := newKey(t)
+	raw := signRaw(priv, []byte(`{"name": "a",  "n":1}`))
+	body, _, err := Open(testDomain, raw, 1<<16, keyring(pub))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"name": "a",  "n":1}`; string(body) != want {
+		t.Fatalf("body = %q, want %q", body, want)
+	}
+}
+
+// signRaw frames body bytes as they are, without the deterministic encoder.
+func signRaw(priv ed25519.PrivateKey, body []byte) []byte {
+	pub := ed25519.PublicKey(priv[ed25519.SeedSize:])
+	sig := ed25519.Sign(priv, append([]byte(testDomain), body...))
+	return encode(body, KeyID(pub), sig)
+}
+
 func FuzzOpen(f *testing.F) {
 	pub, priv := newKey(f)
 	f.Add(seal(f, priv, testBody{Name: "a", N: 1}))
+	f.Add(signRaw(priv, []byte(`{"name": "a",  "n":1}`)))
 	f.Add([]byte{})
 	f.Fuzz(func(t *testing.T, raw []byte) {
 		body, id, err := Open(testDomain, raw, 1<<16, keyring(pub))
 		if err != nil {
 			return
 		}
-		// An accepted input is the one canonical encoding of its parts.
-		sig := raw[bytes.LastIndex(raw, []byte(`"sig":"`))+len(`"sig":"`):]
-		sig = sig[:bytes.IndexByte(sig, '"')]
-		s, err := base64.StdEncoding.DecodeString(string(sig))
+		if id != KeyID(pub) {
+			t.Fatal("accepted key ID is not the test key")
+		}
+		// Decode the sig from the input without Open or encode.
+		var w struct {
+			Sig string `json:"sig"`
+		}
+		if err := json.Unmarshal(raw, &w); err != nil {
+			t.Fatalf("accepted input does not parse: %v", err)
+		}
+		sig, err := base64.StdEncoding.DecodeString(w.Sig)
 		if err != nil {
 			t.Fatalf("accepted input has bad sig: %v", err)
 		}
-		if !bytes.Equal(encode(body, id, s), raw) {
-			t.Fatal("accepted input does not re-encode to the same bytes")
+		if !ed25519.Verify(pub, append([]byte(testDomain), body...), sig) {
+			t.Fatal("accepted input does not verify")
 		}
 	})
 }
