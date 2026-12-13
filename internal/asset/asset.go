@@ -32,6 +32,8 @@ const (
 	maxFQDNLen        = 253
 	// maxTextLen bounds the zone, vendor, product and firmware cells.
 	maxTextLen = 256
+	// maxIPsPerRow bounds the addresses in one ips cell.
+	maxIPsPerRow = 64
 )
 
 // ErrTooLarge means the inventory is above MaxInventoryBytes or MaxRows.
@@ -241,7 +243,9 @@ func Load(r io.Reader) (*Inventory, []Rejection, error) {
 		if len(rec) < len(columnsV3) {
 			rec = append(rec, make([]string, len(columnsV3)-len(rec))...)
 		}
-		if ips, err := parseIPs(rec[7]); err == nil {
+		// The ips cell is parsed once here and the result goes to parseRow.
+		ips, ipsErr := parseIPs(rec[7])
+		if ipsErr == nil {
 			for _, ip := range ips {
 				if first, dup := ipLines[ip]; dup {
 					return nil, nil, fmt.Errorf("asset: ips appears on more than one row, lines %d and %d", first, line)
@@ -254,10 +258,14 @@ func Load(r io.Reader) (*Inventory, []Rejection, error) {
 		fqdnClaims[asciiLower(trimDot(rec[2]))]++
 		hostIDClaims[asciiLower(rec[6])]++
 		a, err := parseRow(rec)
+		if ipsErr != nil {
+			err = ipsErr
+		}
 		if err != nil {
 			rejected = append(rejected, Rejection{Line: line, Err: err})
 			continue
 		}
+		a.IPs = ips
 		candidates = append(candidates, candidate{line: line, asset: a})
 	}
 
@@ -361,16 +369,22 @@ func parseIPs(cell string) ([]netip.Addr, error) {
 	if cell == "" {
 		return nil, nil
 	}
+	// Counting the spaces first bounds the work before any address is parsed.
+	if strings.Count(cell, " ")+1 > maxIPsPerRow {
+		return nil, fmt.Errorf("asset: ips has more than %d addresses", maxIPsPerRow)
+	}
 	var ips []netip.Addr
+	seen := make(map[netip.Addr]struct{}, maxIPsPerRow)
 	for field := range strings.SplitSeq(cell, " ") {
 		ip, err := netip.ParseAddr(field)
 		if err != nil || ip.Zone() != "" {
 			return nil, errors.New("asset: ips invalid")
 		}
 		ip = ip.Unmap()
-		if slices.Contains(ips, ip) {
+		if _, dup := seen[ip]; dup {
 			return nil, errors.New("asset: ips repeats an address")
 		}
+		seen[ip] = struct{}{}
 		ips = append(ips, ip)
 	}
 	return ips, nil
@@ -390,10 +404,6 @@ func parseRow(rec []string) (Asset, error) {
 	if !validFQDN(fqdn) {
 		return Asset{}, errors.New("asset: fqdn invalid")
 	}
-	ips, err := parseIPs(rec[7])
-	if err != nil {
-		return Asset{}, err
-	}
 	zone, vendor, product, firmware := rec[8], rec[9], rec[10], rec[11]
 	textCells := []struct{ column, value string }{{"zone", zone}, {"vendor", vendor}, {"product", product}, {"firmware", firmware}}
 	for _, cell := range textCells {
@@ -403,7 +413,7 @@ func parseRow(rec []string) (Asset, error) {
 	}
 	a := Asset{
 		ID: id, ClientID: client, FQDN: fqdn, HostID: hostID, Known: true,
-		IPs: ips, Zone: zone, Vendor: vendor, Product: product, Firmware: firmware,
+		Zone: zone, Vendor: vendor, Product: product, Firmware: firmware,
 	}
 
 	// Exact tokens only. A near miss ("it", " IT") is a typo, and a typo
@@ -416,6 +426,7 @@ func parseRow(rec []string) (Asset, error) {
 	default:
 		return Asset{}, errors.New("asset: zone_class not IT or OT")
 	}
+	var err error
 	if a.Critical, err = yesNo(critical, "critical"); err != nil {
 		return Asset{}, err
 	}

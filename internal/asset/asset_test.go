@@ -653,6 +653,10 @@ func FuzzLoad(f *testing.F) {
 	f.Add(v2)
 	f.Add(v3)
 	f.Add([]byte(headerV3 + "PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3 10.1.2.3,z,,,\n"))
+	f.Add([]byte(headerV3 + "PLC-01,,plc-01.plant.example,OT,yes,yes,," + ipsCell(maxIPsPerRow+1) + ",z,,,\n"))
+	f.Add([]byte(headerV3 +
+		"PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z,,,\n" +
+		"PLC-02,,plc-02.plant.example,OT,no,yes,,10.1.2.3,z,,,\n"))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		inv, _, err := Load(bytes.NewReader(data))
 		if err != nil {
@@ -672,4 +676,32 @@ func FuzzLoad(f *testing.F) {
 			}
 		}
 	})
+}
+
+// ipsCell returns n distinct addresses joined by single spaces.
+func ipsCell(n int) string {
+	parts := make([]string, n)
+	for i := range parts {
+		parts[i] = fmt.Sprintf("10.0.%d.%d", i/250, i%250+1)
+	}
+	return strings.Join(parts, " ")
+}
+
+// A cell holds at most maxIPsPerRow addresses, so one row cannot make the
+// repeat check run for a very long time.
+func TestLoad_IPsPerRowLimit(t *testing.T) {
+	row := func(cell string) string {
+		return headerV3 + "PLC-01,,plc-01.plant.example,OT,yes,yes,," + cell + ",z-ot-1,,,\n"
+	}
+	inv, rej := load(t, row(ipsCell(maxIPsPerRow)))
+	if len(rej) != 0 || len(inv.ByID("PLC-01").IPs) != maxIPsPerRow {
+		t.Fatalf("%d addresses: rejections = %+v, want accepted", maxIPsPerRow, rej)
+	}
+	inv, rej = load(t, row(ipsCell(maxIPsPerRow+1)))
+	if len(rej) != 1 || rej[0].Line != 2 || !strings.Contains(rej[0].Err.Error(), "ips") {
+		t.Fatalf("%d addresses: rejections = %+v, want line 2, column ips", maxIPsPerRow+1, rej)
+	}
+	if inv.ByID("PLC-01").Known {
+		t.Error("a rejected row still produced a known asset")
+	}
 }
