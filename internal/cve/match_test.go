@@ -155,7 +155,6 @@ func TestMatch_UncomparableVersionIsPossible(t *testing.T) {
 		{"prerelease custom", good, "1.2.3-beta"},
 		{"free text", good, "2019 R2"},
 		{"empty version", good, ""},
-		{"placeholder zero", affectedRange("semver", "0", "1.4.0", ""), "1.3.0"},
 		{"placeholder star", affectedRange("semver", "*", "1.4.0", ""), "1.3.0"},
 		{"placeholder n/a", affectedRange("semver", "n/a", "1.4.0", ""), "1.3.0"},
 		{"unknown versionType", affectedRange("git", "1.2.0", "1.4.0", ""), "1.3.0"},
@@ -170,6 +169,67 @@ func TestMatch_UncomparableVersionIsPossible(t *testing.T) {
 	// Positive control: a clean version in the same range is affected.
 	if m, _ := MatchRecord(rec(good), prod("1.3.0"), nil); m.Status != "affected" {
 		t.Fatalf("control: %+v", m)
+	}
+}
+
+func TestMatch_StartZeroMeansLowest(t *testing.T) {
+	r := rec(affectedRange("semver", "0", "1.4.0", ""))
+	if m, ok := MatchRecord(r, prod("1.3.9"), nil); !ok || m.Status != "affected" {
+		t.Fatalf("1.3.9: %+v %v", m, ok)
+	}
+	if m, ok := MatchRecord(r, prod("1.4.0"), nil); ok {
+		t.Fatalf("1.4.0 matched: %+v", m)
+	}
+}
+
+func TestMatch_UnclearChangeStatusNeverClears(t *testing.T) {
+	for _, st := range []string{"unknown", "invented", ""} {
+		r := rec(affectedRange("semver", "1.0.0", "2.0.0", "", Change{At: "1.5.0", Status: st}))
+		m, ok := MatchRecord(r, prod("1.6.0"), nil)
+		if !ok || m.Status != "possible" {
+			t.Errorf("status %q: %+v %v", st, m, ok)
+		}
+	}
+	// Positive control: "unaffected" does clear.
+	r := rec(affectedRange("semver", "1.0.0", "2.0.0", "", Change{At: "1.5.0", Status: "unaffected"}))
+	if _, ok := MatchRecord(r, prod("1.6.0"), nil); ok {
+		t.Fatal("unaffected change did not clear")
+	}
+}
+
+func TestMatch_ChangesSortedByVersion(t *testing.T) {
+	// Listed out of order: 1.6.0 affected comes first, 1.3.5 unaffected last.
+	r := rec(affectedRange("semver", "1.2.0", "1.8.0", "",
+		Change{At: "1.6.0", Status: "affected"},
+		Change{At: "1.3.5", Status: "unaffected"}))
+	cases := map[string]bool{"1.3.4": true, "1.4.0": false, "1.6.0": true}
+	for v, want := range cases {
+		if _, ok := MatchRecord(r, prod(v), nil); ok != want {
+			t.Errorf("v=%s ok=%v want %v", v, ok, want)
+		}
+	}
+	bad := rec(affectedRange("semver", "1.2.0", "1.8.0", "", Change{At: "R2", Status: "unaffected"}))
+	if m, ok := MatchRecord(bad, prod("1.3.0"), nil); !ok || m.Status != "possible" {
+		t.Fatalf("uncomparable At: %+v %v", m, ok)
+	}
+}
+
+func TestMatch_UnaffectedRangeBeatsDefault(t *testing.T) {
+	a := Affected{Source: "cna", Vendor: "Example Controls", Product: "exampleplc", DefaultStatus: "affected",
+		Versions: []Version{{Version: "2.0", Status: "unaffected", LessThan: "3.0", VersionType: "semver"}}}
+	if m, ok := MatchRecord(rec(a), prod("2.5"), nil); ok {
+		t.Fatalf("2.5 matched: %+v", m)
+	}
+	if m, ok := MatchRecord(rec(a), prod("3.1"), nil); !ok || m.Status != "affected" {
+		t.Fatalf("3.1: %+v %v", m, ok)
+	}
+}
+
+func TestMatch_ClearedByChangeBeatsDefault(t *testing.T) {
+	a := affectedRange("semver", "1.0.0", "2.0.0", "", Change{At: "1.5.0", Status: "unaffected"})
+	a.DefaultStatus = "affected"
+	if m, ok := MatchRecord(rec(a), prod("1.6.0"), nil); ok {
+		t.Fatalf("matched: %+v", m)
 	}
 }
 
@@ -201,6 +261,28 @@ func TestMatch_AffectedBeatsPossibleAndFixedIn(t *testing.T) {
 	m2, _ := MatchRecord(rec(aff, poss), prod("2019 R2"), nil)
 	if m2.Status != "possible" {
 		t.Fatalf("got %+v", m2)
+	}
+}
+
+func TestMatch_FixedInKeepsOnlyUpgrades(t *testing.T) {
+	a := Affected{Source: "cna", Vendor: "Example Controls", Product: "exampleplc", Versions: []Version{
+		{Version: "1.0", Status: "affected", LessThan: "1.2", VersionType: "semver"},
+		{Version: "2.0", Status: "affected", LessThan: "2.5", VersionType: "semver"},
+	}}
+	m, ok := MatchRecord(rec(a), prod("2.3"), nil)
+	if !ok || !slices.Equal(m.FixedIn, []string{"2.5"}) {
+		t.Fatalf("got %+v %v", m, ok)
+	}
+	// An uncomparable bound stays and sorts last.
+	a.Versions = append(a.Versions, Version{Version: "2.0", Status: "affected", LessThan: "R3 fix", VersionType: "custom"})
+	m, _ = MatchRecord(rec(a), prod("2.3"), nil)
+	if !slices.Equal(m.FixedIn, []string{"2.5", "R3 fix"}) {
+		t.Fatalf("got %q", m.FixedIn)
+	}
+	// An uncomparable installed version keeps every bound.
+	m, _ = MatchRecord(rec(a), prod("2019 R2"), nil)
+	if !slices.Equal(m.FixedIn, []string{"1.2", "2.5", "R3 fix"}) {
+		t.Fatalf("got %q", m.FixedIn)
 	}
 }
 

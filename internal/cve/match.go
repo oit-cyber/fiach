@@ -164,89 +164,87 @@ func MatchRecord(rec Record, p Product, a *Aliases) (Match, bool) {
 		return Match{}, false
 	}
 	slices.SortFunc(fixed, versionOrder)
-	best.FixedIn = slices.Compact(fixed)
+	best.FixedIn = upgradesOnly(slices.Compact(fixed), p.Version)
 	return best, true
 }
+
+// rangeResult is the outcome of one range or exact version for one product.
+type rangeResult int
+
+const (
+	// rangeNone: the range does not cover the version.
+	rangeNone rangeResult = iota
+	// rangeCleared: a range covers the version and a change point inside it
+	// says "unaffected". The default status must not apply, but another range
+	// can still say affected.
+	rangeCleared
+	rangePossible
+	rangeAffected
+	// rangeUnaffected: a listed unaffected range or version holds the
+	// version. It removes the whole entry.
+	rangeUnaffected
+)
 
 // decideEntry returns "affected", "possible" or "" for one entry, and the fix
 // bounds that the entry names. A bound of a not-listed entry is dropped.
 func decideEntry(e Affected, version string) (string, []string) {
-	var (
-		affected, possible bool
-		bounds             []string
-	)
+	best := rangeNone
+	var bounds []string
 	for _, v := range e.Versions {
+		var r rangeResult
 		if v.LessThan == "" && v.LessThanOrEqual == "" {
-			switch decideExact(v, version) {
-			case exactAffected:
-				affected = true
-			case exactPossible:
-				possible = true
-			case exactUnaffected:
-				return "", nil
-			}
-			continue
+			r = decideExact(v, version)
+		} else {
+			var b []string
+			r, b = decideRange(v, version)
+			bounds = append(bounds, b...)
 		}
-		if v.Status != "affected" {
-			continue
+		if r == rangeUnaffected {
+			return "", nil
 		}
-		st, b := decideRange(v, version)
-		bounds = append(bounds, b...)
-		switch st {
-		case StatusAffected:
-			affected = true
-		case StatusPossible:
-			possible = true
-		}
+		best = max(best, r)
 	}
 	switch {
-	case affected:
+	case best == rangeAffected:
 		return StatusAffected, bounds
-	case possible:
+	case best == rangePossible:
 		return StatusPossible, bounds
-	case e.DefaultStatus == "affected":
+	case best == rangeNone && e.DefaultStatus == "affected":
+		// The default covers only a version that no listed range or
+		// version covers.
 		return StatusAffected, bounds
 	}
 	return "", nil
 }
 
-type exactResult int
-
-const (
-	exactNone exactResult = iota
-	exactAffected
-	exactPossible
-	exactUnaffected
-)
-
 func knownVersionType(t string) bool { return t == "" || t == "semver" || t == "custom" }
 
-func decideExact(v Version, version string) exactResult {
+func decideExact(v Version, version string) rangeResult {
 	if v.Status != "affected" && v.Status != "unaffected" {
-		return exactNone
+		return rangeNone
 	}
 	c, ok := compareVersion(version, v.Version)
 	if !ok || isPlaceholder(v.Version) || !knownVersionType(v.VersionType) {
 		// A string compare is no proof: the declared and the collected
 		// text can differ and still name one build.
 		if v.Status == "affected" {
-			return exactPossible
+			return rangePossible
 		}
-		return exactNone
+		return rangeNone
 	}
 	switch {
 	case c != 0:
-		return exactNone
+		return rangeNone
 	case v.Status == "affected":
-		return exactAffected
+		return rangeAffected
 	}
-	return exactUnaffected
+	return rangeUnaffected
 }
 
 // decideRange handles one range and returns its fix bounds. The bounds are
 // listed for every range, so a branch that the product does not use still
 // shows the fix of another branch.
-func decideRange(v Version, version string) (string, []string) {
+func decideRange(v Version, version string) (rangeResult, []string) {
 	var bounds []string
 	add := func(s string) {
 		if s != "" && !isPlaceholder(s) {
@@ -260,44 +258,64 @@ func decideRange(v Version, version string) (string, []string) {
 		}
 	}
 
-	if !knownVersionType(v.VersionType) || isPlaceholder(v.Version) {
-		return StatusPossible, bounds
+	// A start of "0" means the lowest version. "*" and "n/a" say nothing.
+	lowest := strings.TrimSpace(v.Version) == "0"
+	if !knownVersionType(v.VersionType) || (isPlaceholder(v.Version) && !lowest) {
+		return rangePossible, bounds
 	}
 	if _, ok := parseVersion(version); !ok {
-		return StatusPossible, bounds
+		return rangePossible, bounds
 	}
 	if _, ok := parseVersion(v.Version); !ok {
-		return StatusPossible, bounds
+		return rangePossible, bounds
 	}
 	upper, strict := v.LessThan, true
 	if upper == "" {
 		upper, strict = v.LessThanOrEqual, false
 	}
 	if _, ok := parseVersion(upper); !ok {
-		return StatusPossible, bounds
+		return rangePossible, bounds
 	}
 	if c, _ := compareVersion(version, v.Version); c < 0 {
-		return "", bounds
+		return rangeNone, bounds
 	}
 	c, _ := compareVersion(version, upper)
 	if c > 0 || (c == 0 && strict) {
-		return "", bounds
+		return rangeNone, bounds
 	}
 
-	status := "affected"
-	for _, ch := range v.Changes {
-		at, ok := compareVersion(ch.At, version)
-		if !ok {
-			return StatusPossible, bounds
+	switch v.Status {
+	case "affected":
+	case "unaffected":
+		return rangeUnaffected, nil
+	default:
+		// The range holds the version and its status is unclear.
+		return rangePossible, bounds
+	}
+
+	// Changes apply in version order, not list order. The last change at or
+	// below the version wins.
+	changes := slices.Clone(v.Changes)
+	for _, ch := range changes {
+		if _, ok := parseVersion(ch.At); !ok {
+			return rangePossible, bounds
 		}
-		if at <= 0 {
+	}
+	slices.SortStableFunc(changes, func(a, b Change) int { return versionOrder(a.At, b.At) })
+	status := "affected"
+	for _, ch := range changes {
+		if at, _ := compareVersion(ch.At, version); at <= 0 {
 			status = ch.Status
 		}
 	}
-	if status == "affected" {
-		return StatusAffected, bounds
+	switch status {
+	case "affected":
+		return rangeAffected, bounds
+	case "unaffected":
+		return rangeCleared, bounds
 	}
-	return "", bounds
+	// "unknown" or a status that this code does not know never clears a match.
+	return rangePossible, bounds
 }
 
 // cpeMatch reports whether any collected CPE and any entry CPE name the same
@@ -357,4 +375,17 @@ func splitCPE(s string) []string {
 		}
 	}
 	return append(out, s[start:])
+}
+
+// upgradesOnly keeps the bounds that are above the installed version, so that
+// a fix of an older branch never reads as a downgrade. A bound that cannot be
+// compared stays. If the installed version cannot be compared, all stay.
+func upgradesOnly(bounds []string, installed string) []string {
+	if _, ok := parseVersion(installed); !ok {
+		return bounds
+	}
+	return slices.DeleteFunc(bounds, func(b string) bool {
+		c, ok := compareVersion(b, installed)
+		return ok && c <= 0
+	})
 }
