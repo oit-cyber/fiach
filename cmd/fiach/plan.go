@@ -257,7 +257,7 @@ func publishPlan(out string, raw []byte, logPath string, key ed25519.PrivateKey,
 func logHead(path string, key ed25519.PrivateKey, customerID string) (_ actionlog.Head, err error) {
 	f, err := os.Open(path) //nolint:gosec // G304: the operator's log path.
 	if errors.Is(err, os.ErrNotExist) {
-		return actionlog.Head{}, fmt.Errorf("the action log %q does not exist: run fiach log init first", path)
+		return actionlog.Head{}, fmt.Errorf("the action log %q does not exist: copy the customer's existing log into the case folder; run fiach log init only for a new customer, because a new log starts a new head chain", path)
 	}
 	if err != nil {
 		return actionlog.Head{}, fmt.Errorf("open action log: %w", err)

@@ -220,7 +220,8 @@ func TestLogVerify_RefusesLogWithoutInit(t *testing.T) {
 func TestPlan_RefusesMissingLog(t *testing.T) {
 	e := newBareEnv(t)
 	code, stdout, stderr := runCLI(e.args())
-	if code != exitError || !strings.Contains(stderr, "does not exist") || stdout != "" {
+	const advice = "copy the customer's existing log into the case folder; run fiach log init only for a new customer, because a new log starts a new head chain"
+	if code != exitError || !strings.Contains(stderr, "does not exist") || !strings.Contains(stderr, advice) || stdout != "" {
 		t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
 	for _, p := range []string{e.actionLog, e.actionLog + ".lock", e.out, e.out + ".tmp"} {
