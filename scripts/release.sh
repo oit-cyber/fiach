@@ -3,6 +3,8 @@
 #   release.sh                  full kit into dist/ (needs VERSION, RULES, VR_CACHE)
 #   release.sh bins OUTDIR      the three Fiach binaries only (used by release-check)
 #   release.sh collectors OUTDIR  the two collectors only (needs RULES, VR_CACHE)
+#   release.sh check-go           refuse unless the Go version equals the toolchain line of go.mod
+#   release.sh compare-kit BINDIR SUMS  refuse unless the binaries in BINDIR equal the bin/ lines of SUMS
 #   release.sh sign-key KEYFILE   refuse unless KEYFILE holds the key of internal/release/release.pub
 # The build makes no network call: GOPROXY=off, GOTOOLCHAIN=local, and the
 # collectors take their base binaries from VR_CACHE.
@@ -79,8 +81,33 @@ verify_sign_key() {
 	[ "$got" = "$want" ] || die "RELEASE_KEY is not the key in internal/release/release.pub"
 }
 
+# check_go_version: a release is built with the toolchain that go.mod names.
+# GOTOOLCHAIN=local stops go from fetching or switching to another one.
+check_go_version() {
+	local want got
+	want="$(awk '$1 == "toolchain" { print $2 }' "$ROOT/go.mod")"
+	[ -n "$want" ] || die "go.mod has no toolchain line"
+	got="$(GOTOOLCHAIN=local go env GOVERSION)" || die "go env GOVERSION failed"
+	[ "$got" = "$want" ] || die "Go version $got differs from the toolchain line of go.mod ($want)"
+}
+
+# compare_with_kit BINDIR SUMS: each rebuilt Fiach binary must equal the
+# SHA-256 line "bin/NAME" in the SHA256SUMS of the shipped kit.
+compare_with_kit() {
+	local bindir="$1" sums="$2" name want got
+	[ -f "$sums" ] || die "no shipped kit: $sums is missing"
+	for name in fiach-linux-amd64 fiach-windows-amd64.exe fiach-darwin-arm64; do
+		want="$(awk -v n="bin/$name" '$2 == n { print $1 }' "$sums")"
+		[ -n "$want" ] || die "no SHA-256 line for bin/$name in $sums"
+		got="$(sha256sum "$bindir/$name" | cut -d' ' -f1)"
+		[ "$got" = "$want" ] || die "$name differs from the shipped kit"
+		echo "equal to the shipped kit: $name $got"
+	done
+}
+
 build_bins() {
 	local out="$1"
+	check_go_version
 	mkdir -p "$out"
 	export CGO_ENABLED=0 GOTOOLCHAIN=local GOPROXY=off GOFLAGS=-mod=readonly
 	local target goos goarch name
@@ -182,6 +209,8 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 	"") build_kit ;;
 	bins) [ -n "${2:-}" ] || die "usage: release.sh bins OUTDIR"; build_bins "$2" ;;
 	collectors) [ -n "${2:-}" ] || die "usage: release.sh collectors OUTDIR"; build_collectors "$2" ;;
+	check-go) check_go_version ;;
+	compare-kit) [ -n "${2:-}" ] && [ -n "${3:-}" ] || die "usage: release.sh compare-kit BINDIR SUMS"; compare_with_kit "$2" "$3" ;;
 	sign-key) [ -n "${2:-}" ] || die "usage: release.sh sign-key KEYFILE"; verify_sign_key "$2" ;;
 	*) die "unknown mode: $1" ;;
 	esac

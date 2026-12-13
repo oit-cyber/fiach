@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Checks a tag: two builds in two folders give equal Fiach binaries, and the
+# Checks a tag: two builds in two folders give equal Fiach binaries, equal to
+# the binaries in dist/fiach-kit-VERSION/SHA256SUMS, and the
 # collector build runs with no network (unshare -rn). It never skips in silence.
 set -euo pipefail
 
@@ -15,6 +16,11 @@ git rev-parse --verify "refs/tags/$VERSION^{commit}" >/dev/null 2>&1 || die "no 
 RULES="$(cd "$(dirname "$RULES")" && pwd)/$(basename "$RULES")"
 [ -n "${VR_CACHE:-}" ] || die "set VR_CACHE to the Velociraptor cache folder"
 export RULES VR_CACHE
+
+# The shipped kit is the artefact under test: refuse early when it is missing.
+SUMS="$ROOT/dist/fiach-kit-$VERSION/SHA256SUMS"
+[ -f "$SUMS" ] || die "no shipped kit: $SUMS is missing (run make release first)"
+./scripts/release.sh check-go
 
 unshare -rn true 2>/dev/null || die "unshare -rn cannot start (no user namespaces), so the no-network check cannot run"
 
@@ -41,6 +47,8 @@ for f in fiach-linux-amd64 fiach-windows-amd64.exe fiach-darwin-arm64; do
 	cmp "${dirs[0]}/bin/$f" "${dirs[1]}/bin/$f" || die "$f differs between two builds"
 	echo "equal: $f $(sha256sum "${dirs[0]}/bin/$f" | cut -d' ' -f1)"
 done
+# Two equal builds prove nothing about the kit that ships: compare with it.
+./scripts/release.sh compare-kit "${dirs[0]}/bin" "$SUMS"
 
 (cd "${dirs[0]}/src" && unshare -rn ./scripts/release.sh collectors "${dirs[0]}/collectors") ||
 	die "the collector build failed with no network"

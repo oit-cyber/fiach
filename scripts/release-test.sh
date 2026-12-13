@@ -116,5 +116,40 @@ else fail "sign key: refused with another error: $(cat "$T/err")"; fi
 if (verify_sign_key "$T/keya.pub" "$T/pub-empty") 2>"$T/err"; then fail "sign key: an empty release.pub was not refused"
 else pass "sign key: an empty release.pub is refused"; fi
 
+# --- Go version: the build and the check stop unless "go env GOVERSION"
+# equals the toolchain line of go.mod. A stub go on PATH gives another version.
+want_go="$(awk '$1 == "toolchain" { print $2 }' "$ROOT/go.mod")"
+mkdir -p "$T/stubbin"
+cat >"$T/stubbin/go" <<'STUB'
+#!/usr/bin/env bash
+[ "$*" = "env GOVERSION" ] && { echo go1.0.0; exit 0; }
+exit 1
+STUB
+chmod +x "$T/stubbin/go"
+if (check_go_version) 2>"$T/err"; then pass "go version: the real toolchain ($want_go) passes"
+else fail "go version: control: the real toolchain was refused: $(cat "$T/err")"; fi
+if (PATH="$T/stubbin:$PATH"; check_go_version) 2>"$T/err"; then fail "go version: go1.0.0 was not refused"
+elif grep -q "Go version go1.0.0 differs from the toolchain line of go.mod ($want_go)" "$T/err"; then pass "go version: a different version refused with the clear error"
+else fail "go version: refused with another error: $(cat "$T/err")"; fi
+
+# --- kit compare: rebuilt binaries must equal the SHA-256 lines of the kit.
+names="fiach-linux-amd64 fiach-windows-amd64.exe fiach-darwin-arm64"
+mkdir -p "$T/rebuilt"
+for n in $names; do echo "bin $n" >"$T/rebuilt/$n"; done
+(cd "$T" && for n in $names; do echo "$(sha256sum "rebuilt/$n" | cut -d' ' -f1)  bin/$n"; done) >"$T/sums-good"
+if (compare_with_kit "$T/rebuilt" "$T/sums-good") 2>"$T/err"; then pass "kit compare: equal binaries pass"
+else fail "kit compare: control: equal binaries were refused: $(cat "$T/err")"; fi
+sed 's/^./0/' "$T/sums-good" >"$T/sums-bad"
+if (compare_with_kit "$T/rebuilt" "$T/sums-bad") 2>"$T/err"; then fail "kit compare: a different hash was not refused"
+elif grep -q 'differs from the shipped kit' "$T/err"; then pass "kit compare: a different hash refused with the clear error"
+else fail "kit compare: refused with another error: $(cat "$T/err")"; fi
+grep -v windows "$T/sums-good" >"$T/sums-short"
+if (compare_with_kit "$T/rebuilt" "$T/sums-short") 2>"$T/err"; then fail "kit compare: a missing line was not refused"
+elif grep -q 'no SHA-256 line' "$T/err"; then pass "kit compare: a missing line refused with the clear error"
+else fail "kit compare: refused with another error: $(cat "$T/err")"; fi
+if (compare_with_kit "$T/rebuilt" "$T/no-such-sums") 2>"$T/err"; then fail "kit compare: a missing kit was not refused"
+elif grep -q 'no shipped kit' "$T/err"; then pass "kit compare: a missing kit refused with the clear error"
+else fail "kit compare: refused with another error: $(cat "$T/err")"; fi
+
 [ "$fails" -eq 0 ] || { echo "release-test: $fails failure(s)" >&2; exit 1; }
 echo "release-test: PASS"
