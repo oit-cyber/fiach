@@ -330,8 +330,8 @@ the log key, which comes from the team vault (see `packaging/README.txt`).
 Fetch the key for the case. Never put it in the evidence store or a
 ticket, and delete the laptop copy at the end of the case.
 
-Write the inventory with the version 2 columns. Step 6 shows the short
-form. The graph needs `ips` and `zone`, and an OT host needs
+Write the inventory with the version 3 columns. Step 6 shows the short
+version 2 form. The graph needs `ips` and `zone`, and an OT host needs
 `vendor`, `product` and `firmware` for the CVE match. The `ips` of the lab
 host must hold the address that the lab host has in the collection.
 

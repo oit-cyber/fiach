@@ -872,3 +872,14 @@ func TestLoad_IPsPerRowLimit(t *testing.T) {
 		t.Error("a rejected row still produced a known asset")
 	}
 }
+
+func TestInventory_Version(t *testing.T) {
+	v2, _ := load(t, header+"A1,,ws-1.plant.example,IT,no,yes,\n")
+	v3, _ := load(t, headerV3+"PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z,,,\n")
+	if v2.Version() != 2 || v3.Version() != 3 {
+		t.Errorf("Version = %d and %d, want 2 and 3", v2.Version(), v3.Version())
+	}
+	if n := (*Inventory)(nil).Version(); n != 0 {
+		t.Errorf("nil Inventory Version = %d, want 0", n)
+	}
+}

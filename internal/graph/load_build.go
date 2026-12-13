@@ -46,10 +46,12 @@ func (l *loader) build(s *Store) (*plan, LoadSummary, error) {
 		return nil, LoadSummary{}, err
 	}
 	l.p.inputs = map[string]storage.Value{
-		"inventory_sha256": storage.StringValue(l.in.InventorySHA256),
-		"zones_sha256":     storage.StringValue(l.in.ZonesSHA256),
-		"conduits_sha256":  storage.StringValue(l.in.ConduitsSHA256),
+		"inventory_sha256":  storage.StringValue(l.in.InventorySHA256),
+		"zones_sha256":      storage.StringValue(l.in.ZonesSHA256),
+		"conduits_sha256":   storage.StringValue(l.in.ConduitsSHA256),
+		"inventory_version": storage.IntValue(int64(l.in.Inventory.Version())),
 	}
+	l.sum.InventoryVersion = l.in.Inventory.Version()
 	for id := range l.p.nodes {
 		if id.label == LabelHost {
 			l.sum.Hosts++

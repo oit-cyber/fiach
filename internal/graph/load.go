@@ -91,8 +91,11 @@ type HostCoverage struct {
 type LoadSummary struct {
 	Hosts, Edges, Vulnerabilities, SkippedPeers int
 	CVE                                         bool
-	Coverage                                    []HostCoverage
-	Rejected                                    []report.RejectedRow
+	// InventoryVersion is the header version of the inventory: 2 or 3. A
+	// version 2 inventory has no zones and no OT firmware.
+	InventoryVersion int
+	Coverage         []HostCoverage
+	Rejected         []report.RejectedRow
 }
 
 // Load reads the stored zips and writes them, the zones and the CVE matches

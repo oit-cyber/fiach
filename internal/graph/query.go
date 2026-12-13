@@ -120,6 +120,9 @@ type Result struct {
 	// the conduit list of the last load. Each names a file in the evidence
 	// store. An empty value was not recorded.
 	Inputs InputHashes
+	// InventoryVersion is the header version of the inventory of the last
+	// load: 2 or 3, or 0 when no load recorded it.
+	InventoryVersion int
 }
 
 // InputHashes names the input files of one load by their SHA-256.
@@ -167,6 +170,7 @@ func (w *walker) finish(res Result) (Result, error) {
 	res.Coverage = cov
 	res.Limits = w.limits
 	res.Inputs = w.v.inputs
+	res.InventoryVersion = w.v.inventoryVersion
 	if res.Hosts, err = w.hostRefs(res); err != nil {
 		return Result{}, err
 	}

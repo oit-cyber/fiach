@@ -727,3 +727,29 @@ func TestGraphLoad_RecordsTheRegisterFiles(t *testing.T) {
 		t.Errorf("the report lacks %q:\n%s", want, md)
 	}
 }
+
+// A version 2 inventory loads, and graph load and the path report say that
+// it has no zones and no OT firmware.
+func TestGraphLoad_SaysTheInventoryIsVersion2(t *testing.T) {
+	e := newGraphEnv(t)
+	v2 := "asset_id,client_id,fqdn,zone_class,critical,in_scope,host_id\nWS-ENG-1,,ws-eng-1.corp.example,IT,no,yes," + gHostID + "\n"
+	if err := os.WriteFile(e.inventory, []byte(v2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const note = "inventory version 2: no zones and no OT firmware"
+	code, stdout, stderr := runCLI(e.loadArgs())
+	if code != exitClean || !strings.Contains(stdout, note) {
+		t.Fatalf("exit %d, stdout %q, stderr %q: want the note", code, stdout, stderr)
+	}
+	if code, _, stderr := runCLI(e.pathsArgs("reach-ot")); code != exitClean {
+		t.Fatalf("paths: exit %d, %s", code, stderr)
+	}
+	if md := string(readFile(t, e.out+".md")); !strings.Contains(md, note) {
+		t.Errorf("the report lacks the note:\n%s", md)
+	}
+	// Positive control: a version 3 inventory gives no note.
+	e3 := newGraphEnv(t)
+	if code, stdout, _ := runCLI(e3.loadArgs()); code != exitClean || strings.Contains(stdout, note) {
+		t.Errorf("control: exit %d, stdout %q", code, stdout)
+	}
+}

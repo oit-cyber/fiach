@@ -124,7 +124,7 @@ func parseGraphLoadFlags(args []string, stderr io.Writer) (graphLoadFlags, error
 	fs := flag.NewFlagSet("fiach graph load", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	f.register(fs)
-	fs.StringVar(&f.inventory, "inventory", "", "inventory CSV (version 2)")
+	fs.StringVar(&f.inventory, "inventory", "", "inventory CSV (version 2 or 3; version 3 for zones and firmware)")
 	fs.StringVar(&f.zones, "zones", "", "zone register CSV")
 	fs.StringVar(&f.conduits, "conduits", "", "conduit register CSV")
 	fs.StringVar(&f.evidence, "evidence", "", "evidence store directory")
@@ -365,6 +365,11 @@ func printLoadSummary(stdout io.Writer, sum graph.LoadSummary) (int, error) {
 	if _, err := fmt.Fprintf(stdout, "Loaded %d hosts and %d edges. %d peer rows skipped. %d rejected rows.\n%s\n",
 		sum.Hosts, sum.Edges, sum.SkippedPeers, len(sum.Rejected), cveLine); err != nil {
 		return exitError, fmt.Errorf("write summary: %w", err)
+	}
+	if sum.InventoryVersion == 2 {
+		if _, err := fmt.Fprintln(stdout, "Note: inventory version 2: no zones and no OT firmware. Use version 3 for zones and firmware."); err != nil {
+			return exitError, fmt.Errorf("write summary: %w", err)
+		}
 	}
 	for _, c := range sum.Coverage {
 		if c.Complete {

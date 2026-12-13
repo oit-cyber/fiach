@@ -477,3 +477,17 @@ func TestPathReport_CoverageNamesTheInputs(t *testing.T) {
 		t.Error("control: a result with no inputs does not say so")
 	}
 }
+
+func TestPathReport_NotesAVersion2Inventory(t *testing.T) {
+	r := reachResult()
+	r.InventoryVersion = 2
+	out := md(t, r)
+	if !strings.Contains(out, "- inventory version 2: no zones and no OT firmware") {
+		t.Errorf("the report has no note for a version 2 inventory:\n%s", out)
+	}
+	// Positive control: a version 3 inventory has no such note.
+	r.InventoryVersion = 3
+	if strings.Contains(md(t, r), "inventory version 2") {
+		t.Error("control: a version 3 inventory carries the note")
+	}
+}

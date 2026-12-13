@@ -48,15 +48,18 @@ type Report struct {
 	Capped      bool `json:"capped"`
 	PeersCapped bool `json:"unknown_peers_capped"`
 	// Inputs are the SHA-256 values of the input files of the last load.
-	Inputs       Inputs          `json:"inputs"`
-	Notes        []string        `json:"notes"`
-	Coverage     []CoverageEntry `json:"coverage"`
-	Hosts        map[string]Host `json:"hosts"`
-	Paths        []Path          `json:"paths"`
-	UnknownPeers []Path          `json:"unknown_peers"`
-	Bridges      []Bridge        `json:"bridges"`
-	Flows        []Flow          `json:"undeclared_flows"`
-	Vulns        []Vuln          `json:"vulnerabilities"`
+	Inputs Inputs `json:"inputs"`
+	// InventoryVersion is the header version of the inventory of the last
+	// load. A version 2 inventory has no zones and no OT firmware.
+	InventoryVersion int             `json:"inventory_version"`
+	Notes            []string        `json:"notes"`
+	Coverage         []CoverageEntry `json:"coverage"`
+	Hosts            map[string]Host `json:"hosts"`
+	Paths            []Path          `json:"paths"`
+	UnknownPeers     []Path          `json:"unknown_peers"`
+	Bridges          []Bridge        `json:"bridges"`
+	Flows            []Flow          `json:"undeclared_flows"`
+	Vulns            []Vuln          `json:"vulnerabilities"`
 	// Unchecked holds the host keys whose software or firmware the CVE data did
 	// not check.
 	Unchecked []string `json:"unchecked"`
@@ -181,6 +184,7 @@ const (
 	noteStones = "A host counts as a stepping stone when it is a hop of the path. The target counts as a stepping stone. The source does not."
 	noteCVE    = "A match is affected or possible. A host that the CVE data did not check is listed as unchecked. Absence from this report does not show that a host has no CVE."
 	noteAction = "Fiach takes no action from this report."
+	noteInvV2  = "inventory version 2: no zones and no OT firmware. A host is placed in a zone by its address only, and no OT device has a product for the CVE match."
 )
 
 // Build makes the report of one query result. The CVE date comes from the
@@ -203,7 +207,11 @@ func Build(r graph.Result, now time.Time, toolVersion string) Report {
 			Contradicted: h.Contradicted, Mismatches: slices.Clone(h.Mismatches),
 		}
 	}
+	rep.InventoryVersion = r.InventoryVersion
 	rep.Notes = notesOf(r.Query)
+	if r.InventoryVersion == 2 {
+		rep.Notes = append(rep.Notes, noteInvV2)
+	}
 	for _, c := range r.Coverage {
 		rep.Coverage = append(rep.Coverage, CoverageEntry{
 			Host: c.HostKey, Verified: c.Verified, Complete: c.Complete,

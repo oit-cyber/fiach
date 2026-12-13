@@ -2129,3 +2129,32 @@ func TestLoad_RecordsTheInputHashes(t *testing.T) {
 		t.Errorf("Load with a conduit hash that is not stored: err = %v", err)
 	}
 }
+
+// A version 2 inventory has no zone and no firmware column. The load summary
+// and every query result say which version the last load read.
+func TestLoad_NamesTheInventoryVersion(t *testing.T) {
+	e := newLoadEnv(t)
+	v2 := "asset_id,client_id,fqdn,zone_class,critical,in_scope,host_id\nWS-ENG-1,,ws-eng-1.corp.example,IT,no,yes," + wsHostID + "\n"
+	inv, rej, err := asset.Load(strings.NewReader(v2))
+	if err != nil || len(rej) != 0 {
+		t.Fatalf("asset.Load: %v %v", rej, err)
+	}
+	e.inv, e.invSHA = inv, e.putText(v2)
+	sum := e.loadBase(nil)
+	res, err := e.s.ReachOT(DefaultLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.InventoryVersion != 2 || res.InventoryVersion != 2 {
+		t.Errorf("version: summary %d, result %d, want 2", sum.InventoryVersion, res.InventoryVersion)
+	}
+	// Positive control: a version 3 inventory reads as 3.
+	e.setInventory(invWS, invPLC)
+	sum = e.loadBase(nil)
+	if res, err = e.s.ReachOT(DefaultLimits); err != nil {
+		t.Fatal(err)
+	}
+	if sum.InventoryVersion != 3 || res.InventoryVersion != 3 {
+		t.Errorf("control: summary %d, result %d, want 3", sum.InventoryVersion, res.InventoryVersion)
+	}
+}

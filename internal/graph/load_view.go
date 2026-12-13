@@ -62,8 +62,10 @@ type View struct {
 	done     map[string]bool
 	// meta is the CVE Meta node, or nil when no load wrote one.
 	meta *storage.Node
-	// inputs are the input hashes of the last load that ended.
-	inputs InputHashes
+	// inputs are the input hashes of the last load that ended, and
+	// inventoryVersion the header version of its inventory.
+	inputs           InputHashes
+	inventoryVersion int
 	// contradicted holds, by Host key, the sorted failed checks of each
 	// inventory asset that a complete Collection contradicts.
 	contradicted map[string][]string
@@ -96,6 +98,9 @@ func (s *Store) View() (*View, error) {
 				Inventory: propString(m.Properties, "inventory_sha256"),
 				Zones:     propString(m.Properties, "zones_sha256"),
 				Conduits:  propString(m.Properties, "conduits_sha256"),
+			}
+			if n, err := m.Properties["inventory_version"].AsInt(); err == nil {
+				v.inventoryVersion = int(n)
 			}
 		}
 	}

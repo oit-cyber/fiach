@@ -188,6 +188,8 @@ func ClientHostKey(clientID string) string { return "client:" + clientID }
 
 // Inventory maps Velociraptor client IDs, asset IDs and addresses to assets.
 type Inventory struct {
+	// version is 2 or 3, from the header.
+	version  int
 	byClient map[string]Asset
 	byID     map[string]Asset
 	byIP     map[netip.Addr]Asset
@@ -298,6 +300,7 @@ func Load(r io.Reader) (*Inventory, []Rejection, error) {
 	// ambiguous: reject every claimant, so the asset stays unknown rather than
 	// taking either row. Empty client and host IDs claim nothing.
 	inv := &Inventory{
+		version:  2,
 		byClient: make(map[string]Asset, len(candidates)),
 		byID:     make(map[string]Asset, len(candidates)),
 		byIP:     make(map[netip.Addr]Asset, len(ipLines)),
@@ -322,8 +325,21 @@ func Load(r io.Reader) (*Inventory, []Rejection, error) {
 			}
 		}
 	}
+	if len(head) == len(columnsV3) {
+		inv.version = 3
+	}
 	slices.SortFunc(rejected, func(a, b Rejection) int { return a.Line - b.Line })
 	return inv, rejected, nil
+}
+
+// Version returns the version of the header that Load read: 2 or 3. A
+// version 2 inventory has no ips, zone, vendor, product or firmware column.
+// A nil Inventory gives 0.
+func (inv *Inventory) Version() int {
+	if inv == nil {
+		return 0
+	}
+	return inv.version
 }
 
 // rowSpan trims the empty lines before a record and the line terminator
