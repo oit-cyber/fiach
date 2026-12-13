@@ -334,6 +334,8 @@ the action log, the sink and the time, and runs in this order:
    sink wraps `ErrNotSent`, which proves that no byte left the host. A bare
    error records `unknown`, because a real sink can send and then fail. The
    command then tells the operator to check the host before any retry.
+   Result entries that an earlier version wrote hold `sent` (a bool), not
+   `delivery`. A reader must accept both forms.
 
 If step 4 fails, the sink is never called. A dry-run consumes the token: a
 later real delivery needs a new token.
