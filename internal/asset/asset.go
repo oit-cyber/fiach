@@ -14,7 +14,9 @@ package asset
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/csv"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -100,6 +102,15 @@ type Asset struct {
 	ClaimedID string
 	// Mismatches names the checks that failed, from the Mismatch constants.
 	Mismatches []string
+
+	// RowOffset and RowLength are the byte span of the inventory row in the
+	// file that Load read, without the line terminator. RowSHA256 is the
+	// SHA-256 of those bytes, in lower case hex, and RowLine is the line
+	// that the row starts on. They let a finding point at the raw row.
+	// Only an Asset from Load has them.
+	RowOffset, RowLength int64
+	RowSHA256            string
+	RowLine              int
 }
 
 // Observed is what a collection says about its own host. The endpoint may
@@ -194,7 +205,10 @@ func Load(r io.Reader) (*Inventory, []Rejection, error) {
 		return nil, nil, errors.New("asset: inventory is not valid UTF-8")
 	}
 	// Spreadsheet programs often save CSV with a UTF-8 byte-order mark.
-	data = bytes.TrimPrefix(data, []byte("\ufeff"))
+	// The span offsets count from the start of the file, mark included.
+	body := bytes.TrimPrefix(data, []byte("\ufeff"))
+	bom := int64(len(data) - len(body))
+	data = body
 
 	cr := csv.NewReader(bytes.NewReader(data))
 	// The field count is set from the header, so a header of either version
@@ -212,6 +226,7 @@ func Load(r io.Reader) (*Inventory, []Rejection, error) {
 		line  int
 		asset Asset
 	}
+	offset := cr.InputOffset() // the end of the previous record
 	var (
 		candidates []candidate
 		rejected   []Rejection
@@ -227,6 +242,7 @@ func Load(r io.Reader) (*Inventory, []Rejection, error) {
 		ipLines = map[netip.Addr]int{}
 	)
 	for {
+		start := offset
 		rec, err := cr.Read()
 		if errors.Is(err, io.EOF) {
 			break
@@ -234,6 +250,7 @@ func Load(r io.Reader) (*Inventory, []Rejection, error) {
 		if err != nil {
 			return nil, nil, csvError(err)
 		}
+		offset = cr.InputOffset()
 		if len(candidates)+len(rejected) == MaxRows {
 			return nil, nil, fmt.Errorf("%w: more than %d rows", ErrTooLarge, MaxRows)
 		}
@@ -266,6 +283,9 @@ func Load(r io.Reader) (*Inventory, []Rejection, error) {
 			continue
 		}
 		a.IPs = ips
+		rowStart, rowLen := rowSpan(data, start, offset)
+		a.RowOffset, a.RowLength, a.RowLine = rowStart+bom, rowLen, line
+		a.RowSHA256 = sha256Hex(data[rowStart : rowStart+rowLen])
 		candidates = append(candidates, candidate{line: line, asset: a})
 	}
 
@@ -299,6 +319,23 @@ func Load(r io.Reader) (*Inventory, []Rejection, error) {
 	}
 	slices.SortFunc(rejected, func(a, b Rejection) int { return a.Line - b.Line })
 	return inv, rejected, nil
+}
+
+// rowSpan trims the blank lines before a record and the line terminator
+// after it from the byte range that the CSV reader consumed.
+func rowSpan(data []byte, start, end int64) (offset, length int64) {
+	for start < end && (data[start] == '\n' || data[start] == '\r') {
+		start++
+	}
+	for end > start && (data[end-1] == '\n' || data[end-1] == '\r') {
+		end--
+	}
+	return start, end - start
+}
+
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 // Lookup returns the asset for a client ID. An unknown client, or a nil

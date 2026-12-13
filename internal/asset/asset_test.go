@@ -2,6 +2,8 @@ package asset
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -641,6 +643,40 @@ func TestInventory_AllSortedByID(t *testing.T) {
 	}
 }
 
+func TestLoad_RecordsRowSpan(t *testing.T) {
+	row1 := "PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z-ot-1,Example Controls,exampleplc,2.1.0"
+	// A quoted cell may hold a line break. The row ends at the record's end.
+	row2 := "PLC-02,,plc-02.plant.example,OT,no,yes,,10.1.2.4,\"z-ot\n2\",Example Controls,exampleplc,2.2.0"
+	row3 := "PLC-03,,plc-03.plant.example,OT,no,yes,,10.1.2.5,z-ot-3,,,"
+	// A byte-order mark, a blank line and mixed line endings must not move the span.
+	file := "\ufeff" + headerV3 + "\n" + row1 + "\n\n\r\n" + row2 + "\r\n" + row3
+	inv, rej := load(t, file)
+	if len(rej) != 0 {
+		t.Fatalf("rejections = %+v", rej)
+	}
+	want := map[string]string{"PLC-01": row1, "PLC-02": row2, "PLC-03": row3}
+	for id, text := range want {
+		a := inv.ByID(id)
+		if a.RowLength == 0 {
+			t.Fatalf("%s has no row span", id)
+		}
+		got := file[a.RowOffset : a.RowOffset+a.RowLength]
+		if got != text {
+			t.Errorf("%s span reads %q, want %q", id, got, text)
+		}
+		if sum := sha256.Sum256([]byte(got)); a.RowSHA256 != hex.EncodeToString(sum[:]) {
+			t.Errorf("%s RowSHA256 = %q", id, a.RowSHA256)
+		}
+	}
+	if got := inv.ByID("PLC-02").RowLine; got != 6 {
+		t.Errorf("PLC-02 RowLine = %d, want 6 (the line that the row starts on)", got)
+	}
+	// Positive control: the span of the first row is not the span of the last.
+	if inv.ByID("PLC-01").RowOffset == inv.ByID("PLC-03").RowOffset {
+		t.Error("control: two rows share one span")
+	}
+}
+
 func FuzzLoad(f *testing.F) {
 	v2, err := os.ReadFile("testdata/inventory_v2.csv")
 	if err != nil {
@@ -673,6 +709,15 @@ func FuzzLoad(f *testing.F) {
 				if got, ok := inv.ByIP(ip); !ok || got.ID != a.ID {
 					t.Fatalf("ByIP(%v) = %q, %v, want %q", ip, got.ID, ok, a.ID)
 				}
+			}
+			// The row span lies inside the input and holds the asset ID. (A quoted
+			// cell starts with a quote, so the ID is not always the first byte.)
+			end := a.RowOffset + a.RowLength
+			if a.RowOffset < 0 || a.RowLength <= 0 || end > int64(len(data)) {
+				t.Fatalf("asset %q has span %d+%d in %d bytes", a.ID, a.RowOffset, a.RowLength, len(data))
+			}
+			if !bytes.Contains(data[a.RowOffset:end], []byte(a.ID)) {
+				t.Fatalf("the span of asset %q does not hold its ID", a.ID)
 			}
 		}
 	})
