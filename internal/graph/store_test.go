@@ -1,8 +1,6 @@
 package graph
 
 import (
-	"bytes"
-	"encoding/base64"
 	"errors"
 	"io/fs"
 	"os"
@@ -18,9 +16,17 @@ import (
 
 const marker = "fiach-marker-7d1f"
 
-// secretStrings are the strings that must never reach disk in clear: a value,
-// a label, two property names and the tenant ID.
-var secretStrings = []string{marker, LabelHost, "name", "key", "cust-a"}
+// secrets are the strings that must never reach disk in clear: a value, a
+// label, two property names and the tenant ID. A short string is searched in
+// the quoted form that JSON writes, because a bare 3-byte needle can match
+// random ciphertext by chance.
+var secrets = []secret{
+	{"marker", []string{marker, `"` + marker + `"`}},
+	{"label", []string{`"` + LabelHost + `"`}},
+	{"property name", []string{`"name"`}},
+	{"property key", []string{`"key"`}},
+	{"tenant", []string{"cust-a", `"cust-a"`}},
+}
 
 func testKey(b byte) [32]byte {
 	var k [32]byte
@@ -234,40 +240,6 @@ func filesUnder(t *testing.T, root string) []string {
 	return out
 }
 
-// needleForms returns the needle as raw bytes and as base64 at each of the
-// three alignments. graphdb's JSON snapshot stores a string value as base64,
-// so a raw-bytes search alone would pass on an unencrypted store.
-func needleForms(needle string) [][]byte {
-	forms := [][]byte{[]byte(needle)}
-	for pad := range 3 {
-		enc := base64.StdEncoding.EncodeToString([]byte(strings.Repeat("x", pad) + needle))
-		// Drop the characters that the neighbouring bytes change.
-		// A short needle has no stable middle, and an empty form would match every file.
-		if len(enc) > 8 {
-			forms = append(forms, []byte(enc[4:len(enc)-4]))
-		}
-	}
-	return forms
-}
-
-func filesContaining(t *testing.T, root, needle string) (hits, all []string) {
-	t.Helper()
-	all = filesUnder(t, root)
-	for _, f := range all {
-		b, err := os.ReadFile(f) //nolint:gosec // G304: the path comes from walking a test folder.
-		if err != nil {
-			t.Fatalf("read %s: %v", f, err)
-		}
-		for _, v := range needleForms(needle) {
-			if bytes.Contains(b, v) {
-				hits = append(hits, f)
-				break
-			}
-		}
-	}
-	return hits, all
-}
-
 func parentNames(t *testing.T, parent string) []string {
 	t.Helper()
 	ents, err := os.ReadDir(parent)
@@ -300,11 +272,12 @@ func TestStore_NoPlaintextOnDisk(t *testing.T) {
 	}
 
 	var all []string
-	for _, str := range secretStrings {
+	for _, sec := range secrets {
 		var hits []string
-		hits, all = filesContaining(t, parent, str)
+		var form string
+		hits, all, form = filesContaining(t, parent, sec)
 		if len(hits) > 0 {
-			t.Errorf("plaintext %q found in %v", str, hits)
+			t.Errorf("plaintext %s found as %s in %v", sec.name, form, hits)
 		}
 	}
 	// Positive control inside this test: the walk must see real data files.
@@ -333,10 +306,13 @@ func TestStore_PlaintextVisibleWithoutEncryption(t *testing.T) {
 	if err := gs.Close(); err != nil {
 		t.Fatal(err)
 	}
-	for _, str := range secretStrings {
-		if hits, _ := filesContaining(t, dir, str); len(hits) == 0 {
-			t.Errorf("control failed: %q not visible in an unencrypted store", str)
+	for _, sec := range secrets {
+		hits, _, form := filesContaining(t, dir, sec)
+		if len(hits) == 0 {
+			t.Errorf("control failed: %s not visible in an unencrypted store", sec.name)
+			continue
 		}
+		t.Logf("control: %s found as %s", sec.name, form)
 	}
 }
 
