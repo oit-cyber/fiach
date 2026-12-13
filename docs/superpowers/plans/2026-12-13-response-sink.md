@@ -154,13 +154,14 @@ Expected: PASS in both runs.
 - Produces:
   - `type Role uint8` with `RoleOperator Role = 1`, `RoleApprover Role = 2`; `func (r Role) Has(x Role) bool`.
   - `type Person struct { KeyID, Name string; Roles Role; Public ed25519.PublicKey }`
-  - `type People struct` (unexported fields); `func LoadPeople(r io.Reader, logKey ed25519.PublicKey) (*People, error)`; `func (p *People) Key(keyID string) (Person, bool)`; `func (p *People) SHA256() string` (hex SHA-256 of the exact bytes read).
+  - `type People struct` (unexported fields); `func LoadPeople(r io.Reader) (*People, error)`; `func (p *People) LogKey() ed25519.PublicKey` (from the `log_key` line); `func (p *People) Key(keyID string) (Person, bool)`; `func (p *People) SHA256() string` (hex SHA-256 of the exact bytes read).
   - `const MaxPeopleBytes = 64 << 10`, `const MaxPeople = 256`.
 
 File form:
 
 ```
 format,fiach.people.v1
+log_key,<64 hex: action log public key>
 key_id,person,roles,public_key_hex
 <64 hex>,Alex Operator,operator,<64 hex>
 <64 hex>,Sam Approver,approver,<64 hex>
@@ -168,7 +169,7 @@ key_id,person,roles,public_key_hex
 
 - [ ] **Step 1: Failing tests**
   - `TestLoadPeople_ReadsFixture`: two people, roles as written, `SHA256` equals `sha256sum` of the fixture.
-  - `TestLoadPeople_RejectsWholeFile` table (each returns an error and a nil list): over size; over `MaxPeople` rows; wrong format line; wrong header; `key_id` not equal to `KeyID(public)`; duplicate key ID; name empty, over 64 bytes, or non-printable ASCII (`"Sam\u202e"`); unknown role `admin`; role list `operator+operator`; public key not 64 lowercase hex; the log public key in the list.
+  - `TestLoadPeople_RejectsWholeFile` table (each returns an error and a nil list): over size; over `MaxPeople` rows; wrong format line; wrong header; `key_id` not equal to `KeyID(public)`; duplicate key ID; name empty, over 64 bytes, or non-printable ASCII (`"Sam\u202e"`); unknown role `admin`; role list `operator+operator`; public key not 64 lowercase hex; a person key equal to `log_key`; `log_key` line missing or not 64 lowercase hex; a name with a leading or trailing space or two spaces in a row; two names equal under ASCII case folding but not byte-equal (`Alex Operator` and `alex operator`). Positive control: one name on two keys loads.
   - `TestLoadPeople_ErrorsDoNotCopyInput`: a bad name `"SECRET\u202e"` does not appear in the error.
 - [ ] **Step 2: Run** `go test ./internal/approval/ -count=1`. Expected: FAIL (undefined `LoadPeople`).
 - [ ] **Step 3: Implement** with `encoding/csv` (`FieldsPerRecord` fixed per line kind, `LazyQuotes` false), `io.LimitReader(r, MaxPeopleBytes+1)`. Roles: `operator`, `approver`, `operator+approver`.
@@ -309,8 +310,9 @@ key_id,person,roles,public_key_hex
   - `TestExecute_IntentFailureNeverCallsSink`: log path in a directory made read-only after the proposals (or a closed log via a test hook); sink count 0. Positive control: the same sink counts 1 in the happy test.
   - `TestExecute_SinkErrorRecorded`: a sink that fails gives an error, and the log's result entry has `Sent == false` and a non-empty `Error`.
   - `TestDryRunSink_RefusesUnknownAction`: action `reboot` gives an error.
+  - `TestExecute_LogKeyMustMatchPeopleList`: a `LogKey` whose public half differs from `People.LogKey()` gives an error before any log write, sink count 0.
 - [ ] **Step 2: Run** `go test ./internal/respond/ -count=1`. Expected: FAIL (package has no code).
-- [ ] **Step 3: Implement** in the spec's order: read plan, compare `People.SHA256()` and `InventorySHA256` with the plan body (`ErrHashMismatch`), verify token (operator from the plan, `want` from `Signed.Request`), `CheckAsset`, scan the log with `actionlog.Verify` and `Visit` (decode only `request_id`), `actionlog.Open`, append intent, send, append result, close.
+- [ ] **Step 3: Implement** in the spec's order: check the log public key against `People.LogKey()`, read plan, compare `People.SHA256()` and `InventorySHA256` with the plan body (`ErrHashMismatch`), verify token (operator from the plan, `want` from `Signed.Request`), `CheckAsset`, scan the log with `actionlog.Verify` and `Visit` (decode only `request_id`), `actionlog.Open`, append intent, send, append result, close.
 - [ ] **Step 4: Run** `make check`. Expected: PASS.
 - [ ] **Step 5: Commit** `feat(respond): run an approved item through the dry-run sink`
 
@@ -331,7 +333,7 @@ key_id,person,roles,public_key_hex
 
 - [ ] **Step 1: Failing tests**: `TestKeygen_WritesSeedAndRow` (mode 0600, row loads with `LoadPeople`, second run on the same path fails); `TestPlan_EndToEnd` (fixture zip assessed into a temp store, then `plan` with an IT inventory: exit 3, plan reads back, log holds one proposal per item); `TestPlan_RefusesExistingOut`; `TestPlan_UsageErrors` (each missing flag gives exit 2).
 - [ ] **Step 2: Run** `go test ./cmd/fiach/ -count=1`. Expected: FAIL.
-- [ ] **Step 3: Implement.** The action log key and the operator key are two different flags and two different files; refuse when they hold the same seed.
+- [ ] **Step 3: Implement.** The action log key and the operator key are two different flags and two different files; refuse when they hold the same seed. Refuse unless the action log public key equals `People.LogKey()`. `keygen -log` prints the `log_key,<hex>` line instead of a person row.
 - [ ] **Step 4: Run** `make check`. Expected: PASS.
 - [ ] **Step 5: Commit** `feat(cmd/fiach): add the keygen and plan commands`
 
@@ -343,7 +345,7 @@ key_id,person,roles,public_key_hex
 - Create: `cmd/fiach/approve.go`, `cmd/fiach/respond.go`, `cmd/fiach/respond_test.go`
 
 **Interfaces:**
-- Consumes: `plan.Read/CheckAsset/Render/Signed.Request`, `approval.Sign/LoadPeople`, `respond.Execute/DryRunSink`.
+- Consumes: `plan.Read/CheckAsset/Render/Signed.Request`, `approval.Sign/LoadPeople`, `respond.Execute/DryRunSink`. `respond` refuses unless the action log public key equals `People.LogKey()` (Execute does this check; Task 9).
 - Produces: commands
   - `fiach approve -plan P -key K -people L -inventory I -request R -ticket T [-for D]` (default `-for 1h`, at most 4 h): prints the people list SHA-256, the inventory SHA-256 and the rendered item, then writes the token to `-out` with `O_EXCL`. Refuses non-NeedsApproval items, hash differences and `CheckAsset` failures.
   - `fiach respond -plan P -approval T -people L -inventory I -actionlog G -logkey J`: prints the outcome lines. Exit 0 on success.

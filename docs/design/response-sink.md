@@ -181,7 +181,14 @@ key_id,person,roles,public_key_hex
 
 Rules: strict CSV, a size limit, a row limit, no duplicate key IDs, reject the
 whole file on any bad row (it is a trust root, so it is never partly loaded).
-The action log public key must not appear in the list. Fuzz target required.
+The second line is `log_key,<64 hex>`: the action log public key. No
+person's key may equal it. `plan` and `respond` refuse to run unless their
+action log key matches it, so the people list hash, which every token
+binds, also binds the log key. Names are compared byte-exact; a list that
+holds two names equal under ASCII case folding but not byte-equal is
+refused, and a name may not start or end with a space or hold two spaces
+in a row. One person may hold several keys under one name. Fuzz target
+required.
 
 ### Plan file (`internal/plan`)
 
