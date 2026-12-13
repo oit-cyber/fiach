@@ -73,7 +73,9 @@ var concernText = map[string]string{
 	"low-confidence":            "the finding confidence is below the policy minimum",
 	"isolate-needs-two-sources": "only one source supports isolation",
 	"evidence-in-future":        "the evidence time is after the plan time",
-	"stale-evidence":            "the evidence is older than 24 hours",
+	// The plan does not carry the policy age limit, so the text names it
+	// without a number. A number here would be a guess about the policy.
+	"stale-evidence": "the evidence is older than the policy age limit",
 }
 
 // concernLines renders the concerns. Read refuses an unknown name, but Render
