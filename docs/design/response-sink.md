@@ -328,8 +328,12 @@ the action log, the sink and the time, and runs in this order:
 4. Append the `intent` entry (request ID, plan hash, token hash, approver key
    ID, change ticket, dry-run true).
 5. Call the sink.
-6. Append the `result` entry (request ID, outcome). If the sink fails, the
-   result entry records the failure.
+6. Append the `result` entry: `request_id`, `delivery` and, on a sink
+   error, `error` (the rule name `sink-failed`). `delivery` is `sent`,
+   `not-sent` or `unknown`. A sink error records `not-sent` only if the
+   sink wraps `ErrNotSent`, which proves that no byte left the host. A bare
+   error records `unknown`, because a real sink can send and then fail. The
+   command then tells the operator to check the host before any retry.
 
 If step 4 fails, the sink is never called. A dry-run consumes the token: a
 later real delivery needs a new token.

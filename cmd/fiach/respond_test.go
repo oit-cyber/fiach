@@ -560,6 +560,10 @@ func TestRespond_SinkFailurePrintsHead(t *testing.T) {
 	if code != exitError || !strings.Contains(stderr, "the sink failed") {
 		t.Fatalf("exit %d, stderr %s", code, stderr)
 	}
+	const warning = "The action may have reached the host: check the host before any retry."
+	if !strings.Contains(stdout, warning) {
+		t.Errorf("stdout lacks the unknown-delivery warning: %q", stdout)
+	}
 	_, verifyOut, _ := mustRun(t, e.verifyArgs()...)
 	if headOf(t, stdout) != headOf(t, verifyOut) {
 		t.Fatalf("respond head %q, verify head %q", headOf(t, stdout), headOf(t, verifyOut))
@@ -571,5 +575,8 @@ func TestRespond_SinkFailurePrintsHead(t *testing.T) {
 	code, stdout, stderr = runCLI(e2.respondArgs(e2.out, token2))
 	if code != exitClean || !headLine.MatchString(stdout) {
 		t.Fatalf("control: exit %d, stdout %q, stderr %s", code, stdout, stderr)
+	}
+	if strings.Contains(stdout, warning) {
+		t.Errorf("control: dry run printed the unknown-delivery warning")
 	}
 }

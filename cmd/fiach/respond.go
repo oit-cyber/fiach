@@ -87,6 +87,9 @@ func runRespond(args []string, stdout, stderr io.Writer, now func() time.Time) (
 	if err != nil {
 		// A failed run may have changed the log. Print the head first, so the
 		// operator can record it.
+		if errors.Is(err, respond.ErrSinkFailed) && out.Delivery == respond.DeliveryUnknown {
+			err = errors.Join(err, printf(stdout, "The action may have reached the host: check the host before any retry.\n"))
+		}
 		if out.Head.Seq != 0 {
 			err = errors.Join(err, printHead(stdout, out.Head))
 		}
@@ -97,10 +100,14 @@ func runRespond(args []string, stdout, stderr io.Writer, now func() time.Time) (
 			return exitError, err
 		}
 	}
-	if !out.Sent {
+	switch out.Delivery {
+	case respond.DeliverySent:
+	case respond.DeliveryNotSent:
 		if err := printf(stdout, "Dry run: nothing was sent to any host.\n"); err != nil {
 			return exitError, err
 		}
+	default:
+		return exitError, fmt.Errorf("respond: delivery state %q is not valid after success", out.Delivery)
 	}
 	return exitClean, printHead(stdout, out.Head)
 }

@@ -251,7 +251,7 @@ func TestExecute_DryRunWritesIntentThenResult(t *testing.T) {
 	if err := json.Unmarshal(es[3].Payload, &res); err != nil {
 		t.Fatal(err)
 	}
-	if res != (Result{RequestID: fx.item.RequestID}) {
+	if res != (Result{RequestID: fx.item.RequestID, Delivery: DeliveryNotSent}) {
 		t.Errorf("result = %+v", res)
 	}
 }
@@ -451,10 +451,10 @@ func TestExecute_IntentFailureNeverCallsSink(t *testing.T) {
 	}
 }
 
-func TestExecute_SinkErrorRecorded(t *testing.T) {
+func TestExecute_SinkErrorRecordsUnknown(t *testing.T) {
 	fx := newFixture(t)
 	fx.cfg.Sink = failing{}
-	_, err := Execute(context.Background(), fx.cfg)
+	out, err := Execute(context.Background(), fx.cfg)
 	if !errors.Is(err, ErrSinkFailed) {
 		t.Fatalf("err = %v, want ErrSinkFailed", err)
 	}
@@ -469,8 +469,16 @@ func TestExecute_SinkErrorRecorded(t *testing.T) {
 	if err := json.Unmarshal(es[3].Payload, &res); err != nil {
 		t.Fatal(err)
 	}
-	if res != (Result{RequestID: fx.item.RequestID, Error: "sink-failed"}) {
+	if res != (Result{RequestID: fx.item.RequestID, Delivery: DeliveryUnknown, Error: "sink-failed"}) {
 		t.Errorf("result = %+v", res)
+	}
+	// A bare error cannot prove that nothing left the host, so the old
+	// "sent" member must be gone from the payload.
+	if raw := string(es[3].Payload); !strings.Contains(raw, `"delivery":"unknown"`) || strings.Contains(raw, `"sent"`) {
+		t.Errorf("result payload = %s", raw)
+	}
+	if out.Delivery != DeliveryUnknown {
+		t.Errorf("out.Delivery = %q, want unknown", out.Delivery)
 	}
 	// The failed attempt consumed the token.
 	fx.cfg.Sink = DryRunSink{}
@@ -551,8 +559,8 @@ func TestExecute_UndecodablePayloadRefused(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, err := Execute(context.Background(), fx.cfg)
-		if err == nil || errors.Is(err, ErrNoProposal) || errors.Is(err, ErrAlreadyUsed) {
-			t.Errorf("kind %s: err = %v, want a payload error", k, err)
+		if !errors.Is(err, ErrBadPayload) {
+			t.Errorf("kind %s: err = %v, want ErrBadPayload", k, err)
 		}
 		if fx.sink.calls != 0 {
 			t.Errorf("kind %s: sink calls = %d, want 0", k, fx.sink.calls)
@@ -783,5 +791,65 @@ func TestExecute_SinkFailureKeepsHead(t *testing.T) {
 	}
 	if good.Head.Seq != last.Seq {
 		t.Fatalf("control Head.Seq = %d, want %d", good.Head.Seq, last.Seq)
+	}
+}
+
+func TestDelivery(t *testing.T) {
+	tests := []struct {
+		name string
+		out  Outcome
+		err  error
+		want Delivery
+	}{
+		{"sent, no error", Outcome{Sent: true}, nil, DeliverySent},
+		{"not sent, no error", Outcome{Sent: false}, nil, DeliveryNotSent},
+		{"ErrNotSent wrapped", Outcome{}, fmt.Errorf("x: %w", ErrNotSent), DeliveryNotSent},
+		{"bare error", Outcome{}, errors.New("timeout"), DeliveryUnknown},
+		// A sink that reports Sent and an error contradicts itself, for
+		// example a server that took the request before the stream dropped.
+		// The log does not trust either half: the operator checks the host.
+		{"sent with error", Outcome{Sent: true}, errors.New("timeout"), DeliveryUnknown},
+		{"sent with ErrNotSent", Outcome{Sent: true}, fmt.Errorf("x: %w", ErrNotSent), DeliveryUnknown},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := delivery(tc.out, tc.err); got != tc.want {
+				t.Errorf("delivery = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// closingSink closes the log during Send and then fails, so the result
+// append fails too.
+type closingSink struct{ log *actionlog.Log }
+
+func (c closingSink) Send(context.Context, Action) (Outcome, error) {
+	if err := c.log.Close(); err != nil {
+		return Outcome{}, err
+	}
+	return Outcome{}, errors.New("sink says /secret/\u202epath")
+}
+
+func TestExecute_SinkClosesLog(t *testing.T) {
+	fx := newFixture(t)
+	tok, err := approval.Verify(fx.cfg.Token, fx.cfg.People, fx.req, fx.signed.Operator, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := actionlog.Open(fx.cfg.LogPath, kLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.cfg.Sink = closingSink{log: l}
+	_, err = deliver(context.Background(), fx.cfg, l, tok, fx.signed, fx.item)
+	if !errors.Is(err, ErrSinkFailed) {
+		t.Fatalf("err = %v, want ErrSinkFailed", err)
+	}
+	if err == nil || !strings.Contains(err.Error(), "write result") {
+		t.Errorf("err = %v, want it to name write result", err)
+	}
+	if strings.Contains(err.Error(), "secret") {
+		t.Errorf("error carries sink text: %v", err)
 	}
 }

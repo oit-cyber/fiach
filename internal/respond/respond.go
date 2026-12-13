@@ -37,13 +37,17 @@ var (
 	// crash left a stale one.
 	ErrLogLocked = actionlog.ErrLocked
 	// ErrBadPayload means a proposal or intent entry in the log has a payload
-	// with no readable request_id.
+	// that does not decode. A payload that decodes without request_id (for
+	// example {}) is skipped, because it cannot match a request.
 	ErrBadPayload = errors.New("respond: a proposal or intent entry has an undecodable payload")
 	// ErrNoLogInit means entry 1 of the action log is not a valid init entry
 	// for the customer of the plan, or the log does not exist.
 	ErrNoLogInit = errors.New("respond: the action log has no init entry for this customer")
 	// ErrSinkFailed means the sink returned an error. The result entry records it.
 	ErrSinkFailed = errors.New("respond: the sink failed")
+	// ErrNotSent is for sinks. A sink wraps it when it fails before any byte
+	// left this host. Only then does the result entry record not-sent.
+	ErrNotSent = errors.New("respond: the sink sent nothing")
 )
 
 // resultSinkFailed is the rule name that a failed result entry holds.
@@ -55,6 +59,34 @@ type Action struct {
 	Item      plan.Item
 }
 
+// Delivery says whether an action reached the host. A sink error alone does
+// not say, because a real sink can send and then fail.
+type Delivery string
+
+// The three delivery states that a result entry records.
+const (
+	DeliverySent    Delivery = "sent"
+	DeliveryNotSent Delivery = "not-sent"
+	DeliveryUnknown Delivery = "unknown"
+)
+
+// delivery maps what a sink reported to a delivery state. The rule: a sink
+// error with no proof that nothing was sent must never record not-sent.
+// A sink gives that proof only by wrapping ErrNotSent. A sink that reports
+// Sent together with any error contradicts itself, so the state is unknown
+// and the operator checks the host.
+func delivery(out Outcome, sinkErr error) Delivery {
+	switch {
+	case sinkErr == nil && out.Sent:
+		return DeliverySent
+	case sinkErr == nil:
+		return DeliveryNotSent
+	case errors.Is(sinkErr, ErrNotSent) && !out.Sent:
+		return DeliveryNotSent
+	}
+	return DeliveryUnknown
+}
+
 // Outcome is what a sink did. Lines are for a person to read.
 type Outcome struct {
 	Sent  bool
@@ -63,6 +95,8 @@ type Outcome struct {
 	// entry that Execute wrote. It is set on a failed run too, if Execute
 	// wrote any entry.
 	Head actionlog.Head
+	// Delivery is set by Execute, not by a sink, and on a sink error too.
+	Delivery Delivery
 }
 
 // Sink delivers one approved action.
@@ -98,9 +132,9 @@ type Intent struct {
 // Result is the payload of a result entry. Error holds a rule name only,
 // never input bytes and never text from a sink.
 type Result struct {
-	RequestID string `json:"request_id"`
-	Sent      bool   `json:"sent"`
-	Error     string `json:"error,omitempty"`
+	RequestID string   `json:"request_id"`
+	Delivery  Delivery `json:"delivery"`
+	Error     string   `json:"error,omitempty"`
 }
 
 // Config is everything Execute needs.
@@ -203,11 +237,12 @@ func deliver(ctx context.Context, cfg Config, l *actionlog.Log, tok approval.Tok
 		return Outcome{}, fmt.Errorf("respond: write intent: %w", err)
 	}
 	out, sinkErr := cfg.Sink.Send(ctx, Action{RequestID: item.RequestID, Item: item})
-	res := Result{RequestID: item.RequestID, Sent: out.Sent}
+	res := Result{RequestID: item.RequestID, Delivery: delivery(out, sinkErr)}
 	if sinkErr != nil {
-		res = Result{RequestID: item.RequestID, Error: resultSinkFailed}
+		res.Error = resultSinkFailed
 		out = Outcome{}
 	}
+	out.Delivery = res.Delivery
 	head, appendErr := l.Append(actionlog.KindResult, cfg.Now, res)
 	// The log changed even when the run failed, and the change ticket needs
 	// the head. It is the last entry that was written.
@@ -285,8 +320,9 @@ func scanLog(r io.Reader, pub ed25519.PublicKey, customerID, requestID, planHash
 			PlanHash  string `json:"plan_hash"`
 			Verdict   string `json:"verdict"`
 		}
-		// A signed entry that holds no request_id is not skipped: it could
-		// hide a used request. Refuse by rule name, with no payload bytes.
+		// A payload that does not decode could hide a used request, so refuse
+		// by rule name, with no payload bytes. A payload that decodes without
+		// request_id (for example {}) is skipped below: it cannot match a request.
 		if err := json.Unmarshal(e.Payload, &p); err != nil {
 			return ErrBadPayload
 		}
