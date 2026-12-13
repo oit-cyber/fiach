@@ -32,19 +32,22 @@ kit folder (the "<" redirect works in Command Prompt, not in PowerShell):
 
 Then type "powershell" in the same folder and paste this loop. It reads
 every line of SHA256SUMS, hashes the file that the line names, compares the
-lowercase hash and prints each file that differs:
+lowercase hash and prints each file that differs or is missing:
 
   $bad = 0
   foreach ($line in Get-Content SHA256SUMS) {
+    $got = $null
     $hash, $file = $line -split '\s+', 2
     $file = $file.TrimStart('*')
+    if (-not (Test-Path -LiteralPath $file)) { Write-Host "MISSING: $file"; $bad++; continue }
     $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLower()
     if ($got -ne $hash) { Write-Host "FAIL: $file"; $bad++ }
   }
   if ($bad -eq 0) { Write-Host "all files match" }
 
-"all files match" is the only good result. A missing file also stops the
-loop with an error. Stop if any check fails. Do not use the kit.
+"all files match" is the only good result. The loop prints "MISSING: <file>"
+for each listed file that is not there and counts it as a failure. Stop if
+any check fails. Do not use the kit.
 
 2. Collect (on the customer host)
 ---------------------------------
