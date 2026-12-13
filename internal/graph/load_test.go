@@ -515,7 +515,7 @@ func TestLoad_ITTaggedAssetInOTZoneIsOT(t *testing.T) {
 }
 
 // bundleFile writes a signed bundle of records and returns its open handle.
-func bundleFile(t *testing.T, records ...string) (*cve.Bundle, string, []byte) {
+func bundleFile(t testing.TB, records ...string) (*cve.Bundle, string, []byte) {
 	t.Helper()
 	plain := strings.Join(records, "\n") + "\n" +
 		fmt.Sprintf(`{"end":"fiach.cve.v1","records":%d,"commit":"0123456789abcdef0123456789abcdef01234567","date":"2099-04-05T00:00:00Z","unparsed":0}`, len(records)) + "\n"

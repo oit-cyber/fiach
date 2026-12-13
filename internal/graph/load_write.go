@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"maps"
@@ -9,37 +10,97 @@ import (
 	"github.com/dd0wney/graphdb/pkg/storage"
 )
 
-// upsertNode writes one node under the store's tenant. A property that the
-// map omits keeps its stored value.
-func (s *Store) upsertNode(label, key string, props map[string]storage.Value) (uint64, error) {
-	p := maps.Clone(props)
-	if p == nil {
-		p = map[string]storage.Value{}
+// nodeWriter writes nodes by ID. graphdb's upsert scans every node of the
+// label on each call, which is quadratic over a load, so the writer reads each
+// label once into a key-to-node map and then creates or patches by ID. The
+// uniqueness rule of each label stays registered: the map is what keeps a key
+// unique here, because a plain create does not consult the rule. A label with
+// two nodes under one key is an error, as it is for an upsert. Only one
+// writer changes the store (the Fiach lock allows one).
+type nodeWriter struct {
+	s       *Store
+	byLabel map[string]map[string]*storage.Node
+}
+
+func newNodeWriter(s *Store) *nodeWriter {
+	return &nodeWriter{s: s, byLabel: map[string]map[string]*storage.Node{}}
+}
+
+// index returns the nodes of a label by key. It reads the label once.
+func (w *nodeWriter) index(label string) (map[string]*storage.Node, error) {
+	if m, ok := w.byLabel[label]; ok {
+		return m, nil
 	}
-	p[keyProperty] = storage.StringValue(key)
-	n, _, err := s.gs.UpsertNodeForTenant(s.tenant, []string{label}, p, label, keyProperty)
+	nodes, err := w.s.gs.GetNodesByLabelForTenant(w.s.tenant, label)
 	if err != nil {
+		return nil, fmt.Errorf("graph: read %s nodes", label)
+	}
+	m := make(map[string]*storage.Node, len(nodes))
+	for _, n := range nodes {
+		key, err := n.Properties[keyProperty].AsString()
+		if err != nil {
+			return nil, fmt.Errorf("graph: a %s node has no key", label)
+		}
+		if _, dup := m[key]; dup {
+			return nil, fmt.Errorf("graph: two %s nodes hold one key", label)
+		}
+		m[key] = n
+	}
+	w.byLabel[label] = m
+	return m, nil
+}
+
+func sameValue(a, b storage.Value) bool { return a.Type == b.Type && bytes.Equal(a.Data, b.Data) }
+
+// put creates the node, or patches the stored node with the properties that
+// differ. A property that props omits keeps its stored value.
+func (w *nodeWriter) put(label, key string, props map[string]storage.Value) (uint64, error) {
+	idx, err := w.index(label)
+	if err != nil {
+		return 0, err
+	}
+	cur, ok := idx[key]
+	if !ok {
+		p := maps.Clone(props)
+		if p == nil {
+			p = map[string]storage.Value{}
+		}
+		p[keyProperty] = storage.StringValue(key)
+		n, err := w.s.gs.CreateNodeWithTenant(w.s.tenant, []string{label}, p)
+		if err != nil {
+			return 0, fmt.Errorf("graph: write %s node: %w", label, err)
+		}
+		idx[key] = n
+		return n.ID, nil
+	}
+	diff := map[string]storage.Value{}
+	for name, v := range props {
+		if old, has := cur.Properties[name]; !has || !sameValue(old, v) {
+			diff[name] = v
+		}
+	}
+	if len(diff) == 0 {
+		return cur.ID, nil
+	}
+	if err := w.s.gs.PatchNodeForTenant(cur.ID, diff, nil, w.s.tenant); err != nil {
 		return 0, fmt.Errorf("graph: write %s node: %w", label, err)
 	}
-	return n.ID, nil
+	maps.Copy(cur.Properties, diff)
+	return cur.ID, nil
 }
 
 // openCollection writes the Collection node with status open. A Collection
 // that the store holds keeps its seq. A new one takes the next number.
-func (s *Store) openCollection(cp *collectionPlan) (uint64, error) {
-	nodes, err := s.gs.GetNodesByLabelForTenant(s.tenant, LabelCollection)
+func (w *nodeWriter) openCollection(cp *collectionPlan) (uint64, error) {
+	idx, err := w.index(LabelCollection)
 	if err != nil {
-		return 0, errors.New("graph: read collections")
+		return 0, err
 	}
 	seq, next := int64(0), int64(1)
-	for _, n := range nodes {
+	for key, n := range idx {
 		got, err := n.Properties["seq"].AsInt()
 		if err != nil {
 			return 0, errors.New("graph: a Collection node has no seq")
-		}
-		key, err := n.Properties[keyProperty].AsString()
-		if err != nil {
-			return 0, errors.New("graph: a Collection node has no key")
 		}
 		next = max(next, got+1)
 		if key == cp.key {
@@ -52,7 +113,7 @@ func (s *Store) openCollection(cp *collectionPlan) (uint64, error) {
 	props := maps.Clone(cp.props)
 	props["status"] = storage.StringValue(statusOpen)
 	props["seq"] = storage.IntValue(seq)
-	return s.upsertNode(LabelCollection, cp.key, props)
+	return w.put(LabelCollection, cp.key, props)
 }
 
 // edgeWriter finds the edges that the store already holds. It reads the
@@ -124,15 +185,16 @@ func (w *edgeWriter) write(id edgeID, es *edgeSpec, from, to uint64) error {
 // data, then each collection complete with its coverage.
 func (s *Store) write(p *plan) error {
 	ids := map[nodeID]uint64{}
+	nw := newNodeWriter(s)
 	for _, cp := range p.collections {
-		id, err := s.openCollection(cp)
+		id, err := nw.openCollection(cp)
 		if err != nil {
 			return err
 		}
 		ids[nodeID{LabelCollection, cp.key}] = id
 	}
 	for _, n := range sortedNodeIDs(p.nodes) {
-		id, err := s.upsertNode(n.label, n.key, p.nodes[n])
+		id, err := nw.put(n.label, n.key, p.nodes[n])
 		if err != nil {
 			return err
 		}
@@ -162,7 +224,7 @@ func (s *Store) write(p *plan) error {
 	for _, cp := range p.collections {
 		props := maps.Clone(cp.coverage)
 		props["status"] = storage.StringValue(statusComplete)
-		if _, err := s.upsertNode(LabelCollection, cp.key, props); err != nil {
+		if _, err := nw.put(LabelCollection, cp.key, props); err != nil {
 			return err
 		}
 	}

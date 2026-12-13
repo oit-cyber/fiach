@@ -32,11 +32,19 @@ func (l *loader) addMatches() error {
 		return nil
 	}
 	keys := slices.Sorted(maps.Keys(l.products))
+	products := make([]cve.Product, len(keys))
+	for i, key := range keys {
+		products[i] = l.products[key]
+	}
+	// The index leaves out the products that no entry of a record names, so
+	// the work is not records times products. MatchRecord still decides.
+	index := cve.NewProductIndex(products, l.in.Aliases)
 	infos := map[string]cveInfo{}
 	var matches []productMatch
 	end, err := l.in.Bundle.Each(func(rec cve.Record) error {
-		for _, key := range keys {
-			m, ok := cve.MatchRecord(rec, l.products[key], l.in.Aliases)
+		for _, i := range index.Candidates(rec) {
+			key := keys[i]
+			m, ok := cve.MatchRecord(rec, products[i], l.in.Aliases)
 			if !ok {
 				continue
 			}
