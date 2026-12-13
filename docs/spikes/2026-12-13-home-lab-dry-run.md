@@ -398,8 +398,26 @@ does not change the exit code. The coverage section of every report
 marks it `not collected`. NOT VERIFIED is for a collection that failed the
 identity check.
 
-Run `graph load` again after a new `assess`. The same zip gives the same
-keys, so a second load is safe.
+Run `graph load` again after a new `assess`, or after a fix to the
+inventory or to a row of the collections file. The same zip gives the same
+keys. A second load follows these rules:
+
+- Give the full inventory, zone register and conduit list each time. The
+  last load sets the inventory hosts and the conduits. A host that the new
+  inventory does not list is no longer an inventory host and is not a query
+  source. Its zone and firmware edges go.
+- Give the CVE flags again. Software that a load with no `-cve` adds is not
+  checked.
+- A zip that you load again replaces its own data. An edge that the zip no
+  longer gives loses the share of that zip. If a fixed asset ID moves the
+  zip to another host, no flow of the old host stays.
+- A collection that the collections file leaves out keeps the data of the
+  earlier load.
+- A contradiction is not kept for ever. The report shows it while a
+  complete collection that claims the asset fails the identity check. A
+  second load that verifies the same zip clears it.
+- Each load records the SHA-256 of the inventory, the zone register and the
+  conduit list. The coverage section of each report names them.
 
 ### 13. Graph: the five queries
 

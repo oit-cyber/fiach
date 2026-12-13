@@ -146,13 +146,29 @@ fuzz target. They are not signed in this task (Open items).
 | Account | hash(domain, name, SID) |
 | Software | hash(source, vendor, product, version), with the raw fields kept byte-exact |
 | Vulnerability | CVE ID |
-| Evidence | `input_sha256` |
-| Collection | source collection ID; `seq`, `status` open or complete |
+| Collection | source collection ID; `seq`, `status` open or complete, `host`, `claimed_id`, `mismatches`, coverage and finding IDs |
+| Meta | `cve` (the CVE basis) and `inputs` (the SHA-256 values and the version of the inventory, zone register and conduit list of the last load) |
 
-Edges: `FLOWS_TO` (one per source, destination, protocol, port, with `count`,
-`first_seen`, `last_seen`), `REMOTE_LOGON`, `LOGGED_ON`, `IN_ZONE`, `CONDUIT`, `INSTALLED`,
-`AFFECTED_BY` (with `match`: affected or possible, and the version rule that
-matched), `SUPPORTED_BY` (the `EvidenceRef` fields), `FROM_COLLECTION`.
+Edges: `FLOWS_TO` (one per source Host and destination Host), `REMOTE_LOGON`,
+`LOGGED_ON`, `IN_ZONE`, `CONDUIT`, `INSTALLED`, `AFFECTED_BY` (with the match
+of each CVE basis: affected or possible, and the rule that matched),
+`FROM_COLLECTION`.
+
+There is no Evidence node and no `SUPPORTED_BY` edge. An edge holds the
+`EvidenceRef` of its records itself. `FLOWS_TO`, `REMOTE_LOGON`, `LOGGED_ON`
+and `INSTALLED` hold one part for each Collection (`parts`). A reader derives
+the view from the parts of complete Collections only: `services` (sorted
+`proto/port`) and `service_stats` (count, `first_seen`, `last_seen` and
+process names for each service) on `FLOWS_TO`, `accounts` and `logon_stats`
+on the logon edges, and `refs` (at most 16 `EvidenceRef`) with `ref_count`.
+A second load of a zip removes that zip's part from an edge that the zip no
+longer gives, and deletes an edge with no part left.
+
+A Host is contradicted while a complete Collection claims its asset ID and
+that Collection names another Host, or a complete Collection of the Host
+reports identity mismatches. The View derives this from the Collection
+nodes on each read, so a second load that verifies the same zip clears it. A
+contradicted Host counts as OT.
 
 The key recipe follows `hunter-killer.md`: SHA-256 of the natural-key fields
 joined by byte 0x1f, versioned.
@@ -185,11 +201,15 @@ Host that is OT by the class rule above and is in the inventory or in a zone.
 4. **Undeclared conduit.** Each `FLOWS_TO` edge between two zones with no
    matching `CONDUIT` (zones, protocol, port) in the register. A one-hop check
    against the IEC 62443 zones and conduits model. A `FLOWS_TO` to a host with
-   no zone is reported as "zone unknown", never dropped.
+   no zone is reported as "zone unknown", never dropped. Such flows are a
+   second list with its own cap, so that many unknown peers cannot push a
+   known crossing out of the result. The known crossings with an OT zone
+   come first, then the rest by key.
 5. **Vulnerable stepping stone.** Each path from query 1 or 2 that passes
    through a host with an `AFFECTED_BY` edge. Each result carries the
-   remediation (below). Ordered by: OT target criticality, then `affected`
-   before `possible`, then hop count.
+   remediation (below) and names each matched program or firmware of the
+   host (source, vendor, name, version, status, fix versions). Ordered by: OT
+   target criticality, then `affected` before `possible`, then hop count.
 
 The queries are Go code in `internal/graph` over the graphdb storage and
 algorithm API. No query text exists, so no field value can become query text.
@@ -217,7 +237,20 @@ Matching, from strict to loose:
 Version comparison uses the CVE's `versionType` when Fiach knows it (semver,
 custom dotted numbers). A version that Fiach cannot compare, a placeholder
 range (`0`, `*`), or an unknown `versionType` gives `possible`, never "not
-affected".
+affected". This holds for an exact unaffected version too: when the entry's
+default status is affected and the unaffected version cannot be compared,
+the result is `possible`.
+
+The Linux package sources (`debian`, `rhel`) give no publisher, so the name
+rule cannot match them. An alias row with an empty publisher cell is allowed
+for these two sources only. A product with no usable vendor and no alias row
+(and no CPE) is not checked: its result says "not checked: no vendor", and
+query 5 lists its host as unchecked. It never reads as "not listed in the
+CVE data".
+
+The matcher rules have a version, `cve.MatcherVersion`, now `2`. It is part
+of the CVE basis, so a match that an older matcher stored reads as not
+checked until the next load with a bundle.
 
 Remediation in each vulnerability result:
 
@@ -269,12 +302,14 @@ checkout with local changes.
   contains it; the positive control runs the same check without encryption
   and finds the marker.
 - Tenancy: one store per customer is the boundary. The graphdb tenant ID is
-  the customer ID, as a second guard.
-- Writes: one Collection is written in one graphdb `Transaction` if node and
-  edge upserts are available inside a transaction. If not, the import follows
-  `hunter-killer.md`: write the Collection as open, upsert the data, mark it
-  complete, and replay open Collections after a crash. Queries read complete
-  Collections only. (Left to the builder, after a short check of the API.)
+  the customer ID, as a second guard. The tenant marker in the store folder
+  (see Commands) binds the folder to the customer and the store key.
+- Writes: the import follows `hunter-killer.md`: write each Collection as
+  open, upsert the data, then mark each Collection complete in one write
+  with its coverage and finding IDs. Queries read complete Collections only.
+  There is no replay of open Collections after a crash: a load that stops
+  half-way leaves open Collections, which no query reads, and a rerun of the
+  same load completes them.
 - Tests use `Ephemeral` stores in a temp folder.
 
 ### graphdb links `net/http`
@@ -321,19 +356,33 @@ Recommendation: A now, and an issue on graphdb for B.
     the software was not checked.
   - `-max-zip-bytes` is the largest zip that the evidence store accepts
     (default 1 GiB).
-  - An inventory has no collector binary. `graph load` puts the inventory
-    file in the evidence store and records the SHA-256 of the file itself as
-    the collector value, so the record names the file and nothing else.
-  - Exit codes: 0 when every host is verified and complete, 3 when a person
-    must read the result (a host is not verified or has a gap, and one
-    `Attention:` line names each such host), 1 on an error, 2 on a usage
-    error.
+  - The inventory, the zone register and the conduit list have no
+    collector binary. `graph load` puts each file in the evidence store and
+    records the SHA-256 of the file itself as the collector value, so the
+    record names the file and nothing else. The evidence store keeps a set
+    of collector SHA-256 values for each input (sorted, one for each line),
+    so one file can come from two collectors (for example, an empty
+    results file that two collectors gave).
+  - The load records the SHA-256 of the inventory, the zone register and the
+    conduit list, and the inventory version, in the `inputs` Meta node. Each
+    report names them. A version 2 inventory gives a note: no zones and no
+    OT firmware.
+  - Exit codes: 0 when every host that this load collected is verified and
+    complete, 3 when a person must read the result (a collected host is not
+    verified or has a gap, and one `Attention:` line names each such host),
+    1 on an error, 2 on a usage error. A host that no zip covers does not
+    change the exit code.
   - The order is the chain, then the store key, then the store lock, then
     the inputs. A bad record or a locked store stops the run before any input
     is read and before any evidence write.
 - `fiach graph paths -people P -customer RECORD -storekey K -store DIR
   -query reach-ot|blast|credential|conduit|vuln [-hops N] [-max N] -out FILE`:
-  FILE.json and FILE.md, with the coverage section first. `graph load` marks
+  FILE.json and FILE.md, with the coverage section first. The Markdown
+  coverage section lists the inventory hosts and the collected hosts. The
+  peers that the query touched are a count for each zone, and the JSON keeps
+  one entry for each peer. A host with no collection reads "not collected".
+  NOT VERIFIED is for a collection that failed the identity check. The hop
+  detail of a `REMOTE_LOGON` names the account by domain and name. `graph load` marks
   each host that has a YARA finding, so `blast` needs no extra input. A name
   that exists is refused. If the second file cannot be written, the first is
   removed, so a rerun is not refused. Exit 0 on success: a result with paths
@@ -354,7 +403,7 @@ line: the lowercase hex of HMAC-SHA256 (key = the store key, message =
 the customer ID off the disk in plain text and binds the key. `graph.Open`
 checks it while it holds the Fiach lock and before graphdb opens the folder:
 a new folder gets the marker (O_EXCL, mode 0600, fsync). A different marker,
-or graphdb files with no marker, is `graph.ErrWrongTenant`, and a malformed
+or a folder that holds any file and no marker, is `graph.ErrWrongTenant`, and a malformed
 marker is refused. `graph load` and `graph paths` print a plain message that
 names no customer, and exit 1. A wrong store key now shows as the same
 refusal, because the marker is an HMAC under the key. The store key file must
@@ -405,3 +454,15 @@ run covers `graph` on Windows.
   unsigned.
 - The alias table needs real (publisher, name) pairs from lab collections.
 - The graphdb upstream issue for the metrics build tag (option B above).
+- ReachOT and the other path queries cut a capped result by source key
+  order, so the cap can drop the paths of one source in favour of another
+  (M6).
+- The import guard judges only Fiach packages. It does not pin the set of
+  third-party packages that import `net`, so a new dependency with network
+  code would pass (A8).
+- On Windows, a UDP row of `netstat()` may have an empty `Raddr.IP`. This is
+  not verified (A5).
+- The Windows lab run: the VQL of the artifacts, the netstat `Raddr` and
+  protocol values, RDPAuth, and `graph` on Windows.
+- Before the first signed release: run `go mod vendor` and compare the
+  result with the vendored tree.
