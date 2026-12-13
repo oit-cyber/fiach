@@ -2158,3 +2158,73 @@ func TestLoad_NamesTheInventoryVersion(t *testing.T) {
 		t.Errorf("control: summary %d, result %d, want 3", sum.InventoryVersion, res.InventoryVersion)
 	}
 }
+
+const recOpenSSL = `{"id":"CVE-2099-0400","affected":[{"source":"cna","vendor":"openssl","product":"openssl","versions":[{"version":"1.0.0","status":"affected","lessThan":"3.0.0","versionType":"semver"}]}]}`
+
+// debianRow is a Linux package row: the source gives no publisher.
+func debianRow(name, version string) string {
+	return fmt.Sprintf(`{"Source":"debian","Publisher":"","Name":%q,"Version":%q}`, name, version) + "\n"
+}
+
+// linuxLoad loads WS-ENG-1 with the software rows, a bundle with the
+// OpenSSL record and an alias row for openssl.
+func linuxLoad(t *testing.T, software string) *loadEnv {
+	t.Helper()
+	e := newLoadEnv(t)
+	b, _, _ := bundleFile(t, recEditor, recOpenSSL)
+	aliases, err := cve.LoadAliases(strings.NewReader("source,publisher,name,cve_vendor,cve_product\ndebian,,openssl,openssl,openssl\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := baseRows(t)
+	rows[artifactSoftware] = software
+	in := e.input(e.ref(buildZip(t, wsEng1, rows), "WS-ENG-1"))
+	in.Bundle, in.Aliases = b, aliases
+	if _, err := e.s.Load(in); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	return e
+}
+
+func (e *loadEnv) cveOfDebian(name, version string) CVEResult {
+	e.t.Helper()
+	sw := e.node(LabelSoftware, "debian", "", name, version)
+	if sw == nil {
+		e.t.Fatalf("no Software node %s %s", name, version)
+	}
+	res, err := e.view().CVEResultOf(sw.ID)
+	if err != nil {
+		e.t.Fatalf("CVEResultOf: %v", err)
+	}
+	return res
+}
+
+// A Linux package with an alias row matches. One with no alias row and no
+// vendor is not checked: it is unchecked in query 5, never "not listed".
+func TestLoad_LinuxPackages(t *testing.T) {
+	e := linuxLoad(t, debianRow("openssl", "1.1.1")+debianRow("libexample", "1.0")+
+		`{"Source":"windows.programs","Publisher":"Example Software","Name":"Example Editor","Version":"2.5.0"}`+"\n")
+	if r := e.cveOfDebian("openssl", "1.1.1"); !r.Checked || !slices.Equal(cveIDs(r), []string{"CVE-2099-0400"}) || r.Matches[0].Rule != cve.RuleAlias {
+		t.Errorf("openssl = %+v, want checked and matched by alias", r)
+	}
+	r := e.cveOfDebian("libexample", "1.0")
+	if r.Checked || r.NotChecked != "not checked: no vendor" {
+		t.Errorf("libexample = %+v, want not checked: no vendor", r)
+	}
+	res, err := e.s.VulnerableSteppingStones(DefaultLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(res.Unchecked, Key(LabelHost, "WS-ENG-1")) {
+		t.Errorf("Unchecked = %v, want WS-ENG-1", res.Unchecked)
+	}
+	// Control: a product with a vendor and no matching CVE is checked.
+	if r := e.cveOf("Example Editor", "2.5.0"); !r.Checked || r.NotChecked != "" || len(r.Matches) != 0 {
+		t.Errorf("control: Example Editor = %+v, want checked with no match", r)
+	}
+	// Control: with only the aliased package the host is not unchecked.
+	c := linuxLoad(t, debianRow("openssl", "1.1.1"))
+	if res, err := c.s.VulnerableSteppingStones(DefaultLimits); err != nil || slices.Contains(res.Unchecked, Key(LabelHost, "WS-ENG-1")) {
+		t.Errorf("control: Unchecked = %v, %v", res.Unchecked, err)
+	}
+}

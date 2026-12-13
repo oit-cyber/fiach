@@ -131,6 +131,29 @@ func isPlaceholder(s string) bool {
 // usableName reports whether a vendor or product name can match anything.
 func usableName(s string) bool { return s != "" && s != "n/a" }
 
+// NoMatchReason returns why no record can ever match p, or "" when one can:
+// "no vendor" or "no product name" when that name is not usable and neither
+// an alias row nor a CPE names the product. A Linux package has no vendor,
+// so it can match only through an alias row. A caller reports such a product
+// as not checked, never as "not listed in the CVE data".
+func NoMatchReason(p Product, a *Aliases) string {
+	if v, n, ok := a.Lookup(p.Source, p.Vendor, p.Name); ok && usableName(normalise(v)) && usableName(normalise(n)) {
+		return ""
+	}
+	for _, c := range p.CPEs {
+		if _, ok := parseCPE(c); ok {
+			return ""
+		}
+	}
+	switch {
+	case !usableName(normalise(p.Vendor)):
+		return "no vendor"
+	case !usableName(normalise(p.Name)):
+		return "no product name"
+	}
+	return ""
+}
+
 // MatchRecord decides whether rec lists p. It tries CPE, then the alias table,
 // then the exact normalised name. ok is false if no entry lists the product
 // at the product's version.

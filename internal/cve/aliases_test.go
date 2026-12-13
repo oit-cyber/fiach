@@ -98,6 +98,7 @@ func FuzzLoadAliases(f *testing.F) {
 	f.Add(aliasHeader)
 	f.Add("")
 	f.Add(aliasHeader + "a,b,\"c\n\",d,e\n")
+	f.Add(aliasHeader + "debian,,openssl,openssl,openssl\n")
 	f.Fuzz(func(t *testing.T, in string) {
 		a, err := LoadAliases(strings.NewReader(in))
 		if err != nil {
@@ -135,5 +136,34 @@ func TestLoadAliases_SHA256NamesTheInputBytes(t *testing.T) {
 	var none *Aliases
 	if got := none.SHA256(); got != "" {
 		t.Errorf("nil table SHA256 = %q, want empty", got)
+	}
+}
+
+// The Linux sources give no publisher, so a debian or rhel row may leave the
+// publisher cell empty. Every other cell, and the publisher of every other
+// source, stays required.
+func TestLoadAliases_LinuxRowsNeedNoPublisher(t *testing.T) {
+	a, err := LoadAliases(stringsReader(aliasHeader + "debian,,openssl,openssl,openssl\nrhel,,openssl-libs,openssl,openssl\n"))
+	if err != nil {
+		t.Fatalf("Linux rows: %v", err)
+	}
+	if v, p, ok := a.Lookup("debian", "", "openssl"); !ok || v != "openssl" || p != "openssl" {
+		t.Errorf("debian lookup = %q %q %v", v, p, ok)
+	}
+	if _, _, ok := a.Lookup("rhel", "", "openssl-libs"); !ok {
+		t.Error("rhel lookup failed")
+	}
+	// Controls: the publisher of another source and the other cells of a
+	// Linux row stay required.
+	for name, row := range map[string]string{
+		"windows empty publisher": "windows.programs,,Example Editor,example,editor\n",
+		"debian empty name":       "debian,,,openssl,openssl\n",
+		"debian empty vendor":     "debian,,openssl,,openssl\n",
+		"rhel empty product":      "rhel,,openssl,openssl,\n",
+		"empty source":            ",,openssl,openssl,openssl\n",
+	} {
+		if _, err := LoadAliases(stringsReader(aliasHeader + row)); !errors.Is(err, ErrAliases) {
+			t.Errorf("%s: err = %v, want ErrAliases", name, err)
+		}
 	}
 }

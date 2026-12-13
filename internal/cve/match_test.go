@@ -396,3 +396,29 @@ func TestMatcherVersionIsSet(t *testing.T) {
 		t.Errorf("MatcherVersion = %q, want a non-empty text with no 0x1f", MatcherVersion)
 	}
 }
+
+// A Linux package has no vendor. It matches through an alias row, and with
+// no alias row it cannot match at all: NoMatchReason says why, so that a
+// caller reports it as not checked and never as "not listed".
+func TestMatch_LinuxPackageNeedsAnAlias(t *testing.T) {
+	rec := Record{ID: "CVE-2099-0400", Affected: []Affected{{Vendor: "openssl", Product: "openssl",
+		Versions: []Version{{Version: "1.0.0", Status: "affected", LessThan: "3.0.0", VersionType: "semver"}}}}}
+	pkg := Product{Source: "debian", Vendor: "", Name: "openssl", Version: "1.1.1"}
+	a, err := LoadAliases(stringsReader(aliasHeader + "debian,,openssl,openssl,openssl\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m, ok := MatchRecord(rec, pkg, a); !ok || m.Status != StatusAffected || m.Rule != RuleAlias {
+		t.Errorf("with an alias row: %+v %v, want affected by alias", m, ok)
+	}
+	if got := NoMatchReason(pkg, a); got != "" {
+		t.Errorf("NoMatchReason with an alias row = %q, want empty", got)
+	}
+	if got := NoMatchReason(pkg, nil); got != "no vendor" {
+		t.Errorf("NoMatchReason with no alias row = %q, want %q", got, "no vendor")
+	}
+	// Control: a product with a vendor can match by name.
+	if got := NoMatchReason(Product{Source: "windows.programs", Vendor: "Example", Name: "Editor"}, nil); got != "" {
+		t.Errorf("control: NoMatchReason = %q, want empty", got)
+	}
+}

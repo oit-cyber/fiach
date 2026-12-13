@@ -79,7 +79,18 @@ func (l *loader) addMatches(s *Store) error {
 	if err := l.addStoredProducts(s); err != nil {
 		return err
 	}
-	keys := slices.Sorted(maps.Keys(l.products))
+	// A product that no record can name (a Linux package with no alias row
+	// has no vendor) is stamped with the reason and not matched, so that it
+	// reads as not checked and never as "not listed in the CVE data".
+	unmatchable := map[string]string{}
+	var keys []string
+	for _, key := range slices.Sorted(maps.Keys(l.products)) {
+		if reason := cve.NoMatchReason(l.products[key], l.in.Aliases); reason != "" {
+			unmatchable[key] = reason
+			continue
+		}
+		keys = append(keys, key)
+	}
 	products := make([]cve.Product, len(keys))
 	for i, key := range keys {
 		products[i] = l.products[key]
@@ -130,11 +141,15 @@ func (l *loader) addMatches(s *Store) error {
 			textProp(basisText): text,
 		})
 	}
-	for _, key := range keys {
+	for key := range l.products {
 		// The node is in the plan so that its AFFECTED_BY edges find it. A
 		// stored node has no property to change here: the stamp comes later.
+		// cve_unchecked is "" for a product that the pass checked, so a
+		// stamp of an earlier basis never stays.
 		l.p.node(LabelSoftware, key, nil)
-		l.p.stamps[key] = map[string]storage.Value{"cve_basis": basis}
+		l.p.stamps[key] = map[string]storage.Value{
+			"cve_basis": basis, "cve_unchecked": storage.StringValue(unmatchable[key]),
+		}
 	}
 	for _, m := range matches {
 		from := nodeID{LabelSoftware, m.software}

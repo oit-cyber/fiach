@@ -28,6 +28,10 @@ type CVEResult struct {
 	// table and matcher) checked this Software node. A false Checked means "not checked against the CVE
 	// data", never "no CVE is listed": the other fields are then empty.
 	Checked bool
+	// NotChecked says why the CVE data could not check the product, for
+	// example "not checked: no vendor" for a Linux package with no alias
+	// row. It is set only when Checked is false for that reason.
+	NotChecked string
 	// Commit and Date name the bundle of the result.
 	Commit, Date string
 	// Matches are the AFFECTED_BY edges that the same bundle wrote, sorted by CVE ID.
@@ -63,6 +67,10 @@ func (v *View) CVEResultOf(software uint64) (CVEResult, error) {
 	}
 	if got, err := sw.Properties["cve_basis"].AsString(); err != nil || got != basis {
 		return CVEResult{}, nil
+	}
+	// The basis checked the product and found that no record can name it.
+	if reason := propString(sw.Properties, "cve_unchecked"); reason != "" {
+		return CVEResult{NotChecked: "not checked: " + reason}, nil
 	}
 	date, err := meta.Properties["date"].AsString()
 	if err != nil {

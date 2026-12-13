@@ -53,7 +53,9 @@ func normalise(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
 
 // LoadAliases reads the alias table: the header
 // `source,publisher,name,cve_vendor,cve_product`, then one row per alias.
-// It rejects the whole file on the first broken rule and repairs nothing.
+// Every cell is required, except the publisher of a row whose source is
+// debian or rhel: those sources give no publisher. It rejects the whole file
+// on the first broken rule and repairs nothing.
 func LoadAliases(r io.Reader) (*Aliases, error) {
 	data, err := io.ReadAll(io.LimitReader(r, MaxAliasBytes+1))
 	if err != nil {
@@ -93,8 +95,8 @@ func LoadAliases(r io.Reader) (*Aliases, error) {
 			}
 			continue
 		}
-		for _, c := range rec {
-			if strings.TrimSpace(c) == "" {
+		for i, c := range rec {
+			if strings.TrimSpace(c) == "" && (i != 1 || !noPublisherSource(rec[0])) {
 				return nil, aliasErr(line, "empty cell")
 			}
 			if strings.ContainsAny(c, "\r\n") {
@@ -108,6 +110,17 @@ func LoadAliases(r io.Reader) (*Aliases, error) {
 		// The CVE side keeps its spelling: only the comparison normalises.
 		a.m[k] = aliasValue{vendor: strings.TrimSpace(rec[3]), product: strings.TrimSpace(rec[4])}
 	}
+}
+
+// noPublisherSource reports whether a Software source gives no publisher:
+// the Linux package sources of Custom.Fiach.Software. Only their alias rows
+// may leave the publisher cell empty.
+func noPublisherSource(source string) bool {
+	switch normalise(source) {
+	case "debian", "rhel":
+		return true
+	}
+	return false
 }
 
 // scanAliasLines rejects bytes that the CSV reader would accept or skip
