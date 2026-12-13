@@ -32,6 +32,12 @@ var (
 	// ErrHashMismatch means a file given to Execute differs from the plan.
 	// The message names people_sha256 or inventory_sha256.
 	ErrHashMismatch = errors.New("respond: file does not match the plan")
+	// ErrLogLocked means another Execute holds the lock file of the log, or a
+	// crash left a stale one.
+	ErrLogLocked = errors.New("respond: the action log is locked")
+	// ErrBadPayload means a proposal or intent entry in the log has a payload
+	// with no readable request_id.
+	ErrBadPayload = errors.New("respond: a proposal or intent entry has an undecodable payload")
 	// ErrSinkFailed means the sink returned an error. The result entry records it.
 	ErrSinkFailed = errors.New("respond: the sink failed")
 )
@@ -104,6 +110,11 @@ type Config struct {
 // Execute runs the checks in order, then writes the intent, calls the sink
 // and writes the result. If the intent cannot be written, the sink is never
 // called. A token that reached the intent entry is used, whatever the sink does.
+//
+// Execute holds the lock file LogPath+".lock" from before the log scan until
+// after the log closes, so two calls cannot both pass the scan. If the lock
+// exists, Execute returns ErrLogLocked and leaves the lock alone. A crash
+// leaves a stale lock. The operator removes it by hand.
 func Execute(ctx context.Context, cfg Config) (Outcome, error) {
 	if cfg.People == nil || cfg.Inventory == nil || cfg.Sink == nil {
 		return Outcome{}, errors.New("respond: config lacks people, inventory or sink")
@@ -138,6 +149,11 @@ func Execute(ctx context.Context, cfg Config) (Outcome, error) {
 	if err := plan.CheckAsset(item, cfg.Inventory); err != nil {
 		return Outcome{}, err
 	}
+	unlock, err := lockLog(cfg.LogPath)
+	if err != nil {
+		return Outcome{}, err
+	}
+	defer unlock()
 	if err := checkLog(cfg, requestID); err != nil {
 		return Outcome{}, err
 	}
@@ -171,13 +187,33 @@ func deliver(ctx context.Context, cfg Config, l *actionlog.Log, tok approval.Tok
 		res = Result{RequestID: item.RequestID, Error: resultSinkFailed}
 		out = Outcome{}
 	}
-	if _, err := l.Append(actionlog.KindResult, cfg.Now, res); err != nil {
-		return out, fmt.Errorf("respond: write result: %w", err)
-	}
-	if sinkErr != nil {
+	_, appendErr := l.Append(actionlog.KindResult, cfg.Now, res)
+	switch {
+	case sinkErr != nil && appendErr != nil:
+		return Outcome{}, errors.Join(ErrSinkFailed, fmt.Errorf("respond: write result: %w", appendErr))
+	case sinkErr != nil:
 		return Outcome{}, ErrSinkFailed
+	case appendErr != nil:
+		return out, fmt.Errorf("respond: write result: %w", appendErr)
 	}
 	return out, nil
+}
+
+// lockLog creates the lock file with O_EXCL. The returned function removes
+// it. A lock that already exists is never removed here.
+func lockLog(logPath string) (func(), error) {
+	path := logPath + ".lock"
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) //nolint:gosec // the path is operator configuration
+	if errors.Is(err, os.ErrExist) {
+		return nil, ErrLogLocked
+	}
+	if err != nil {
+		return nil, fmt.Errorf("respond: create lock: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return nil, errors.Join(fmt.Errorf("respond: close lock: %w", err), os.Remove(path))
+	}
+	return func() { os.Remove(path) }, nil //nolint:errcheck,gosec // best effort: a stale lock is removed by hand
 }
 
 // tokenRequestID reads the request ID from the token. This read is only a
@@ -224,7 +260,12 @@ func scanLog(r io.Reader, pub ed25519.PublicKey, requestID string) error {
 		var p struct {
 			RequestID string `json:"request_id"`
 		}
-		if err := json.Unmarshal(e.Payload, &p); err != nil || p.RequestID != requestID {
+		// A signed entry that holds no request_id is not skipped: it could
+		// hide a used request. Refuse by rule name, with no payload bytes.
+		if err := json.Unmarshal(e.Payload, &p); err != nil {
+			return ErrBadPayload
+		}
+		if p.RequestID != requestID {
 			return nil
 		}
 		if e.Kind == actionlog.KindIntent {

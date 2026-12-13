@@ -338,8 +338,13 @@ func TestExecute_OTInInventoryRefused(t *testing.T) {
 	if _, err := approval.Verify(fx.cfg.Token, people, fx.req, signed.Operator, now); err != nil {
 		t.Fatalf("token should verify: %v", err)
 	}
-	if _, err := Execute(context.Background(), fx.cfg); err == nil {
-		t.Fatal("Execute accepted an OT asset")
+	// CheckAsset returns a plain error, so compare its text.
+	want := plan.CheckAsset(signed.Body.Items[0], inv)
+	if want == nil {
+		t.Fatal("control: CheckAsset accepted the OT asset")
+	}
+	if _, err := Execute(context.Background(), fx.cfg); err == nil || err.Error() != want.Error() {
+		t.Fatalf("err = %v, want the CheckAsset error %v", err, want)
 	}
 	if fx.sink.calls != 0 {
 		t.Errorf("sink calls = %d, want 0", fx.sink.calls)
@@ -379,8 +384,8 @@ func TestExecute_SinkErrorRecorded(t *testing.T) {
 	fx := newFixture(t)
 	fx.cfg.Sink = failing{}
 	_, err := Execute(context.Background(), fx.cfg)
-	if err == nil {
-		t.Fatal("want an error")
+	if !errors.Is(err, ErrSinkFailed) {
+		t.Fatalf("err = %v, want ErrSinkFailed", err)
 	}
 	if strings.Contains(err.Error(), "secret") {
 		t.Errorf("error carries sink text: %v", err)
@@ -393,7 +398,7 @@ func TestExecute_SinkErrorRecorded(t *testing.T) {
 	if err := json.Unmarshal(es[2].Payload, &res); err != nil {
 		t.Fatal(err)
 	}
-	if res.Sent || res.Error == "" || strings.Contains(res.Error, "secret") {
+	if res != (Result{RequestID: fx.item.RequestID, Error: "sink-failed"}) {
 		t.Errorf("result = %+v", res)
 	}
 	// The failed attempt consumed the token.
@@ -435,5 +440,124 @@ func TestExecute_LogKeyMustMatchPeopleList(t *testing.T) {
 	}
 	if !bytes.Equal(before, after) {
 		t.Error("log changed")
+	}
+}
+
+// plainSink has no DryRun method.
+type plainSink struct{ calls int }
+
+func (p *plainSink) Send(ctx context.Context, a Action) (Outcome, error) {
+	p.calls++
+	return DryRunSink{}.Send(ctx, a)
+}
+
+func TestExecute_SinkWithoutDryRunMethodIsNotDryRun(t *testing.T) {
+	fx := newFixture(t)
+	ps := &plainSink{}
+	fx.cfg.Sink = ps
+	if _, err := Execute(context.Background(), fx.cfg); err != nil {
+		t.Fatal(err)
+	}
+	es := readLog(t, fx.cfg.LogPath)
+	var in Intent
+	if err := json.Unmarshal(es[1].Payload, &in); err != nil {
+		t.Fatal(err)
+	}
+	if in.DryRun || ps.calls != 1 {
+		t.Errorf("DryRun = %v, calls = %d", in.DryRun, ps.calls)
+	}
+}
+
+func TestExecute_UndecodablePayloadRefused(t *testing.T) {
+	for _, k := range []actionlog.Kind{actionlog.KindProposal, actionlog.KindIntent} {
+		fx := newFixture(t)
+		l, err := actionlog.Open(fx.cfg.LogPath, kLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A signed entry whose payload is a string, not an object.
+		if _, err := l.Append(k, now, "not an object"); err != nil {
+			t.Fatal(err)
+		}
+		if err := l.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_, err = Execute(context.Background(), fx.cfg)
+		if err == nil || errors.Is(err, ErrNoProposal) || errors.Is(err, ErrAlreadyUsed) {
+			t.Errorf("kind %s: err = %v, want a payload error", k, err)
+		}
+		if fx.sink.calls != 0 {
+			t.Errorf("kind %s: sink calls = %d, want 0", k, fx.sink.calls)
+		}
+	}
+}
+
+func TestDeliver_IntentWriteFailureNeverCallsSink(t *testing.T) {
+	fx := newFixture(t)
+	tok, err := approval.Verify(fx.cfg.Token, fx.cfg.People, fx.req, fx.signed.Operator, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Positive control: an open log reaches the sink.
+	open, err := actionlog.Open(fx.cfg.LogPath, kLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := deliver(context.Background(), fx.cfg, open, tok, fx.signed, fx.item); err != nil {
+		t.Fatal(err)
+	}
+	if err := open.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if fx.sink.calls != 1 {
+		t.Fatalf("control: sink calls = %d, want 1", fx.sink.calls)
+	}
+	closed, err := actionlog.Open(fx.cfg.LogPath, kLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := closed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := deliver(context.Background(), fx.cfg, closed, tok, fx.signed, fx.item); err == nil {
+		t.Fatal("deliver succeeded with a closed log")
+	}
+	if fx.sink.calls != 1 {
+		t.Errorf("sink calls = %d, want still 1", fx.sink.calls)
+	}
+}
+
+func TestExecute_LockHeldRefused(t *testing.T) {
+	fx := newFixture(t)
+	lock := fx.cfg.LogPath + ".lock"
+	if err := os.WriteFile(lock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(fx.cfg.LogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Execute(context.Background(), fx.cfg); !errors.Is(err, ErrLogLocked) {
+		t.Fatalf("err = %v, want ErrLogLocked", err)
+	}
+	after, err := os.ReadFile(fx.cfg.LogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fx.sink.calls != 0 || !bytes.Equal(before, after) {
+		t.Errorf("sink calls = %d, log changed = %v", fx.sink.calls, !bytes.Equal(before, after))
+	}
+	if _, err := os.Stat(lock); err != nil {
+		t.Errorf("lock not left in place: %v", err)
+	}
+	// Positive control: with no lock, Execute runs and removes its own lock.
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Execute(context.Background(), fx.cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(lock); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("lock left behind: %v", err)
 	}
 }
