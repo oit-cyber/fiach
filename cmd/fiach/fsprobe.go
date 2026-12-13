@@ -39,11 +39,31 @@ func requireHardLinks(dir string) error {
 	p2 := filepath.Join(dir, second)
 	var refusal error
 	if err := linkFile(p1, p2); err != nil {
-		refusal = errors.New("the case folder must be on a disk that supports hard links (not FAT or exFAT)")
+		refusal = &linkRefusal{cause: linkCause(err)}
 	}
 	// The second name exists only when the link worked. Removing it on
 	// every path keeps the folder listing the same as before the probe.
 	return errors.Join(refusal, removeProbe(p1), removeProbe(p2))
+}
+
+// linkRefusal is the refusal text for a failed link. It keeps the errno, so a
+// full disk or a permission fault stays visible to errors.Is. It never keeps
+// the probe paths, which are random names of no use to the operator.
+type linkRefusal struct{ cause error }
+
+func (*linkRefusal) Error() string {
+	return "the case folder must be on a disk that supports hard links (not FAT or exFAT)"
+}
+
+func (r *linkRefusal) Unwrap() error { return r.cause }
+
+// linkCause returns the errno inside a *os.LinkError, without its paths.
+func linkCause(err error) error {
+	var le *os.LinkError
+	if errors.As(err, &le) {
+		return le.Err
+	}
+	return err
 }
 
 // probeName gives a name that real files do not use, so the probe never

@@ -119,3 +119,31 @@ func TestRequireHardLinks_RemoveFailureIsReturned(t *testing.T) {
 		t.Fatalf("removal error not kept: %v", err)
 	}
 }
+
+// A link can fail for a cause other than FAT, for example a full disk. The
+// refusal text stays the same, and the cause stays reachable through Unwrap.
+func TestRequireHardLinks_KeepsTheLinkCause(t *testing.T) {
+	orig := linkFile
+	linkFile = func(oldname, newname string) error {
+		return &os.LinkError{Op: "link", Old: oldname, New: newname, Err: syscall.ENOSPC}
+	}
+	t.Cleanup(func() { linkFile = orig })
+	dir := t.TempDir()
+	err := requireHardLinks(dir)
+	const want = "the case folder must be on a disk that supports hard links (not FAT or exFAT)"
+	if err == nil || err.Error() != want {
+		t.Fatalf("err = %v, want %q", err, want)
+	}
+	if !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("errors.Is(err, ENOSPC) = false: the cause is dropped")
+	}
+	// Positive control: the check can fail. The cause is not any errno.
+	if errors.Is(err, syscall.EPERM) {
+		t.Fatalf("errors.Is(err, EPERM) = true: the check cannot tell causes apart")
+	}
+	// The path of the probe file stays out of the error chain.
+	var le *os.LinkError
+	if errors.As(err, &le) {
+		t.Fatalf("the *os.LinkError (with its paths) is in the chain: %v", le)
+	}
+}
