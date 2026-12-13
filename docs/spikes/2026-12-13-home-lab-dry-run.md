@@ -1,6 +1,7 @@
 # Spike: home-lab dry run of the triage kit
 
-Date: 2026-12-13. Branch `feat/hunter-killer-slice-1` at 75c529b.
+Date: 2026-12-13. Branch `feat/hunter-killer-slice-1` at 75c529b, then
+the artifact commit after it.
 
 **Question.** Can a responder go from one offline collection zip to one
 approved IT dry run and one refused OT item with only the `fiach` binary and
@@ -18,6 +19,7 @@ lab step.
 | H2 | The OT plan shows only the recovery text and approve refuses it | Confirmed | Both OT items: `refused ("ot-or-unknown-asset")` and the six recovery lines. `approve`: exit 1, `refused: plan: item is not class it`, no token file. |
 | H3 | A second respond is refused and the log keeps its bytes | Confirmed | Exit 1, `the request already has an intent in the action log`. Log SHA-256 equal before and after. |
 | H4 | Each input of a step is in the output of an earlier step | Partly confirmed | The zip SHA-256 is in `report.md`. The request ID is in the `plan` output. The people list must be built by hand (see surprises). |
+| H5 | A real Velociraptor 0.77.4 collection with `artifacts/Custom.Fiach.YaraHits.yaml` runs through every step | Confirmed on Linux | `artifacts collect` on this Fedora host: 2 file hits, 1 process hit, end row. `assess`: identity verified, end row yes, row counts agree, one gap (not root). Plan, approve, respond and replay as in H1 to H3. The marker process was alive after `respond`. Log: 6 proposals, 1 intent, 1 result. |
 
 Log after the run: seq 1 to 4 proposals (2 needs-approval, 2 refuse),
 seq 5 intent (`dry_run` true), seq 6 result (`sent` false).
@@ -29,12 +31,24 @@ seq 5 intent (`dry_run` true), seq 6 result (`sent` false).
   stamps no VCS data, so every test used a short version. Only a run of the
   real binary found it. Fixed in 75c529b with a test that gives `versionOf`
   the shape of a release build.
-- **No collection artifact exists.** The parser reads the columns of
-  `Custom.Fiach.YaraHits` (`ClientId`, `Fqdn`, `Rule`, `TargetKind`, `Pid`,
-  `ProcessStartTime`, `FilePath`, `FileSHA256`), a rule-set SHA-256
-  parameter and the `{"FiachEnd":"fiach.end.v1"}` end row. The fixture zip
-  was made to match. No artifact YAML is in the repo, so a real host cannot
-  make a zip that Fiach reads as complete. This blocks the lab run.
+- **No collection artifact existed.** The fixture zip was made to match the
+  parser, and no artifact YAML was in the repo. Now
+  `artifacts/Custom.Fiach.YaraHits.yaml` gives the columns, the `Rules`
+  parameter and the end row, and `TestArtifact_MatchesTheRowContract`
+  keeps it in step with the parser.
+- **The collector matches itself.** The collector holds the rules text in
+  its own memory, so `proc_yara` on its own PID always matches. With the
+  default `ProcessRegex` of `.`, every collection would propose to kill the
+  collector's PID, which is free or reused once it exits. The artifact
+  excludes `getpid()`.
+- **Velociraptor fails in silence.** A relative `--output` path opens from
+  `/`, the failure is logged at INFO, and the exit status is 0 with no zip.
+  Without root, `proc_yara` logs "permission denied" at INFO and gives no
+  row. Always pass an absolute `--output` path and check that the zip
+  exists.
+- **Process start times have whole seconds.** `pslist` gives
+  `CreateTime` to the second on Linux. The later delivery task compares PID
+  and start time on the host, so it must compare at the same precision.
 - **The people list is built by hand.** `keygen` prints one row. The
   operator must add `format,fiach.people.v1`, the `log_key` line and the
   header `key_id,person,roles,public_key_hex` in that order. The usage text
@@ -54,13 +68,13 @@ seq 5 intent (`dry_run` true), seq 6 result (`sent` false).
 
 ## Recommendation
 
-**Verdict:** proceed after one blocking task.
+**Verdict:** proceed. The blocker is resolved for Linux.
 
-1. Write and verify the `Custom.Fiach.YaraHits` artifact YAML against a
-   real Velociraptor 0.77.4 build (the open task 9 follow-up). This blocks
-   the lab run.
-2. Run the lab runbook below on one Windows or Linux lab host.
-3. Then packaging. Add a `keygen -people` helper (or a runbook template)
+1. Run the lab runbook below on one Linux lab host as root, then on one
+   Windows lab host as Administrator. The Windows run is not verified: the
+   `Rules` argument on a Windows command line and the default glob need a
+   check.
+2. Then packaging. Add a `keygen -people` helper (or a runbook template)
    and a `fiach log verify` command there.
 
 **Open questions.**
@@ -81,23 +95,47 @@ result is a finding: record it and stop.
   recorded.
 - The Velociraptor 0.77.4 binary, with its SHA-256 recorded (the collector
   hash for step 4).
-- The verified `Custom.Fiach.YaraHits` artifact (blocking task 1).
+- The `artifacts/` folder from the repo, which holds
+  `Custom.Fiach.YaraHits.yaml`.
 - Three people or three key files: operator, approver, log.
 
 ### 1. Plant the benign sample (lab host)
 
-Put a file with the benign YARA test string on the lab host. Record its path
-and SHA-256.
+Write `rules.yar`:
 
-### 2. Build the offline collector (lab)
+```
+rule Fiach_Lab_Benign_Marker
+{
+    strings:
+        $m = "FIACH-LAB-BENIGN-MARKER-7f3c"
+    condition:
+        $m
+}
+```
 
-Build an offline collector for `Custom.Fiach.YaraHits` with the rule set.
-Record the rule set SHA-256.
+Put a file that holds `FIACH-LAB-BENIGN-MARKER-7f3c` under the scan path.
+Record its path and SHA-256. For a process hit, start a process that holds
+the marker in memory, for example
+`python3 -c 'm = "FIACH-LAB-" + "BENIGN-MARKER-7f3c"; import time; time.sleep(1200)'`.
+The marker is built from two parts, so the command line alone does not
+match.
 
-### 3. Collect (lab host)
+### 2. Collect (lab host, as root)
 
-Run the collector. Copy the zip to the responder laptop. Record the zip
-SHA-256 with `sha256sum`.
+```sh
+velociraptor --definitions /abs/path/artifacts artifacts collect \
+  Custom.Fiach.YaraHits --args Rules="$(cat rules.yar)" \
+  --args PathGlobs="Glob
+/home/**" --output /abs/path/collection.zip
+```
+
+The `--output` path must be absolute. Check that the zip exists: a bad
+path gives exit 0 and no zip.
+
+### 3. Move the zip
+
+Copy the zip to the responder laptop. Record the zip SHA-256 with
+`sha256sum`, and the Velociraptor binary SHA-256 for `-collector-sha256`.
 
 ### 4. Assess
 
