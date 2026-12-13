@@ -12,6 +12,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 )
 
 // MaxRecordLen bounds one record read through a Ref, so a hostile Ref cannot
@@ -32,9 +34,17 @@ var (
 	ErrNotFound = errors.New("evidence: input not found")
 	// ErrStoreCorrupt means stored bytes no longer match their hash name.
 	ErrStoreCorrupt = errors.New("evidence: stored input does not match its hash")
-	// ErrCollectorMismatch means an input's recorded provenance differs.
-	ErrCollectorMismatch = errors.New("evidence: input already recorded with a different collector hash")
+	// ErrCollectorMismatch means the collector set of an input does not hold
+	// the collector that a reference names.
+	ErrCollectorMismatch = errors.New("evidence: the collector is not in the recorded collector set of the input")
+	// ErrBadCollectorRecord means a collector record is not a sorted set of
+	// lowercase hex SHA-256 lines with no repeat.
+	ErrBadCollectorRecord = errors.New("evidence: the collector record is not a sorted set of SHA-256 lines")
 )
+
+// maxRecordTries bounds the read, change and check cycles of one collector
+// record update, so that a record that keeps changing cannot hold Put.
+const maxRecordTries = 8
 
 // Input describes one stored input file.
 type Input struct {
@@ -58,7 +68,11 @@ type Ref struct {
 
 // Store is a content-addressed store of raw input files. Each input lives at
 // inputs/<first two hex>/<sha256>, mode 0400, beside a <sha256>.collector file
-// that names the collector binary which produced it.
+// that names the collector binaries which produced it: one SHA-256 for each
+// line, sorted, with no repeat, the lines joined by a newline and no newline
+// at the end. A record of one collector is the bare hash, which is also the
+// record of an earlier build. The same bytes can come from two collectors (an
+// empty artifact is the same few bytes in every zip), so every pair is kept.
 type Store struct {
 	root    string
 	maxSize int64
@@ -84,8 +98,8 @@ func Open(root string, maxSize int64) (*Store, error) {
 }
 
 // Put stores r and records the SHA-256 of the collector that produced it.
-// Storing the same bytes again is a no-op, unless the collector differs: the
-// same input cannot have two provenances, so that is refused.
+// Storing the same bytes again adds the collector to the collector set of the
+// input, and changes nothing when the set already holds it.
 func (s *Store) Put(r io.Reader, collectorSHA256 string) (in Input, err error) {
 	if !IsSHA256Hex(collectorSHA256) {
 		return Input{}, fmt.Errorf("%w: collector %q", ErrInvalidHash, collectorSHA256)
@@ -181,70 +195,111 @@ func verifyStored(path, wantSHA string) (err error) {
 	return nil
 }
 
-// recordCollector writes the collector hash for an input the first time, and
-// refuses a different hash later. The record is written in full to a temp
-// file and published with Link, so a crash or a concurrent Put can never
-// observe an empty or partial record at the final path.
-func (s *Store) recordCollector(inputSHA, collectorSHA string) (err error) {
-	recorded, err := s.Collector(inputSHA)
-	if err == nil {
-		return checkCollector(inputSHA, recorded, collectorSHA)
+// recordCollector adds the collector hash to the collector set of an input.
+// The first record is written in full to a temp file and published with Link,
+// so that no reader sees an empty or partial record. A later collector
+// replaces the record with a rename of a full temp file. Each cycle reads the
+// record again, so a concurrent Put that published first is seen and its
+// collector kept.
+func (s *Store) recordCollector(inputSHA, collectorSHA string) error {
+	path := s.inputPath(inputSHA) + ".collector"
+	for range maxRecordTries {
+		set, err := s.Collectors(inputSHA)
+		switch {
+		case err == nil && slices.Contains(set, collectorSHA):
+			return nil
+		case err == nil:
+			i, _ := slices.BinarySearch(set, collectorSHA)
+			if err := s.writeRecord(path, slices.Insert(set, i, collectorSHA), true); err != nil {
+				return err
+			}
+		case errors.Is(err, ErrNotFound):
+			if err := s.writeRecord(path, []string{collectorSHA}, false); err != nil {
+				return err
+			}
+		default:
+			return err
+		}
 	}
-	if !errors.Is(err, ErrNotFound) {
-		return err
-	}
+	return fmt.Errorf("evidence: input %s: the collector record kept changing", inputSHA)
+}
 
+// writeRecord writes a collector set to a temp file and puts it at path: by
+// rename when replace is true, else by Link, which leaves a record that a
+// concurrent Put published first in place.
+func (s *Store) writeRecord(path string, set []string, replace bool) (err error) {
 	tmp, err := os.CreateTemp(filepath.Join(s.root, "tmp"), "collector-*")
 	if err != nil {
 		return fmt.Errorf("evidence: temp collector record: %w", err)
 	}
 	tmpPath := tmp.Name()
 	defer func() {
-		if rmErr := os.Remove(tmpPath); rmErr != nil && err == nil {
+		// A rename moved the temp file, so only a Link or a failure leaves it.
+		if rmErr := os.Remove(tmpPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) && err == nil {
 			err = fmt.Errorf("evidence: remove temp collector record: %w", rmErr)
 		}
 	}()
-	_, writeErr := tmp.WriteString(collectorSHA)
+	_, writeErr := tmp.WriteString(strings.Join(set, "\n"))
 	syncErr := tmp.Sync()
 	closeErr := tmp.Close()
 	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
 		return fmt.Errorf("evidence: write collector record: %w", err)
 	}
-	existed, err := publish(tmpPath, s.inputPath(inputSHA)+".collector")
-	if err != nil || !existed {
+	if !replace {
+		_, err := publish(tmpPath, path)
 		return err
 	}
-	// A concurrent Put published first. Its record is complete, so one
-	// comparison settles it.
-	recorded, err = s.Collector(inputSHA)
-	if err != nil {
-		return err
+	if err := os.Chmod(tmpPath, 0o400); err != nil {
+		return fmt.Errorf("evidence: make the collector record read-only: %w", err)
 	}
-	return checkCollector(inputSHA, recorded, collectorSHA)
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("evidence: replace the collector record: %w", err)
+	}
+	return syncDir(filepath.Dir(path))
 }
 
-// Collector returns the collector hash recorded for an input, or
-// ErrNotFound when the input has no record.
-func (s *Store) Collector(inputSHA string) (string, error) {
+// Collectors returns the collector set of an input, sorted, or ErrNotFound
+// when the input has no record. A record that is not a sorted set of
+// lowercase hex SHA-256 lines with no repeat is refused with
+// ErrBadCollectorRecord: a tampered record must not widen the provenance.
+func (s *Store) Collectors(inputSHA string) ([]string, error) {
 	// The error omits inputSHA: it is caller input and may be hostile.
 	if !IsSHA256Hex(inputSHA) {
-		return "", fmt.Errorf("%w: input hash", ErrInvalidHash)
+		return nil, fmt.Errorf("%w: input hash", ErrInvalidHash)
 	}
 	//nolint:gosec // G304: inputSHA is 64 lowercase hex (checked above), so
 	// the path cannot leave the store.
 	b, err := os.ReadFile(s.inputPath(inputSHA) + ".collector")
 	if errors.Is(err, os.ErrNotExist) {
-		return "", fmt.Errorf("%w: %s", ErrNotFound, inputSHA)
+		return nil, fmt.Errorf("%w: %s", ErrNotFound, inputSHA)
 	}
 	if err != nil {
-		return "", fmt.Errorf("evidence: input %s: read collector record: %w", inputSHA, err)
+		return nil, fmt.Errorf("evidence: input %s: read collector record: %w", inputSHA, err)
 	}
-	return string(b), nil
+	set := strings.Split(string(b), "\n")
+	for i, c := range set {
+		if !IsSHA256Hex(c) || (i > 0 && set[i-1] >= c) {
+			return nil, fmt.Errorf("%w: input %s, line %d", ErrBadCollectorRecord, inputSHA, i+1)
+		}
+	}
+	return set, nil
 }
 
-func checkCollector(inputSHA, recorded, want string) error {
-	if recorded != want {
-		return fmt.Errorf("%w: input %s recorded %q, not %q", ErrCollectorMismatch, inputSHA, recorded, want)
+// Collector returns the first collector hash, in sorted order, of the
+// collector set of an input, or ErrNotFound when the input has no record. A
+// caller that must cite one collector for the input, such as the collector
+// of the artifact files in a zip, gets the same one on every call.
+func (s *Store) Collector(inputSHA string) (string, error) {
+	set, err := s.Collectors(inputSHA)
+	if err != nil {
+		return "", err
+	}
+	return set[0], nil
+}
+
+func checkCollector(inputSHA string, set []string, want string) error {
+	if !slices.Contains(set, want) {
+		return fmt.Errorf("%w: input %s, collector %q", ErrCollectorMismatch, inputSHA, want)
 	}
 	return nil
 }
@@ -256,7 +311,7 @@ func (s *Store) Read(ref Ref) (_ []byte, err error) {
 		return nil, err
 	}
 
-	recorded, err := s.Collector(ref.InputSHA256)
+	recorded, err := s.Collectors(ref.InputSHA256)
 	if err != nil {
 		return nil, err
 	}

@@ -263,3 +263,15 @@ func TestAnalyse_MatchesRun(t *testing.T) {
 		t.Errorf("zip sha %q, report %q", got.ZipSHA256, want.Collection.ZipSHA256)
 	}
 }
+
+// Two zips from two collector binaries, each with no YARA hit, hold the same
+// results file. The second assess must not fail on it.
+func TestRun_TwoCollectorsSameEmptyResults(t *testing.T) {
+	cfg := config(t, "WS-OFF-17")
+	run(t, collectionZipFor(t, velociraptor.EndRow, fixtureHostID), cfg)
+	cfg.CollectorSHA256 = strings.Repeat("d", 64)
+	other := collectionZipFor(t, velociraptor.EndRow, "00000000-0000-4000-8000-000000000099")
+	if _, err := Run(bytes.NewReader(other), cfg); err != nil {
+		t.Fatalf("Run with a second collector: %v", err)
+	}
+}

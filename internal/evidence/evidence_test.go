@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -120,15 +121,97 @@ func TestOpen_RefusesSizeLimitThatOverflows(t *testing.T) {
 	}
 }
 
-func TestPut_DifferentCollectorForSameInputIsRefused(t *testing.T) {
+// The same bytes can come from two collector binaries: an empty artifact is
+// the same few bytes in every zip. The record keeps both, and a reference
+// with either collector reads back. A collector that never stored the input
+// is still refused.
+func TestPut_SecondCollectorJoinsTheSet(t *testing.T) {
 	s := newStore(t, 1<<20)
 	data := []byte("x\n")
+	other := strings.Repeat("ab", 32)
+	if _, err := s.Put(bytes.NewReader(data), other); err != nil {
+		t.Fatal(err)
+	}
+	in, err := s.Put(bytes.NewReader(data), collector)
+	if err != nil {
+		t.Fatalf("Put with a second collector: %v", err)
+	}
+	if in.CollectorSHA256 != collector {
+		t.Errorf("Input.CollectorSHA256 = %s, want the collector of this Put", in.CollectorSHA256)
+	}
+	// A repeat adds nothing.
 	if _, err := s.Put(bytes.NewReader(data), collector); err != nil {
 		t.Fatal(err)
 	}
-	other := strings.Repeat("ab", 32)
-	if _, err := s.Put(bytes.NewReader(data), other); !errors.Is(err, ErrCollectorMismatch) {
-		t.Errorf("err = %v, want ErrCollectorMismatch", err)
+	got, err := s.Collectors(in.SHA256)
+	want := []string{other, collector}
+	slices.Sort(want)
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("Collectors = %v, %v; want %v", got, err, want)
+	}
+	for _, c := range want {
+		ref := Ref{InputSHA256: in.SHA256, CollectorSHA256: c, Offset: 0, Length: 1, RecordSHA256: sum([]byte("x"))}
+		if _, err := s.Read(ref); err != nil {
+			t.Errorf("Read with collector %s: %v", c, err)
+		}
+	}
+	// Positive control: a third collector is refused.
+	ref := Ref{InputSHA256: in.SHA256, CollectorSHA256: strings.Repeat("cd", 32), Offset: 0, Length: 1, RecordSHA256: sum([]byte("x"))}
+	if _, err := s.Read(ref); !errors.Is(err, ErrCollectorMismatch) {
+		t.Errorf("Read with a collector not in the set: err = %v, want ErrCollectorMismatch", err)
+	}
+}
+
+// writeRecord replaces the collector record of an input with body.
+func writeRecord(t *testing.T, s *Store, inputSHA, body string) {
+	t.Helper()
+	path := s.inputPath(inputSHA) + ".collector"
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCollectors_RefusesATamperedRecord(t *testing.T) {
+	a, b := strings.Repeat("ab", 32), strings.Repeat("cd", 32)
+	for name, body := range map[string]string{
+		"not hex":       a + "\n" + strings.Repeat("zz", 32),
+		"upper case":    strings.ToUpper(a),
+		"unsorted":      b + "\n" + a,
+		"duplicate":     a + "\n" + a,
+		"empty line":    a + "\n\n" + b,
+		"trailing line": a + "\n",
+		"empty":         "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newStore(t, 1<<20)
+			in, err := s.Put(strings.NewReader("data"), collector)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeRecord(t, s, in.SHA256, body)
+			if _, err := s.Collectors(in.SHA256); !errors.Is(err, ErrBadCollectorRecord) {
+				t.Errorf("Collectors: err = %v, want ErrBadCollectorRecord", err)
+			}
+			if _, err := s.Put(strings.NewReader("data"), collector); !errors.Is(err, ErrBadCollectorRecord) {
+				t.Errorf("Put: err = %v, want ErrBadCollectorRecord", err)
+			}
+		})
+	}
+	// Positive control: a record of an earlier build (one hash, no newline)
+	// and a sorted set of two both read.
+	s := newStore(t, 1<<20)
+	in, err := s.Put(strings.NewReader("data"), collector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{a, a + "\n" + b} {
+		writeRecord(t, s, in.SHA256, body)
+		if got, err := s.Collectors(in.SHA256); err != nil || len(got) != strings.Count(body, "\n")+1 {
+			t.Errorf("control: Collectors(%q) = %v, %v", body, got, err)
+		}
 	}
 }
 
