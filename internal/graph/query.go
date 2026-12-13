@@ -114,13 +114,19 @@ type Result struct {
 	Flows        []UndeclaredFlow
 	Vulns        []VulnPath
 	UnknownPeers []Path
+	// UnknownZoneFlows holds the undeclared flows with an end in the zone
+	// "unknown". They have their own list so that many unknown peers cannot
+	// push a known crossing out of Flows.
+	UnknownZoneFlows []UndeclaredFlow
 	// Capped: a list of paths, bridges, flows or vulns was cut to Max.
-	// PeersCapped: UnknownPeers was cut to Max.
-	Capped      bool
-	PeersCapped bool
-	Coverage    []HostCoverage
-	CVE         cve.End
-	Unchecked   []string
+	// PeersCapped: UnknownPeers was cut to Max. UnknownZoneFlowsCapped:
+	// UnknownZoneFlows was cut to Max.
+	Capped                 bool
+	PeersCapped            bool
+	UnknownZoneFlowsCapped bool
+	Coverage               []HostCoverage
+	CVE                    cve.End
+	Unchecked              []string
 	// Hosts describes each host that the other fields name, by Host key, so
 	// that a report can name a peer by its address.
 	Hosts map[string]HostRef
@@ -225,7 +231,7 @@ func namedHosts(res Result) map[string]bool {
 			keys[k] = true
 		}
 	}
-	for _, f := range res.Flows {
+	for _, f := range slices.Concat(res.Flows, res.UnknownZoneFlows) {
 		keys[f.From], keys[f.To] = true, true
 	}
 	for _, k := range res.Unchecked {
@@ -557,7 +563,9 @@ func (w *walker) bridgeOf(account uint64, use *accountUse) (Bridge, bool, error)
 
 // UndeclaredConduits answers: which FLOWS_TO edges cross between two zones
 // with no matching CONDUIT (from zone, to zone, protocol and port). A flow
-// with an end in no known zone is reported with the zone "unknown". It checks
+// with an end in no known zone is reported with the zone "unknown", in
+// UnknownZoneFlows. The known crossings with an OT zone come first in Flows,
+// so that the cap drops an IT-only crossing before one into OT. It checks
 // one hop and does no path search.
 func (s *Store) UndeclaredConduits(l Limits) (Result, error) {
 	w, err := s.begin(l)
@@ -568,12 +576,16 @@ func (s *Store) UndeclaredConduits(l Limits) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
+	otZones, err := w.otZones()
+	if err != nil {
+		return Result{}, err
+	}
 	hosts, err := w.candidates()
 	if err != nil {
 		return Result{}, err
 	}
 	seen := map[uint64]bool{}
-	var flows []UndeclaredFlow
+	var flows, unknown []UndeclaredFlow
 	for _, h := range hosts {
 		for _, read := range []func(uint64, ...string) ([]*storage.Edge, error){w.v.VisibleOutgoing, w.v.VisibleIncoming} {
 			edges, err := read(h.id, EdgeFlowsTo)
@@ -589,17 +601,56 @@ func (s *Store) UndeclaredConduits(l Limits) (Result, error) {
 				if err != nil {
 					return Result{}, err
 				}
-				flows = append(flows, found...)
+				for _, f := range found {
+					if f.FromZone == unknownZone || f.ToZone == unknownZone {
+						unknown = append(unknown, f)
+					} else {
+						flows = append(flows, f)
+					}
+				}
 			}
 		}
 	}
+	intoOT := func(f UndeclaredFlow) bool { return otZones[f.FromZone] || otZones[f.ToZone] }
 	slices.SortFunc(flows, func(a, b UndeclaredFlow) int {
-		return cmp.Or(cmp.Compare(a.From, b.From), cmp.Compare(a.To, b.To),
-			cmp.Compare(a.FromZone, b.FromZone), cmp.Compare(a.ToZone, b.ToZone), cmp.Compare(a.Service, b.Service))
+		// true sorts first: a crossing with an OT zone.
+		if c := cmp.Compare(btoi(!intoOT(a)), btoi(!intoOT(b))); c != 0 {
+			return c
+		}
+		return flowOrder(a, b)
 	})
+	slices.SortFunc(unknown, flowOrder)
 	res := Result{Query: "undeclared-conduit"}
 	res.Flows, res.Capped = capList(flows, l.Max)
+	res.UnknownZoneFlows, res.UnknownZoneFlowsCapped = capList(unknown, l.Max)
 	return w.finish(res)
+}
+
+func flowOrder(a, b UndeclaredFlow) int {
+	return cmp.Or(cmp.Compare(a.From, b.From), cmp.Compare(a.To, b.To),
+		cmp.Compare(a.FromZone, b.FromZone), cmp.Compare(a.ToZone, b.ToZone), cmp.Compare(a.Service, b.Service))
+}
+
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// otZones returns the IDs of the zones whose class is OT.
+func (w *walker) otZones() (map[string]bool, error) {
+	nodes, err := w.s.gs.GetNodesByLabelForTenant(w.s.tenant, LabelZone)
+	if err != nil {
+		return nil, errors.New("graph: read Zone nodes")
+	}
+	out := map[string]bool{}
+	for _, n := range nodes {
+		if propString(n.Properties, "class") == "OT" {
+			out[propString(n.Properties, "id")] = true
+		}
+	}
+	return out, nil
 }
 
 // declaredConduits returns the services of each conduit, by "from zone" and

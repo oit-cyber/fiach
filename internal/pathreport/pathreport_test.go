@@ -508,3 +508,34 @@ func TestPathReport_VulnLineNamesTheSoftware(t *testing.T) {
 		t.Errorf("the JSON lacks the software: %+v, %v", rep.Vulns, err)
 	}
 }
+
+// The flows with an end in no known zone have their own section, JSON list
+// and cap line. Neither list is dropped.
+func TestPathReport_UnknownZoneFlowsHaveTheirOwnList(t *testing.T) {
+	r := reachResult()
+	r.Query = "undeclared-conduit"
+	r.Paths = nil
+	r.Flows = []graph.UndeclaredFlow{{From: keyWS, To: keyPLC, FromZone: "it-lan", ToZone: "ot-cell", Service: "tcp/502", Refs: []evidence.Ref{ref(1)}}}
+	r.UnknownZoneFlows = []graph.UndeclaredFlow{{From: keyWS, To: keyPeer, FromZone: "it-lan", ToZone: "unknown", Service: "tcp/443", Refs: []evidence.Ref{ref(2)}}}
+	r.UnknownZoneFlowsCapped = true
+	out := md(t, r)
+	for _, want := range []string{
+		"## Flows with an end in no known zone",
+		"service `\"tcp/443\"`",
+		"service `\"tcp/502\"`",
+		"- The list of flows with an end in no known zone is capped at",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the report lacks %q:\n%s", want, out)
+		}
+	}
+	var rep Report
+	if err := json.Unmarshal(js(t, r), &rep); err != nil || len(rep.UnknownZoneFlows) != 1 || len(rep.Flows) != 1 || !rep.UnknownZoneFlowsCapped {
+		t.Errorf("JSON: flows %d, unknown-zone flows %d, capped %v, err %v", len(rep.Flows), len(rep.UnknownZoneFlows), rep.UnknownZoneFlowsCapped, err)
+	}
+	// Control: with no unknown-zone flow the section says so.
+	r.UnknownZoneFlows, r.UnknownZoneFlowsCapped = nil, false
+	if out := md(t, r); !strings.Contains(out, "No undeclared flow has an end in no known zone.") || strings.Contains(out, "tcp/443") {
+		t.Errorf("control: the empty section is wrong:\n%s", out)
+	}
+}

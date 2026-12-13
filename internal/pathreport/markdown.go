@@ -55,6 +55,9 @@ func (r Report) markdownCoverage(p printer) {
 	if r.PeersCapped {
 		p("- The list of unknown peers is capped at %d. More unknown peers exist.", r.ResultCap)
 	}
+	if r.UnknownZoneFlowsCapped {
+		p("- The list of flows with an end in no known zone is capped at %d. More such flows exist.", r.ResultCap)
+	}
 	if r.CVELoaded {
 		p("- CVE data as of %s, commit %s, %d records, %d unparsed.", text(r.CVEDataAsOf), text(r.CVECommit), r.CVERecords, r.CVEUnparsed)
 	} else {
@@ -222,9 +225,20 @@ func (r Report) markdownFlows(p printer) {
 	p("## Undeclared conduits")
 	p("")
 	if len(r.Flows) == 0 {
-		p("No flow between zones lacks a declared conduit in the collected connections.")
+		p("No flow between known zones lacks a declared conduit in the collected connections.")
 	}
-	for _, f := range r.Flows {
+	r.flowLines(p, r.Flows)
+	p("")
+	p("## Flows with an end in no known zone")
+	p("")
+	if len(r.UnknownZoneFlows) == 0 {
+		p("No undeclared flow has an end in no known zone.")
+	}
+	r.flowLines(p, r.UnknownZoneFlows)
+}
+
+func (r Report) flowLines(p printer, flows []Flow) {
+	for _, f := range flows {
 		p("- %s (zone %s) to %s (zone %s), service %s", r.label(f.From), code(f.FromZone), r.label(f.To), code(f.ToZone), code(f.Service))
 		evidenceLines(p, "  ", f.Evidence)
 	}

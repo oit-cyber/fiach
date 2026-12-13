@@ -44,9 +44,11 @@ type Report struct {
 	CVERecords  int    `json:"cve_records"`
 	CVEUnparsed int    `json:"cve_unparsed"`
 	// Capped: the list of results was cut to ResultCap. PeersCapped: the list of
-	// unknown peers was cut. Each is stated on its own.
-	Capped      bool `json:"capped"`
-	PeersCapped bool `json:"unknown_peers_capped"`
+	// unknown peers was cut. UnknownZoneFlowsCapped: the list of flows with an
+	// end in no known zone was cut. Each is stated on its own.
+	Capped                 bool `json:"capped"`
+	PeersCapped            bool `json:"unknown_peers_capped"`
+	UnknownZoneFlowsCapped bool `json:"unknown_zone_flows_capped"`
 	// Inputs are the SHA-256 values of the input files of the last load.
 	Inputs Inputs `json:"inputs"`
 	// InventoryVersion is the header version of the inventory of the last
@@ -59,6 +61,7 @@ type Report struct {
 	UnknownPeers     []Path          `json:"unknown_peers"`
 	Bridges          []Bridge        `json:"bridges"`
 	Flows            []Flow          `json:"undeclared_flows"`
+	UnknownZoneFlows []Flow          `json:"unknown_zone_flows"`
 	Vulns            []Vuln          `json:"vulnerabilities"`
 	// Unchecked holds the host keys whose software or firmware the CVE data did
 	// not check.
@@ -208,7 +211,7 @@ func Build(r graph.Result, now time.Time, toolVersion string) Report {
 		HopLimit: r.Limits.Hops, ResultCap: r.Limits.Max,
 		CVELoaded: r.CVE.End != "", CVEDataAsOf: r.CVE.Date, CVECommit: r.CVE.Commit,
 		CVERecords: r.CVE.Records, CVEUnparsed: r.CVE.Unparsed,
-		Capped: r.Capped, PeersCapped: r.PeersCapped,
+		Capped: r.Capped, PeersCapped: r.PeersCapped, UnknownZoneFlowsCapped: r.UnknownZoneFlowsCapped,
 		Inputs:    Inputs{Inventory: r.Inputs.Inventory, Zones: r.Inputs.Zones, Conduits: r.Inputs.Conduits},
 		Hosts:     make(map[string]Host, len(r.Hosts)),
 		Unchecked: slices.Clone(r.Unchecked),
@@ -245,11 +248,8 @@ func Build(r graph.Result, now time.Time, toolVersion string) Report {
 			ITEvidence: evidenceOf(b.ITRefs), OTEvidence: evidenceOf(b.OTRefs),
 		})
 	}
-	for _, f := range r.Flows {
-		rep.Flows = append(rep.Flows, Flow{
-			From: f.From, To: f.To, FromZone: f.FromZone, ToZone: f.ToZone, Service: f.Service, Evidence: evidenceOf(f.Refs),
-		})
-	}
+	rep.Flows = flowsOf(r.Flows)
+	rep.UnknownZoneFlows = flowsOf(r.UnknownZoneFlows)
 	for _, v := range r.Vulns {
 		vuln := Vuln{
 			Path: pathOf(v.Path), Host: v.Host, CVE: v.CVE, Status: v.Status, CVEDataAsOf: r.CVE.Date,
@@ -337,6 +337,16 @@ func asciiJSON(b []byte) []byte {
 			continue
 		}
 		out = fmt.Appendf(out, `\u%04x`, r)
+	}
+	return out
+}
+
+func flowsOf(flows []graph.UndeclaredFlow) []Flow {
+	var out []Flow
+	for _, f := range flows {
+		out = append(out, Flow{
+			From: f.From, To: f.To, FromZone: f.FromZone, ToZone: f.ToZone, Service: f.Service, Evidence: evidenceOf(f.Refs),
+		})
 	}
 	return out
 }

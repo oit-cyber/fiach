@@ -10,7 +10,8 @@ import (
 	"github.com/oit-cyber/fiach/internal/cve"
 )
 
-// flowsFrom returns the undeclared flows whose source is the host key.
+// flowsFrom returns the undeclared flows, of both lists, whose source is the
+// host key.
 func flowsFrom(t *testing.T, s *site, key string) int {
 	t.Helper()
 	res, err := s.s.UndeclaredConduits(DefaultLimits)
@@ -18,7 +19,7 @@ func flowsFrom(t *testing.T, s *site, key string) int {
 		t.Fatalf("UndeclaredConduits: %v", err)
 	}
 	n := 0
-	for _, f := range res.Flows {
+	for _, f := range slices.Concat(res.Flows, res.UnknownZoneFlows) {
 		if f.From == key {
 			n++
 		}

@@ -704,18 +704,51 @@ func TestUndeclaredConduits_UnknownZoneReported(t *testing.T) {
 	s.collect("WS-ENG-1", wsEng1, map[string]string{artifactConnections: conn("192.0.2.10", "2001:db8::99", 443)})
 	s.load()
 	res, err := s.s.UndeclaredConduits(DefaultLimits)
-	if err != nil || len(res.Flows) != 1 {
-		t.Fatalf("flows = %+v (err %v), want the unknown-zone flow", res.Flows, err)
+	if err != nil || len(res.UnknownZoneFlows) != 1 || len(res.Flows) != 0 {
+		t.Fatalf("flows = %+v, unknown-zone flows = %+v (err %v), want one unknown-zone flow", res.Flows, res.UnknownZoneFlows, err)
 	}
-	if f := res.Flows[0]; f.ToZone != unknownZone || f.FromZone != "it-lan" {
+	if f := res.UnknownZoneFlows[0]; f.ToZone != unknownZone || f.FromZone != "it-lan" {
 		t.Errorf("flow = %+v, want a to zone of %q", f, unknownZone)
 	}
 	// Positive control: a flow inside one zone is not a crossing.
 	c := newSite(t, invWS, invWS2)
 	c.collect("WS-ENG-1", wsEng1, map[string]string{artifactConnections: conn("192.0.2.10", "192.0.2.11", 445)})
 	c.load()
-	if res, err := c.s.UndeclaredConduits(DefaultLimits); err != nil || len(res.Flows) != 0 {
+	if res, err := c.s.UndeclaredConduits(DefaultLimits); err != nil || len(res.Flows)+len(res.UnknownZoneFlows) != 0 {
 		t.Errorf("control: flows = %+v (err %v), want none inside a zone", res.Flows, err)
+	}
+}
+
+// Many flows to unknown peers must not push a known crossing into OT out of
+// the capped list: the unknown-zone flows have their own list and cap flag,
+// and the known crossings put the ones with an OT zone first.
+func TestUndeclaredConduits_UnknownPeersCannotHideAnOTCrossing(t *testing.T) {
+	s := newSite(t, invWS, invJump, invP1)
+	ws := ""
+	for i := 1; i <= 4; i++ {
+		ws += conn("192.0.2.10", fmt.Sprintf("2001:db8::%d", i), 443)
+	}
+	ws += conn("192.0.2.10", "203.0.113.5", 3389) // it-lan to dmz: no OT zone
+	s.collect("WS-ENG-1", wsEng1, map[string]string{artifactConnections: ws})
+	s.collect("JUMP-1", jump1, map[string]string{artifactConnections: conn("203.0.113.5", "198.51.100.20", 502)})
+	s.load()
+	res, err := s.s.UndeclaredConduits(Limits{Hops: DefaultLimits.Hops, Max: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Flows) != 1 || res.Flows[0].ToZone != "ot-cell" || !res.Capped {
+		t.Errorf("flows = %+v capped %v, want the dmz to ot-cell crossing first and the list capped", res.Flows, res.Capped)
+	}
+	if len(res.UnknownZoneFlows) != 1 || !res.UnknownZoneFlowsCapped {
+		t.Errorf("unknown-zone flows = %+v capped %v, want one and capped", res.UnknownZoneFlows, res.UnknownZoneFlowsCapped)
+	}
+	// Control: with room for all, both lists are whole and not capped.
+	all, err := s.s.UndeclaredConduits(DefaultLimits)
+	if err != nil || len(all.Flows) != 2 || len(all.UnknownZoneFlows) != 4 || all.Capped || all.UnknownZoneFlowsCapped {
+		t.Errorf("control: flows %d, unknown-zone %d, capped %v %v (err %v)", len(all.Flows), len(all.UnknownZoneFlows), all.Capped, all.UnknownZoneFlowsCapped, err)
+	}
+	if len(all.Flows) == 2 && (all.Flows[0].ToZone != "ot-cell" || all.Flows[1].ToZone != "dmz") {
+		t.Errorf("control: order = %+v, want the OT crossing first", all.Flows)
 	}
 }
 
