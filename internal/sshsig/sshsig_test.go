@@ -326,3 +326,41 @@ func decodeArmour(t testing.TB, in []byte) []byte {
 	}
 	return raw
 }
+
+func TestVerifyReader_MatchesVerify(t *testing.T) {
+	sig, _, msg := golden(t)
+	pub := goldenKey(t)
+
+	digest, err := VerifyReader(sig, pub, ns, bytes.NewReader(msg))
+	if err != nil {
+		t.Fatalf("VerifyReader(golden) = %v, want nil", err)
+	}
+	if want := sha512.Sum512(msg); digest != want {
+		t.Fatal("VerifyReader digest differs from SHA-512 of the message")
+	}
+
+	// Positive control: a changed byte must fail both paths.
+	bad := bytes.Clone(msg)
+	bad[0] ^= 1
+	if err := Verify(sig, pub, ns, bad); !errors.Is(err, ErrBadSignature) {
+		t.Fatalf("Verify(changed) = %v, want ErrBadSignature", err)
+	}
+	if _, err := VerifyReader(sig, pub, ns, bytes.NewReader(bad)); !errors.Is(err, ErrBadSignature) {
+		t.Fatalf("VerifyReader(changed) = %v, want ErrBadSignature", err)
+	}
+	if _, err := VerifyReader(sig, pub, "other@ns", bytes.NewReader(msg)); !errors.Is(err, ErrNamespace) {
+		t.Fatalf("VerifyReader(namespace) = %v, want ErrNamespace", err)
+	}
+}
+
+type failingReader struct{}
+
+func (failingReader) Read([]byte) (int, error) { return 0, errors.New("disk gone") }
+
+func TestVerifyReader_ReadErrorIsNotASignatureResult(t *testing.T) {
+	sig, _, _ := golden(t)
+	_, err := VerifyReader(sig, goldenKey(t), ns, failingReader{})
+	if err == nil || errors.Is(err, ErrBadSignature) {
+		t.Fatalf("VerifyReader(read error) = %v, want a read error", err)
+	}
+}

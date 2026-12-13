@@ -2,8 +2,13 @@ package asset
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/csv"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"net/netip"
 	"os"
 	"slices"
 	"strings"
@@ -424,5 +429,457 @@ func TestInventory_ByID(t *testing.T) {
 		if got.Known || got.Class != ClassOT || got.InScope || got.ID != "NOPE" {
 			t.Errorf("%s: ByID = %+v, want unknown OT out of scope with ID NOPE", name, got)
 		}
+	}
+}
+
+const headerV3 = "asset_id,client_id,fqdn,zone_class,critical,in_scope,host_id,ips,zone,vendor,product,firmware\n"
+
+func TestLoad_Version3Columns(t *testing.T) {
+	inv, rej := load(t, headerV3+"PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3 fd00::5,z-ot-1,Example Controls,exampleplc,4.2.1\n")
+	if len(rej) != 0 {
+		t.Fatalf("rejections = %+v", rej)
+	}
+	a := inv.ByID("PLC-01")
+	if !a.Known || len(a.IPs) != 2 || a.IPs[0] != netip.MustParseAddr("10.1.2.3") || a.IPs[1] != netip.MustParseAddr("fd00::5") {
+		t.Fatalf("IPs = %v, want 10.1.2.3 and fd00::5", a.IPs)
+	}
+	if a.Zone != "z-ot-1" || a.Vendor != "Example Controls" || a.Product != "exampleplc" || a.Firmware != "4.2.1" {
+		t.Fatalf("asset = %+v", a)
+	}
+}
+
+func TestLoad_Version2StillLoads(t *testing.T) {
+	data, err := os.ReadFile("testdata/inventory_v2.csv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv, rej, err := Load(bytes.NewReader(data))
+	if err != nil || len(rej) != 0 {
+		t.Fatalf("rej=%+v err=%v", rej, err)
+	}
+	a := inv.ByID("WS-ENG-01")
+	if !a.Known || len(a.IPs) != 0 || a.Zone != "" || a.Vendor != "" || a.Product != "" || a.Firmware != "" {
+		t.Fatalf("version 2 asset = %+v, want no version 3 fields", a)
+	}
+}
+
+func TestLoad_Version3Fixture(t *testing.T) {
+	data, err := os.ReadFile("testdata/inventory_v3.csv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv, rej, err := Load(bytes.NewReader(data))
+	if err != nil || len(rej) != 0 {
+		t.Fatalf("rej=%+v err=%v", rej, err)
+	}
+	if n := len(inv.All()); n != 3 {
+		t.Fatalf("All() has %d assets, want 3", n)
+	}
+}
+
+func TestLoad_DuplicateIPRejectsFile(t *testing.T) {
+	for name, second := range map[string]string{
+		"same address":          "10.1.2.3",
+		"IPv4-mapped IPv6 form": "::ffff:10.1.2.3",
+	} {
+		t.Run(name, func(t *testing.T) {
+			inv, rej, err := Load(strings.NewReader(headerV3 +
+				"PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z-ot-1,,,\n" +
+				"PLC-02,,plc-02.plant.example,OT,no,yes,," + second + ",z-ot-1,,,\n"))
+			if err == nil || !strings.Contains(err.Error(), "ips") || !strings.Contains(err.Error(), "lines 2 and 3") {
+				t.Fatalf("err = %v, want a duplicate ips error naming lines 2 and 3", err)
+			}
+			if inv != nil || rej != nil {
+				t.Fatalf("inv=%v rej=%+v, want none", inv, rej)
+			}
+		})
+	}
+}
+
+func TestLoad_BadIPRejectsRow(t *testing.T) {
+	for name, ips := range map[string]string{
+		"incomplete address": "10.1.2",
+		"empty element":      "10.1.2.3  fd00::5",
+		"trailing space":     "10.1.2.3 ",
+		"zoned address":      "fe80::1%eth0",
+		"repeated address":   "10.1.2.3 10.1.2.3",
+	} {
+		t.Run(name, func(t *testing.T) {
+			inv, rej := load(t, headerV3+"PLC-01,,plc-01.plant.example,OT,yes,yes,,"+ips+",z-ot-1,,,\n")
+			if len(rej) != 1 || rej[0].Line != 2 || !strings.Contains(rej[0].Err.Error(), "ips") {
+				t.Fatalf("rejections = %+v, want line 2, column ips", rej)
+			}
+			if inv.ByID("PLC-01").Known {
+				t.Error("a rejected row still produced a known asset")
+			}
+		})
+	}
+}
+
+// The vendor, product and firmware columns take up to 256 bytes each. The
+// zone column holds a zone ID (see TestLoad_ZoneCellIsAZoneID).
+func TestLoad_V3TextColumnLimit(t *testing.T) {
+	fields := []string{"PLC-01", "", "plc-01.plant.example", "OT", "yes", "yes", "", "10.1.2.3", "z", "v", "p", "f"}
+	columnAt := map[string]int{"vendor": 9, "product": 10, "firmware": 11}
+	for column, i := range columnAt {
+		t.Run(column, func(t *testing.T) {
+			atLimit := slices.Clone(fields)
+			atLimit[i] = strings.Repeat("x", 256)
+			if _, rej := load(t, headerV3+strings.Join(atLimit, ",")+"\n"); len(rej) != 0 {
+				t.Fatalf("256 bytes rejected: %+v", rej)
+			}
+			over := slices.Clone(fields)
+			over[i] = strings.Repeat("x", 257)
+			inv, rej := load(t, headerV3+strings.Join(over, ",")+"\n")
+			if len(rej) != 1 || rej[0].Line != 2 || !strings.Contains(rej[0].Err.Error(), column) {
+				t.Fatalf("rejections = %+v, want line 2, column %s", rej, column)
+			}
+			if inv.ByID("PLC-01").Known {
+				t.Error("a rejected row still produced a known asset")
+			}
+		})
+	}
+}
+
+// A zone cell is empty or a zone ID of the register's form. Any other text
+// cannot name a register zone, so the row is rejected: a typo must not leave
+// an asset in no zone without notice.
+func TestLoad_ZoneCellIsAZoneID(t *testing.T) {
+	row := func(zone string) string {
+		return headerV3 + "PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3," + zone + ",,,\n"
+	}
+	for name, zone := range map[string]string{
+		"space":     `"ot cell"`,
+		"slash":     "ot/cell",
+		"65 bytes":  strings.Repeat("z", 65),
+		"bidi mark": "ot\u202ecell",
+		"control":   "ot\x01cell",
+		"comma":     `"ot,cell"`,
+		"non-ASCII": "zone\u00e9",
+		"formula":   "=cmd",
+	} {
+		t.Run(name, func(t *testing.T) {
+			inv, rej := load(t, row(zone))
+			if len(rej) != 1 || rej[0].Line != 2 || !strings.Contains(rej[0].Err.Error(), "zone") {
+				t.Fatalf("rejections = %+v, want line 2, column zone", rej)
+			}
+			if strings.Contains(rej[0].Err.Error(), strings.Trim(zone, `"`)) {
+				t.Errorf("the error holds the cell: %v", rej[0].Err)
+			}
+			if inv.ByID("PLC-01").Known {
+				t.Error("a rejected row still produced a known asset")
+			}
+		})
+	}
+	// Positive control: an empty cell, a zone ID and 64 bytes load.
+	for _, zone := range []string{"", "ot-cell", "Zone_1.a-b", strings.Repeat("z", 64)} {
+		if inv, rej := load(t, row(zone)); len(rej) != 0 || inv.ByID("PLC-01").Zone != zone {
+			t.Errorf("control: zone %q: rej=%+v", zone, rej)
+		}
+	}
+}
+
+func TestLoad_HeaderErrorNamesVersions(t *testing.T) {
+	_, _, err := Load(strings.NewReader("id,client,fqdn,zone,critical,scope\nA1,C.aabbccddeeff0011,a.example,IT,no,yes,\n"))
+	if err == nil || !strings.Contains(err.Error(), "version 2") || !strings.Contains(err.Error(), "version 3") {
+		t.Fatalf("err = %v, want one naming version 2 and version 3", err)
+	}
+}
+
+func TestLookup_CarriesVersion3Fields(t *testing.T) {
+	inv, rej := load(t, headerV3+"PLC-01,C.0123456789abcdef,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z-ot-1,Example Controls,exampleplc,4.2.1\n")
+	if len(rej) != 0 {
+		t.Fatalf("rejections = %+v", rej)
+	}
+	a := inv.Lookup("C.0123456789abcdef")
+	if !a.Known || len(a.IPs) != 1 || a.Zone != "z-ot-1" || a.Vendor != "Example Controls" || a.Product != "exampleplc" || a.Firmware != "4.2.1" {
+		t.Fatalf("Lookup = %+v", a)
+	}
+}
+
+func TestLookup_UnknownCarriesNoVersion3Fields(t *testing.T) {
+	inv, _ := load(t, headerV3+"PLC-01,C.0123456789abcdef,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z-ot-1,Example Controls,exampleplc,4.2.1\n")
+	a := inv.Lookup("C.9999999999999999")
+	if a.Known || a.IPs != nil || a.Zone != "" || a.Vendor != "" || a.Product != "" || a.Firmware != "" {
+		t.Fatalf("unknown Lookup = %+v, want no version 3 fields", a)
+	}
+}
+
+func TestVerifyCollection_CarriesVersion3Fields(t *testing.T) {
+	inv, rej := load(t, headerV3+"PLC-01,,plc-01.plant.example,OT,yes,yes,"+hostIDA+",10.1.2.3 fd00::5,z-ot-1,Example Controls,exampleplc,4.2.1\n")
+	if len(rej) != 0 {
+		t.Fatalf("rejections = %+v", rej)
+	}
+	a := inv.VerifyCollection(zipKey, "PLC-01", Observed{Hostname: "plc-01", Fqdn: "plc-01.plant.example", HostID: hostIDA})
+	if !a.Verified || len(a.IPs) != 2 || a.Zone != "z-ot-1" || a.Vendor != "Example Controls" || a.Product != "exampleplc" || a.Firmware != "4.2.1" {
+		t.Fatalf("verified asset = %+v", a)
+	}
+}
+
+// An unverified host is a separate record, so it carries no version 3 field
+// from the asset its responder claimed.
+func TestVerifyCollection_UnverifiedCarriesNoVersion3Fields(t *testing.T) {
+	inv, rej := load(t, headerV3+"PLC-01,,plc-01.plant.example,OT,yes,yes,"+hostIDA+",10.1.2.3 fd00::5,z-ot-1,Example Controls,exampleplc,4.2.1\n")
+	if len(rej) != 0 {
+		t.Fatalf("rejections = %+v", rej)
+	}
+	for name, seen := range map[string]Observed{
+		"hostname differs": {Hostname: "plc-02", Fqdn: "plc-01.plant.example", HostID: hostIDA},
+		"host id differs":  {Hostname: "plc-01", Fqdn: "plc-01.plant.example", HostID: hostIDB},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := inv.VerifyCollection(zipKey, "PLC-01", seen)
+			if a.Known || !a.Unverified || a.IPs != nil || a.Zone != "" || a.Vendor != "" || a.Product != "" || a.Firmware != "" {
+				t.Fatalf("unverified asset = %+v, want no version 3 fields", a)
+			}
+		})
+	}
+	a := inv.VerifyCollection(zipKey, "NOPE", Observed{})
+	if a.IPs != nil || a.Zone != "" || a.Vendor != "" || a.Product != "" || a.Firmware != "" {
+		t.Fatalf("unknown asset = %+v, want no version 3 fields", a)
+	}
+}
+
+func TestInventory_ByIP(t *testing.T) {
+	inv, rej := load(t, headerV3+
+		"PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3 fd00::5,z-ot-1,,,\n"+
+		"WS-02,,ws-02.corp.example,IT,no,yes,,10.9.9.9,z-it-1,,,\n")
+	if len(rej) != 0 {
+		t.Fatalf("rejections = %+v", rej)
+	}
+	a, ok := inv.ByIP(netip.MustParseAddr("fd00::5"))
+	if !ok || a.ID != "PLC-01" || a.Zone != "z-ot-1" {
+		t.Fatalf("ByIP(fd00::5) = %+v, %v", a, ok)
+	}
+	// The IPv4-mapped form names the same host as the IPv4 address.
+	if a, ok := inv.ByIP(netip.MustParseAddr("::ffff:10.9.9.9")); !ok || a.ID != "WS-02" || a.Class != ClassIT {
+		t.Fatalf("ByIP(mapped) = %+v, %v", a, ok)
+	}
+	if _, ok := inv.ByIP(netip.MustParseAddr("10.1.2.4")); ok {
+		t.Error("ByIP found an address no row gives")
+	}
+	if _, ok := (*Inventory)(nil).ByIP(netip.MustParseAddr("10.1.2.3")); ok {
+		t.Error("nil Inventory found an address")
+	}
+	// ByIP returns a copy: changing the returned addresses leaves the inventory alone.
+	a.IPs[0] = netip.Addr{}
+	if again, _ := inv.ByIP(netip.MustParseAddr("fd00::5")); again.IPs[0] != netip.MustParseAddr("10.1.2.3") {
+		t.Errorf("ByIP shares its address slice: second call = %v", again.IPs)
+	}
+}
+
+func TestInventory_AllSortedByID(t *testing.T) {
+	inv, rej := load(t, headerV3+
+		"WS-02,,ws-02.corp.example,IT,no,yes,,10.9.9.9,z-it-1,,,\n"+
+		"PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z-ot-1,,,\n")
+	if len(rej) != 0 {
+		t.Fatalf("rejections = %+v", rej)
+	}
+	all := inv.All()
+	if len(all) != 2 || all[0].ID != "PLC-01" || all[1].ID != "WS-02" {
+		t.Fatalf("All() = %+v, want PLC-01 then WS-02", all)
+	}
+	if n := len((*Inventory)(nil).All()); n != 0 {
+		t.Errorf("nil Inventory All() has %d assets", n)
+	}
+}
+
+func TestLoad_RecordsRowSpan(t *testing.T) {
+	row1 := "PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z-ot-1,Example Controls,exampleplc,2.1.0"
+	// A quoted cell may hold a line break. The row ends at the record's end.
+	row2 := "PLC-02,,plc-02.plant.example,OT,no,yes,,10.1.2.4,z-ot-2,\"Example\nControls\",exampleplc,2.2.0"
+	row3 := "PLC-03,,plc-03.plant.example,OT,no,yes,,10.1.2.5,z-ot-3,,,"
+	// A byte-order mark, a blank line and mixed line endings must not move the span.
+	file := "\ufeff" + headerV3 + "\n" + row1 + "\n\n\r\n" + row2 + "\r\n" + row3
+	inv, rej := load(t, file)
+	if len(rej) != 0 {
+		t.Fatalf("rejections = %+v", rej)
+	}
+	want := map[string]string{"PLC-01": row1, "PLC-02": row2, "PLC-03": row3}
+	for id, text := range want {
+		a := inv.ByID(id)
+		if a.RowLength == 0 {
+			t.Fatalf("%s has no row span", id)
+		}
+		got := file[a.RowOffset : a.RowOffset+a.RowLength]
+		if got != text {
+			t.Errorf("%s span reads %q, want %q", id, got, text)
+		}
+		if sum := sha256.Sum256([]byte(got)); a.RowSHA256 != hex.EncodeToString(sum[:]) {
+			t.Errorf("%s RowSHA256 = %q", id, a.RowSHA256)
+		}
+	}
+	if got := inv.ByID("PLC-02").RowLine; got != 6 {
+		t.Errorf("PLC-02 RowLine = %d, want 6 (the line that the row starts on)", got)
+	}
+	// Positive control: the span of the first row is not the span of the last.
+	if inv.ByID("PLC-01").RowOffset == inv.ByID("PLC-03").RowOffset {
+		t.Error("control: two rows share one span")
+	}
+}
+
+// A row that ends in a carriage return before its line terminator keeps that
+// carriage return in its last cell (the CSV reader removes only the final
+// "\r\n"), so the span must keep it too.
+func TestLoad_RowSpanKeepsCarriageReturnOfLastCell(t *testing.T) {
+	row := "PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z-ot-1,Example Controls,exampleplc,2.1.0\r"
+	file := headerV3 + "\n" + row + "\r\n"
+	inv, rej := load(t, file)
+	if len(rej) != 0 {
+		t.Fatalf("rejections = %+v", rej)
+	}
+	a := inv.ByID("PLC-01")
+	if a.Firmware != "2.1.0\r" {
+		t.Fatalf("control: Firmware = %q, want the cell to keep its carriage return", a.Firmware)
+	}
+	if got := file[a.RowOffset : a.RowOffset+a.RowLength]; got != row {
+		t.Errorf("span reads %q, want %q", got, row)
+	}
+	// Positive control: a plain CRLF row loses only its terminator.
+	plain := "PLC-02,,plc-02.plant.example,OT,no,yes,,10.1.2.4,z-ot-1,,,"
+	file = headerV3 + "\n" + plain + "\r\n"
+	inv, _ = load(t, file)
+	if a := inv.ByID("PLC-02"); file[a.RowOffset:a.RowOffset+a.RowLength] != plain {
+		t.Errorf("control: plain CRLF span = %q", file[a.RowOffset:a.RowOffset+a.RowLength])
+	}
+}
+
+func FuzzLoad(f *testing.F) {
+	v2, err := os.ReadFile("testdata/inventory_v2.csv")
+	if err != nil {
+		f.Fatal(err)
+	}
+	v3, err := os.ReadFile("testdata/inventory_v3.csv")
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(v2)
+	f.Add(v3)
+	f.Add([]byte(headerV3 + "PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3 10.1.2.3,z,,,\n"))
+	f.Add([]byte(headerV3 + "PLC-01,,plc-01.plant.example,OT,yes,yes,," + ipsCell(maxIPsPerRow+1) + ",z,,,\n"))
+	f.Add([]byte(headerV3 +
+		"PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z,,,\n" +
+		"PLC-02,,plc-02.plant.example,OT,no,yes,,10.1.2.3,z,,,\n"))
+	f.Add([]byte(headerV3 + "PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z,,,2.1.0\r\r\n"))
+	f.Add([]byte(headerV3 + "PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z,,,2.1.0\r\r"))
+	f.Add([]byte(headerV3 + "PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z,,,2.1.0\r"))
+	// A zone cell that is no zone ID, and one at the 64-byte limit.
+	f.Add([]byte(headerV3 + "PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,\"ot cell\",,,\n"))
+	f.Add([]byte(headerV3 + "PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3," + strings.Repeat("z", 64) + ",,,\n"))
+	// Empty lines before and after a row: the span must hold the row only.
+	f.Add([]byte(headerV3 + "\n\r\nPLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z,,,2.1.0\r\n\n"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		inv, _, err := Load(bytes.NewReader(data))
+		if err != nil {
+			return
+		}
+		rows := rowsByLine(t, data)
+		// A file that loads gives each address to at most one asset.
+		owner := map[netip.Addr]string{}
+		for _, a := range inv.All() {
+			for _, ip := range a.IPs {
+				if prev, dup := owner[ip]; dup {
+					t.Fatalf("%v is on assets %q and %q", ip, prev, a.ID)
+				}
+				owner[ip] = a.ID
+				if got, ok := inv.ByIP(ip); !ok || got.ID != a.ID {
+					t.Fatalf("ByIP(%v) = %q, %v, want %q", ip, got.ID, ok, a.ID)
+				}
+			}
+			// The row span lies inside the input and holds the asset ID. (A quoted
+			// cell starts with a quote, so the ID is not always the first byte.)
+			end := a.RowOffset + a.RowLength
+			if a.RowOffset < 0 || a.RowLength <= 0 || end > int64(len(data)) {
+				t.Fatalf("asset %q has span %d+%d in %d bytes", a.ID, a.RowOffset, a.RowLength, len(data))
+			}
+			if !bytes.Contains(data[a.RowOffset:end], []byte(a.ID)) {
+				t.Fatalf("the span of asset %q does not hold its ID", a.ID)
+			}
+			// The span, parsed alone with the same reader settings, gives the
+			// cells of the row. The span holds no line terminator, so the
+			// check adds one: without it the reader would drop a "\r" that
+			// ends the last cell.
+			alone := csv.NewReader(bytes.NewReader(append(slices.Clone(data[a.RowOffset:end]), '\r', '\n')))
+			alone.FieldsPerRecord = -1
+			cells, err := alone.Read()
+			if err != nil {
+				t.Fatalf("the span of asset %q does not parse alone: %v", a.ID, err)
+			}
+			if !slices.Equal(cells, rows[a.RowLine]) {
+				t.Fatalf("the span of asset %q parses to other cells than the row (line %d)", a.ID, a.RowLine)
+			}
+			// The span is the row and nothing else: no second record follows
+			// (the reader skips empty lines, so a leading one needs its own
+			// check), and the span does not start with a line terminator.
+			if _, err := alone.Read(); !errors.Is(err, io.EOF) {
+				t.Fatalf("the span of asset %q holds more than one record (second read: %v)", a.ID, err)
+			}
+			if span := data[a.RowOffset:end]; bytes.HasPrefix(span, []byte("\n")) || bytes.HasPrefix(span, []byte("\r\n")) {
+				t.Fatalf("the span of asset %q starts with a line terminator", a.ID)
+			}
+		}
+	})
+}
+
+// rowsByLine reads the whole file the way Load does and returns each record
+// by the line that it starts on.
+func rowsByLine(t *testing.T, data []byte) map[int][]string {
+	t.Helper()
+	cr := csv.NewReader(bytes.NewReader(bytes.TrimPrefix(data, []byte("\ufeff"))))
+	head, err := cr.Read()
+	if err != nil {
+		t.Fatalf("the file loaded but its header does not read again: %v", err)
+	}
+	cr.FieldsPerRecord = len(head)
+	rows := map[int][]string{}
+	for {
+		rec, err := cr.Read()
+		if errors.Is(err, io.EOF) {
+			return rows
+		}
+		if err != nil {
+			t.Fatalf("the file loaded but a row does not read again: %v", err)
+		}
+		line, _ := cr.FieldPos(0)
+		rows[line] = rec
+	}
+}
+
+// ipsCell returns n distinct addresses joined by single spaces.
+func ipsCell(n int) string {
+	parts := make([]string, n)
+	for i := range parts {
+		parts[i] = fmt.Sprintf("10.0.%d.%d", i/250, i%250+1)
+	}
+	return strings.Join(parts, " ")
+}
+
+// A cell holds at most maxIPsPerRow addresses, so one row cannot make the
+// repeat check run for a very long time.
+func TestLoad_IPsPerRowLimit(t *testing.T) {
+	row := func(cell string) string {
+		return headerV3 + "PLC-01,,plc-01.plant.example,OT,yes,yes,," + cell + ",z-ot-1,,,\n"
+	}
+	inv, rej := load(t, row(ipsCell(maxIPsPerRow)))
+	if len(rej) != 0 || len(inv.ByID("PLC-01").IPs) != maxIPsPerRow {
+		t.Fatalf("%d addresses: rejections = %+v, want accepted", maxIPsPerRow, rej)
+	}
+	inv, rej = load(t, row(ipsCell(maxIPsPerRow+1)))
+	if len(rej) != 1 || rej[0].Line != 2 || !strings.Contains(rej[0].Err.Error(), "ips") {
+		t.Fatalf("%d addresses: rejections = %+v, want line 2, column ips", maxIPsPerRow+1, rej)
+	}
+	if inv.ByID("PLC-01").Known {
+		t.Error("a rejected row still produced a known asset")
+	}
+}
+
+func TestInventory_Version(t *testing.T) {
+	v2, _ := load(t, header+"A1,,ws-1.plant.example,IT,no,yes,\n")
+	v3, _ := load(t, headerV3+"PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z,,,\n")
+	if v2.Version() != 2 || v3.Version() != 3 {
+		t.Errorf("Version = %d and %d, want 2 and 3", v2.Version(), v3.Version())
+	}
+	if n := (*Inventory)(nil).Version(); n != 0 {
+		t.Errorf("nil Inventory Version = %d, want 0", n)
 	}
 }

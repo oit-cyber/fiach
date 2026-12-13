@@ -1,6 +1,9 @@
 GO ?= go
 FUZZTIME ?= 60s
 
+# The vendored tree is the build input, so a build never fetches a module.
+export GOFLAGS = -mod=vendor
+
 .PHONY: all build test race lint fmt fuzz check release-test release release-check sign
 
 all: check
@@ -21,7 +24,7 @@ lint:
 
 # Fails when any file needs formatting, so CI cannot pass on unformatted code.
 fmt:
-	@out=$$(gofmt -s -l .); if [ -n "$$out" ]; then echo "gofmt -s needed:"; echo "$$out"; exit 1; fi
+	@out=$$(gofmt -s -l $$(find . -name '*.go' -not -path './vendor/*')); if [ -n "$$out" ]; then echo "gofmt -s needed:"; echo "$$out"; exit 1; fi
 
 # Runs every Fuzz target for FUZZTIME each. go test accepts one -fuzz
 # pattern per package, so the targets are listed and run one at a time.
@@ -36,7 +39,7 @@ check: fmt build lint test release-test
 
 # VERSION is a tag at HEAD, RULES a YARA rule file, VR_CACHE a folder outside
 # the repo with the pinned Velociraptor binaries. Make passes these to the
-# scripts through the environment.
+# scripts through the environment. CVELIST_DIR is a clean cvelistV5 git checkout.
 release:
 	scripts/release.sh
 
@@ -50,5 +53,4 @@ release-check:
 sign:
 	@test -n "$$RELEASE_KEY" || { echo "make sign: set RELEASE_KEY to the release public key file" >&2; exit 1; }
 	@test -n "$$VERSION" || { echo "make sign: set VERSION" >&2; exit 1; }
-	scripts/release.sh sign-key "$$RELEASE_KEY"
-	ssh-keygen -Y sign -f "$$RELEASE_KEY" -n fiach-release@oit-cyber "dist/fiach-kit-$$VERSION/SHA256SUMS"
+	scripts/release.sh sign-kit "dist/fiach-kit-$$VERSION" "$$RELEASE_KEY"

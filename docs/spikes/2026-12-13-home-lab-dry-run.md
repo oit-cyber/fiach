@@ -85,7 +85,7 @@ seq 5 intent (`dry_run` true), seq 6 result (`sent` false).
 
 ## Runbook
 
-Steps 1 to 3 need the lab. Steps 4 to 10 run on the responder laptop,
+Steps 1 to 3 need the lab. Steps 4 to 15 run on the responder laptop,
 offline. Each step lists the expected exit status and output. A different
 result is a finding: record it and stop.
 
@@ -148,6 +148,20 @@ the marker in memory, for example
 The marker is built from two parts, so the command line alone does not
 match.
 
+For the graph steps (11 to 14), give the lab one IT zone, one OT zone and
+two connections from the lab host, and hold both open while the collector
+runs (step 2). The collector reads established connections only, so a
+connection that closed before the run is not in the zip.
+
+- One connection to a host in the OT zone, for example
+  `nc OT_IP 502`. The OT host needs no collector. Any listener on that
+  address works, for example `nc -l 502` on a second lab machine.
+- One connection to a host in the declared conduit, for example
+  `nc DMZ_IP 443`.
+
+The two connections give one path into OT and one undeclared conduit. The
+lab holds no real OT asset.
+
 ### 2. Collect (lab host, as root)
 
 Copy `collectors/fiach-collector-linux-amd64` from the kit to the lab host.
@@ -163,9 +177,16 @@ folder, so run it from a writable folder, not from a read-only stick. Check
 that the zip exists: Velociraptor can exit 0 and write nothing. A scan of a
 large `/home` takes many minutes.
 
+Run the Linux collector as real root, with `sudo`. Under a fake root (for
+example `fakeroot` or a user namespace) the RHEL packages source logs an
+ERROR and the collection is incomplete, so the coverage section of the
+graph report then shows a gap for that host.
+
 The Windows collector (`fiach-collector-windows-amd64.exe`, run as
 Administrator) is built by the release and checked by hash, but it is **not
-verified on a Windows host**. The lab run must cover it.
+verified on a Windows host**. The Windows VQL (netstat, pslist, RDPAuth) has
+not run on a real host yet, so the lab run must cover it, including the
+graph steps 11 to 14.
 
 ### 3. Move the zip
 
@@ -288,3 +309,201 @@ then one intent and one result. A wrong count in `-head` (for example
 
 A new people list with a new `log_key` cannot verify the old log. Keep the
 old people list and its `.sig` to verify the old log.
+
+### 11. Graph: store key, registers and inventory
+
+Steps 11 to 14 need the signed customer record, the signed people list
+(step 5) and a zip that step 4 stored in the evidence store. They run
+offline. Use one store folder and one store key for each customer, and
+never share either between two customers.
+
+```sh
+mkdir -p keys
+fiach keygen -store keys/store.key
+```
+
+Expect exit 0, no output on stdout, and a 65 byte file with mode 0600. The
+command refuses a path that exists, and it does not make the `keys`
+folder. The key is a secret. The customer's custodian holds it between
+cases, because the store is the customer's data. This is not the rule for
+the log key, which comes from the team vault (see `packaging/README.txt`).
+Fetch the key for the case. Never put it in the evidence store or a
+ticket, and delete the laptop copy at the end of the case.
+
+Write the inventory with the version 3 columns. Step 6 shows the short
+version 2 form. The graph needs `ips` and `zone`, and an OT host needs
+`vendor`, `product` and `firmware` for the CVE match. The `ips` of the lab
+host must hold the address that the lab host has in the collection.
+
+```
+asset_id,client_id,fqdn,zone_class,critical,in_scope,host_id,ips,zone,vendor,product,firmware
+LAB-01,,fedora.local,IT,no,yes,be9283b0-64b6-49e9-bf30-7966de209965,192.0.2.10,it-lan,,,
+LAB-OT-1,,ot1.lab.example,OT,yes,yes,,198.51.100.20,ot-cell,Example Controls,exampleplc,2.1.0
+```
+
+Write `zones.csv` with one IT zone, one OT zone and the zone of the
+declared conduit. Write `conduits.csv` with one declared conduit and no
+other row. Every flow between two zones that no row covers is an
+undeclared conduit, so a missing file is refused.
+
+```
+zone_id,zone_class,cidrs,description
+it-lan,IT,192.0.2.0/24,Lab office network
+ot-cell,OT,198.51.100.0/24,Lab control cell
+dmz,IT,203.0.113.0/24,Lab DMZ
+```
+
+```
+from_zone,to_zone,protocol,port,description
+it-lan,dmz,tcp,443,Lab web access
+```
+
+Write `collections.csv`: the header `zip_sha256,asset_id`, then one row for
+each zip that `assess` stored, with the lowercase hex SHA-256 of the zip
+(step 3). The file is at most 4 MiB and 100,000 rows. One bad row, such
+as a repeated zip, a control byte in the asset ID or an asset ID longer
+than 64 bytes, rejects the whole file with the line number.
+
+### 12. Graph: load
+
+```sh
+fiach graph load -people people.csv -customer customer.json \
+  -storekey keys/store.key -store graph -inventory inventory.csv \
+  -zones zones.csv -conduits conduits.csv -evidence store \
+  -collections collections.csv \
+  -cve cve.jsonl.gz -cve-sig cve.jsonl.gz.sig -aliases aliases.csv
+```
+
+The `-cve`, `-cve-sig` and `-aliases` files come from the kit `cve/`
+folder. `-cve` and `-cve-sig` go together, and `-aliases` needs `-cve`.
+Leave all three out to load with no CVE data. The store folder is made
+on the first load and needs no other step.
+
+Expect exit 0 and two lines, for example:
+
+```
+Loaded 3 hosts and 3 edges. 0 peer rows skipped. 0 rejected rows.
+CVE: 1 vulnerability matches
+```
+
+With no `-cve` the second line reads
+`CVE: not loaded, the software was not checked`.
+
+Exit codes: 0 when every collected host is verified and complete. Exit 3
+when a collected host is not verified or has a gap, with one
+`Attention: asset "ID" verified false, gaps [...]` line for each such
+host. Read those lines before you trust the paths. Exit 1 is an error and
+exit 2 is a usage error. A host that no zip covers (the OT host here)
+does not change the exit code. The coverage section of every report
+marks it `not collected`. NOT VERIFIED is for a collection that failed the
+identity check.
+
+Run `graph load` again after a new `assess`, or after a fix to the
+inventory or to a row of the collections file. The same zip gives the same
+keys. A second load follows these rules:
+
+- Give the full inventory, zone register and conduit list each time. The
+  last load sets the inventory hosts and the conduits. A host that the new
+  inventory does not list is no longer an inventory host and is not a query
+  source. Its zone and firmware edges go. The data of an asset that you
+  remove from the inventory stays in the store and reads as OT, marked "left
+  the inventory". Use a new store folder to drop it.
+- Give the CVE flags again. Software that a load with no `-cve` adds is not
+  checked.
+- A zip that you load again replaces its own data. An edge that the zip no
+  longer gives loses the share of that zip. If a fixed asset ID moves the
+  zip to another host, no flow of the old host stays.
+- A collection that the collections file leaves out keeps the data of the
+  earlier load.
+- A contradiction is not kept for ever. The report shows it while a
+  complete collection that claims the asset fails the identity check. A
+  second load that verifies the same zip clears it. A load that stops before
+  it ends does not clear it.
+- Each load records the SHA-256 of the inventory, the zone register and the
+  conduit list. The coverage section of each report names them.
+
+### 13. Graph: the five queries
+
+Make the report folder first, because `-out` does not make it. Then run
+one command for each query. The five
+queries are `reach-ot`, `blast`, `credential`, `conduit` and `vuln`.
+
+```sh
+mkdir -p reports
+for q in reach-ot blast credential conduit vuln; do
+  fiach graph paths -people people.csv -customer customer.json \
+    -storekey keys/store.key -store graph -query $q -out reports/$q
+done
+```
+
+Each run exits 0 and prints `Report: "reports/Q.json" and "reports/Q.md"`.
+A result with paths is not an error. The command refuses an `-out` name
+that exists. Options: `-hops N` (1 to 10, default 6) and `-max N` (default
+1,000). Read the `Coverage` section first: it comes first in every report.
+
+### 14. Graph: expected results for the lab
+
+| Query | Expected |
+|---|---|
+| `reach-ot` | One path, lab host to the OT host, 1 hop, with the zone crossing `it-lan -> ot-cell`, the service and the evidence (zip SHA-256, offset, record SHA-256, line). |
+| `conduit` | One undeclared conduit: the flow to the OT zone. The flow to the DMZ is declared and not listed. |
+| `credential` | One account if the lab host logged on remotely to or from the OT host. With no such logon, the list is empty. |
+| `blast` | One path from each host that has a YARA finding (step 4 gave a finding), to the OT host. With no finding, `No path in the collected connections and logons, within 6 hops.` |
+| `vuln` | With the kit CVE bundle, any CVE that matches the OT host, with the CNA text labelled and the date of the CVE data. With no `-cve`, the section says that the software was not checked. |
+
+The `Coverage` section lists every inventory host and every collected
+host. The lab host reads `identity verified, collection complete`. The OT
+host reads `not collected` with the gap that no complete collection of it
+is in the graph: the lab did not collect it. The peers that the inventory
+does not list (an address in a zone only) are a count for each zone, for
+example `3 peers in zone "unknown"`. The JSON report keeps one coverage
+entry for each peer. A path that joins at such a peer is flagged, because
+two hosts can share one address.
+
+Rules for the vulnerability text:
+
+- Every vulnerability line ends with `CVE data as of DATE`, the commit
+  date of the bundle. Check that date against the kit.
+- A line that starts `CNA solution:` or `CNA workaround:` quotes the text
+  of the CNA. It is not a Fiach statement.
+- With no CVE data, the report says that the software was not checked. It
+  never says "not vulnerable". Search the report for that phrase: it must
+  not appear.
+- An OT or unknown asset lists compensating controls first and states that
+  a patch needs the asset owner's change process.
+
+Negative checks (each one must pass):
+
+1. Run step 12 again with `-storekey` set to a second key from
+   `keygen -store`, or with the folder of another customer. Expect exit 1,
+   one message (`the store folder belongs to another customer or key, or
+   is not a Fiach store`), and the same `sha256sum` for every file of the
+   store folder before and after. A wrong key and a wrong customer give
+   the same message, so check both before you retry. Never reuse a folder
+   for a second customer: make a new folder and a new key.
+2. Run step 13 with an `-out` name that exists. Expect exit 1 and no
+   change to the old files.
+3. `chmod 644 keys/store.key`, then run step 12. Expect exit 1, and no
+   store folder: the key must not be open to group or others.
+4. Add a `collections.csv` row for an asset ID that the inventory does not
+   hold. Expect exit 3 and an `Attention:` line for that asset.
+
+**Windows lab host.** The key file mode check is Unix style. On Windows,
+check that `graph` accepts the file that `keygen -store` wrote, and that
+it still refuses a key of 32 zero bytes. Record the result. If `graph`
+refuses a good key, that is a finding: stop.
+
+### 15. Graph: recovery
+
+- **An empty or short marker.** If a crash during the first load leaves a
+  marker file `fiach-store.v1` that is empty or short, the next run exits
+  1 with `the tenant marker is malformed`. If the folder holds no other
+  file, delete that marker file and run step 12 again. If the folder holds
+  graph files (for example `snapshot.json` or `wal`), do not delete the
+  marker. Stop and report: the store may belong to another customer.
+- **A partial report.** If `graph paths` fails after it writes part of
+  `FILE.md`, delete `FILE.md` before you run it again, because the command
+  refuses a name that exists. The command removes `FILE.json` itself when
+  the second write fails, but it cannot remove a partial `FILE.md`.
+- **A store from an earlier build.** A folder that has no marker is
+  refused. Make a new folder and load again.

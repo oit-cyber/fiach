@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{   \"dataType\": \"CVE_RECORD\",   \"cveMetadata\": {\"cveId\": \"CVE-0000-00000\", \"state\": \"PUBLISHED\"},   \"containers\": {     \"cna\": {       \"affected\": [{\"000000\": \"0000000000000000\", \"0000000\": \"0000000000\", \"versions\": []}]}} } ")

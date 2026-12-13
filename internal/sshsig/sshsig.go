@@ -14,6 +14,8 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"io"
 )
 
 // MaxSignatureBytes is the size limit for an armoured signature and for a
@@ -142,13 +144,43 @@ func isBase64(l []byte) bool {
 // Verify checks that armoured is a signature by pub, in namespace, over msg.
 // The checks run in the order: encoding, key, namespace, signature.
 func Verify(armoured []byte, pub ed25519.PublicKey, namespace string, msg []byte) error {
-	blob, err := unarmour(armoured)
+	sig, err := parseFor(armoured, pub, namespace)
 	if err != nil {
 		return err
 	}
+	return sig.check(pub, namespace, sha512.Sum512(msg))
+}
+
+// VerifyReader is Verify over a stream. It reads r to EOF, hashes it with
+// SHA-512 and returns that digest, so a caller can later prove that a second
+// read gave the same bytes. The encoding, key and namespace checks run before
+// the first read. The caller bounds r: VerifyReader reads all of it. A read
+// error is returned as it is and is never ErrBadSignature.
+func VerifyReader(armoured []byte, pub ed25519.PublicKey, namespace string, r io.Reader) (digest [64]byte, err error) {
+	sig, err := parseFor(armoured, pub, namespace)
+	if err != nil {
+		return digest, err
+	}
+	h := sha512.New()
+	if _, err := io.Copy(h, r); err != nil {
+		return digest, fmt.Errorf("sshsig: read message: %w", err)
+	}
+	h.Sum(digest[:0])
+	return digest, sig.check(pub, namespace, digest)
+}
+
+// parsedSig is a signature whose encoding, key and namespace passed.
+type parsedSig struct{ sig []byte }
+
+// parseFor runs the encoding, key and namespace checks.
+func parseFor(armoured []byte, pub ed25519.PublicKey, namespace string) (parsedSig, error) {
+	blob, err := unarmour(armoured)
+	if err != nil {
+		return parsedSig{}, err
+	}
 	if len(blob) < len(magic)+4 || string(blob[:len(magic)]) != magic ||
 		binary.BigEndian.Uint32(blob[len(magic):]) != sigVersion {
-		return ErrMalformed
+		return parsedSig{}, ErrMalformed
 	}
 	r := reader{blob[len(magic)+4:]}
 	keyBlob, ok1 := r.str()
@@ -157,36 +189,39 @@ func Verify(armoured []byte, pub ed25519.PublicKey, namespace string, msg []byte
 	hash, ok4 := r.str()
 	sigBlob, ok5 := r.str()
 	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || len(r.b) != 0 {
-		return ErrMalformed
+		return parsedSig{}, ErrMalformed
 	}
 	if len(reserved) != 0 || string(hash) != hashName {
-		return ErrMalformed
+		return parsedSig{}, ErrMalformed
 	}
 	embedded, ok := keyFromBlob(keyBlob)
 	if !ok {
-		return ErrMalformed
+		return parsedSig{}, ErrMalformed
 	}
 	sr := reader{sigBlob}
 	sigType, ok1 := sr.str()
 	sig, ok2 := sr.str()
 	if !ok1 || !ok2 || string(sigType) != keyType ||
 		len(sig) != ed25519.SignatureSize || len(sr.b) != 0 {
-		return ErrMalformed
+		return parsedSig{}, ErrMalformed
 	}
 
 	if len(pub) != ed25519.PublicKeySize || !bytes.Equal(embedded, pub) {
-		return ErrWrongKey
+		return parsedSig{}, ErrWrongKey
 	}
 	if string(ns) != namespace {
-		return ErrNamespace
+		return parsedSig{}, ErrNamespace
 	}
+	return parsedSig{sig: sig}, nil
+}
 
-	sum := sha512.Sum512(msg)
+// check verifies the signature over the SHA-512 digest of the message.
+func (p parsedSig) check(pub ed25519.PublicKey, namespace string, sum [64]byte) error {
 	signed := append([]byte(magic), wireString([]byte(namespace))...)
 	signed = append(signed, wireString(nil)...)
 	signed = append(signed, wireString([]byte(hashName))...)
 	signed = append(signed, wireString(sum[:])...)
-	if !ed25519.Verify(pub, signed, sig) {
+	if !ed25519.Verify(pub, signed, p.sig) {
 		return ErrBadSignature
 	}
 	return nil

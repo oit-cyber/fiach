@@ -1,0 +1,62 @@
+name: Custom.Fiach.Connections
+description: |
+  Fiach collection artifact, row format version 1.
+
+  Writes one row for each TCP or UDP connection and listener, with the name
+  of the process that owns it. Fiach reads only these columns: Proto ("tcp"
+  or "udp"), LocalIP, LocalPort, RemoteIP, RemotePort, State, Pid and
+  Process. The last row is {"FiachEnd":"fiach.end.v1"}. A results file
+  without it was cut short, so Fiach marks the collection incomplete.
+
+  Sources: the netstat() plugin on Windows and the connections() plugin on
+  Linux, with a name lookup from pslist(). The artifact does not use
+  Windows.Network.NetstatEnriched or Linux.Network.NetstatEnriched. Those
+  hash and verify every process binary, which reads every program on an OT
+  host. This artifact calls no hash, signature or token function.
+
+  Every connection gives a row. A process that has no name, or that the
+  collector cannot read, gives Process "" and the Pid as given (0 when the
+  source gives none). Proto is "tcp" for the source type "TCP" and "udp"
+  for "UDP", by an exact compare. Any other type gives Proto "", and Fiach
+  rejects that row: the artifact never guesses a protocol. Unix sockets
+  have no IP address and give no row.
+
+  The artifact reads only. It sets no switch that acts on a process.
+
+type: CLIENT
+
+sources:
+  - query: |
+      LET Os <= SELECT OS FROM info()
+
+      -- One lookup for the run: Pid as text, to the process name. A Pid that
+      -- is not in it gives no name, and the row keeps its Pid.
+      LET Names <= to_dict(item={
+        SELECT str(str=Pid) AS _key, Name AS _value FROM pslist()
+      })
+
+      LET Owner(P) = get(item=Names, member=str(str=P))
+
+      LET WindowsRows = SELECT
+          if(condition=TypeString = "TCP", then="tcp", else=if(condition=TypeString = "UDP", then="udp", else="")) AS Proto,
+          Laddr.IP AS LocalIP, int(int=Laddr.Port) AS LocalPort,
+          Raddr.IP AS RemoteIP, int(int=Raddr.Port) AS RemotePort,
+          Status AS State, int(int=Pid) AS Pid,
+          if(condition=Owner(P=Pid), then=Owner(P=Pid), else="") AS Process
+        FROM netstat()
+
+      LET LinuxRows = SELECT
+          if(condition=Type = "TCP", then="tcp", else=if(condition=Type = "UDP", then="udp", else="")) AS Proto,
+          Laddr.IP AS LocalIP, int(int=Laddr.Port) AS LocalPort,
+          Raddr.IP AS RemoteIP, int(int=Raddr.Port) AS RemotePort,
+          Status AS State, int(int=Pid) AS Pid,
+          if(condition=Owner(P=Pid), then=Owner(P=Pid), else="") AS Process
+        FROM connections()
+        WHERE Family =~ "^AF_INET6?$"
+
+      LET Rows = SELECT * FROM if(condition=Os[0].OS = "windows",
+        then=WindowsRows, else=LinuxRows)
+
+      LET End = SELECT "fiach.end.v1" AS FiachEnd FROM scope()
+
+      SELECT * FROM chain(a=Rows, c=End)

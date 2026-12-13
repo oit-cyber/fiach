@@ -1,0 +1,4 @@
+zone_id,zone_class,cidrs,description
+it-lan,IT,192.0.2.0/24,Synthetic office network
+ot-cell,OT,198.51.100.0/24,Synthetic control cell
+dmz,IT,203.0.113.0/24,Synthetic DMZ

@@ -1,0 +1,83 @@
+name: Custom.Fiach.Software
+description: |
+  Fiach collection artifact, row format version 1.
+
+  Writes one row for each installed program or package. Fiach reads only
+  these columns: Source, Publisher, Name and Version. The last row is
+  {"FiachEnd":"fiach.end.v1"}. A results file without it was cut short, so
+  Fiach marks the collection incomplete.
+
+  Source is "windows.programs" (Windows.Sys.Programs, with a display name),
+  "debian" (Linux.Debian.Packages, deb packages in state installed) or
+  "rhel" (the rpm database). The Linux sources give no publisher, so
+  Publisher is "". A Linux host with neither dpkg nor rpm gives only the end
+  row.
+
+  The rhel rows come from "rpm -qa" with a fixed argument list, not from
+  Linux.RHEL.Packages. That artifact runs "dnf list installed", which writes
+  cache and log files on the host. Name and Version are the rpm NAME and
+  VERSION-RELEASE.
+
+  The artifact reads only. It installs, removes and updates nothing.
+
+type: CLIENT
+
+sources:
+  - query: |
+      LET Os <= SELECT OS FROM info()
+
+      LET Text(X) = if(condition=X, then=str(str=X), else="")
+
+      LET WindowsRows = SELECT
+          "windows.programs" AS Source, Text(X=Publisher) AS Publisher,
+          Text(X=DisplayName) AS Name, Text(X=DisplayVersion) AS Version
+        FROM Artifact.Windows.Sys.Programs()
+        WHERE DisplayName
+
+      -- The Debian artifact also lists snaps in its second source. Fiach
+      -- reads the deb packages only, so the call names the first source.
+      LET DebianRows = SELECT
+          "debian" AS Source, "" AS Publisher,
+          Text(X=Package) AS Name, Text(X=Version) AS Version
+        FROM Artifact.Linux.Debian.Packages(source="DebPackages")
+        WHERE State = "installed"
+
+      -- A fixed argv and an absolute path. A bare "rpm" runs the first rpm on
+      -- PATH, which a host user can plant. rpm -qa only reads the rpm
+      -- database. The package managers write cache files.
+      -- This LET is lazy ("="), not "<=": a "<=" LET runs when the line is
+      -- read, so the command would run on a Windows or Debian host too.
+      LET RpmRows(Bin) = SELECT
+          "rhel" AS Source, "" AS Publisher,
+          _Parsed.Name AS Name, _Parsed.Version AS Version
+        FROM foreach(row={
+            SELECT Stdout FROM execve(
+              argv=[Bin, "-qa", "--queryformat", "%{NAME}\t%{VERSION}-%{RELEASE}\n"],
+              length=100000000)
+          }, query={
+            SELECT * FROM foreach(row=split(string=Stdout, sep="\n"), query={
+              SELECT parse_string_with_regex(string=_value,
+                regex='''^(?P<Name>[^\t]+)\t(?P<Version>.+)$''') AS _Parsed
+              FROM scope()
+            })
+          })
+        WHERE _Parsed.Name
+
+      -- A source runs only on a host that holds its package tool.
+      LET HasDpkg = SELECT * FROM glob(globs="/var/lib/dpkg/status")
+      LET HasUsrRpm = SELECT * FROM glob(globs="/usr/bin/rpm")
+      LET HasBinRpm = SELECT * FROM glob(globs="/bin/rpm")
+
+      LET Rows = SELECT * FROM if(condition=Os[0].OS = "windows",
+        then=WindowsRows,
+        else={
+          SELECT * FROM chain(
+            a=if(condition=HasDpkg, then=DebianRows),
+            b=if(condition=HasUsrRpm, then={ SELECT * FROM RpmRows(Bin="/usr/bin/rpm") }),
+            c=if(condition=HasBinRpm AND NOT HasUsrRpm,
+                 then={ SELECT * FROM RpmRows(Bin="/bin/rpm") }))
+        })
+
+      LET End = SELECT "fiach.end.v1" AS FiachEnd FROM scope()
+
+      SELECT * FROM chain(a=Rows, c=End)
