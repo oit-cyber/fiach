@@ -111,11 +111,12 @@ func renderRefusal(it Item) []string {
 	return []string{head, "Policy refused this item. Take no action. Report it to the operator."}
 }
 
-// otRecommendation is the DRAFT recovery text for an OT or unknown asset,
-// from the three points of the spec. The user replaces it. It must never
-// tell a person to stop a process or restart an OT asset, whatever the action.
+// otRecommendation is the recovery text for an OT or unknown asset, from the
+// three points of the spec. The user accepted this text on 2026-12-13. It
+// must never tell a person to stop a process or restart an OT asset,
+// whatever the action.
 func otRecommendation(action string) []string {
-	_ = action // the draft is the same for every action kind
+	_ = action // the text is the same for every action kind
 	return []string{
 		"Fiach takes no action on this asset.",
 		"1. Isolate at the zone conduit, not on the asset.",

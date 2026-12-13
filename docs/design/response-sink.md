@@ -275,9 +275,9 @@ the check catches them. Other Refuse reasons (`out-of-scope`,
 take no action, report to the owner, or collect again.
 
 The OT recommendation text is the user's, because site practice is their
-field. The build starts with a draft from the three points above; the user
-writes the final text in the rendering function during the build, and the
-absence test then runs against their text.
+field. The build started with a draft from the three points above. The user
+accepted the draft text on 2026-12-13, so the text is final. The absence test
+runs against it.
 
 ### Approval token (`internal/approval`)
 
