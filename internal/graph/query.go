@@ -83,11 +83,22 @@ type UndeclaredFlow struct {
 }
 
 // VulnPath is a path that passes through a host with a CVE. Host is the key
-// of that host, and Status is "affected" or "possible".
+// of that host, and Status is "affected" or "possible": the worse status of
+// the matched software. Software holds one entry for each Software node of
+// the host that the CVE matched, sorted.
 type VulnPath struct {
 	Path              Path
 	Host, CVE, Status string
 	Remedy            cve.Remedy
+	Software          []MatchedSoftware
+}
+
+// MatchedSoftware is one Software node that a CVE matched: its fields as the
+// collection or the inventory spelled them, byte for byte, and the status and
+// fix versions of the match.
+type MatchedSoftware struct {
+	Source, Vendor, Name, Version, Status string
+	FixedIn                               []string
 }
 
 // Result is what a query returns. Coverage names every host that the query
@@ -656,8 +667,10 @@ func (w *walker) undeclared(e *storage.Edge, declared map[[2]string]map[string]b
 
 // hostCVEs is what the CVE data says about the software of one host.
 type hostCVEs struct {
-	// matches holds one match for each CVE, the worse status kept.
+	// matches holds one match for each CVE, the worse status kept, and
+	// software the matched Software nodes of each CVE.
 	matches   map[string]CVEMatch
+	software  map[string][]MatchedSoftware
 	unchecked bool
 }
 
@@ -665,7 +678,7 @@ func (w *walker) cvesOf(h *hostInfo, cache map[uint64]hostCVEs) (hostCVEs, error
 	if got, ok := cache[h.id]; ok {
 		return got, nil
 	}
-	out := hostCVEs{matches: map[string]CVEMatch{}}
+	out := hostCVEs{matches: map[string]CVEMatch{}, software: map[string][]MatchedSoftware{}}
 	edges, err := w.v.VisibleOutgoing(h.id, EdgeInstalled)
 	if err != nil {
 		return hostCVEs{}, err
@@ -679,11 +692,29 @@ func (w *walker) cvesOf(h *hostInfo, cache map[uint64]hostCVEs) (hostCVEs, error
 			out.unchecked = true
 			continue
 		}
+		if len(res.Matches) == 0 {
+			continue
+		}
+		sw, err := w.s.gs.GetNodeForTenant(e.ToNodeID, w.s.tenant)
+		if err != nil {
+			return hostCVEs{}, errors.New("graph: read a Software node")
+		}
 		for _, m := range res.Matches {
 			if old, ok := out.matches[m.CVE]; !ok || (old.Status != "affected" && m.Status == "affected") {
 				out.matches[m.CVE] = m
 			}
+			out.software[m.CVE] = append(out.software[m.CVE], MatchedSoftware{
+				Source: propString(sw.Properties, "source"), Vendor: propString(sw.Properties, "vendor"),
+				Name: propString(sw.Properties, "name"), Version: propString(sw.Properties, "version"),
+				Status: m.Status, FixedIn: slices.Clone(m.FixedIn),
+			})
 		}
+	}
+	for _, list := range out.software {
+		slices.SortFunc(list, func(a, b MatchedSoftware) int {
+			return cmp.Or(cmp.Compare(a.Source, b.Source), cmp.Compare(a.Vendor, b.Vendor),
+				cmp.Compare(a.Name, b.Name), cmp.Compare(a.Version, b.Version))
+		})
 	}
 	cache[h.id] = out
 	return out, nil
@@ -731,7 +762,10 @@ func (s *Store) VulnerableSteppingStones(l Limits) (Result, error) {
 				m := found.matches[id]
 				rec := cve.Record{ID: m.CVE, Solutions: m.Solutions, Workarounds: m.Workarounds, References: m.References}
 				match := cve.Match{CVE: m.CVE, Status: m.Status, Rule: m.Rule, FixedIn: m.FixedIn}
-				vulns = append(vulns, VulnPath{Path: p, Host: h.key, CVE: m.CVE, Status: m.Status, Remedy: cve.Remediation(rec, match, class)})
+				vulns = append(vulns, VulnPath{
+					Path: p, Host: h.key, CVE: m.CVE, Status: m.Status, Remedy: cve.Remediation(rec, match, class),
+					Software: slices.Clone(found.software[id]),
+				})
 			}
 		}
 	}

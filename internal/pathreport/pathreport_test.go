@@ -491,3 +491,20 @@ func TestPathReport_NotesAVersion2Inventory(t *testing.T) {
 		t.Error("control: a version 3 inventory carries the note")
 	}
 }
+
+func TestPathReport_VulnLineNamesTheSoftware(t *testing.T) {
+	r := vulnResult()
+	r.Vulns[0].Software = []graph.MatchedSoftware{{Source: "inventory", Vendor: "Example " + rlo + "Controls", Name: "exampleplc", Version: "2.1.0", Status: "affected", FixedIn: []string{"2.2.0"}}}
+	out := md(t, r)
+	want := "  - Software: source `\"inventory\"`, vendor `\"Example \\u202eControls\"`, name `\"exampleplc\"`, version `\"2.1.0\"`: affected, fixed in `\"2.2.0\"`"
+	if !strings.Contains(out, want) {
+		t.Errorf("the vulnerability line lacks %q:\n%s", want, out)
+	}
+	if strings.Contains(out, rlo) {
+		t.Error("the report holds a raw right-to-left override")
+	}
+	var rep Report
+	if err := json.Unmarshal(js(t, r), &rep); err != nil || len(rep.Vulns[0].Software) != 1 || rep.Vulns[0].Software[0].Version != "2.1.0" {
+		t.Errorf("the JSON lacks the software: %+v, %v", rep.Vulns, err)
+	}
+}

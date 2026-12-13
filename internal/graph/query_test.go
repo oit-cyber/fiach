@@ -972,3 +972,26 @@ func TestResult_CarriesTheLimits(t *testing.T) {
 		}
 	}
 }
+
+// A vulnerability line names each matched Software node of the host: the
+// inventory firmware and a collected program can match one CVE.
+func TestVulnerableSteppingStones_NamesTheSoftware(t *testing.T) {
+	s := newSite(t, invWS, invP1)
+	s.collect("WS-ENG-1", wsEng1, wsToPLC())
+	s.collect("PLC-1", plc1, map[string]string{
+		artifactSoftware: `{"Source":"windows.programs","Publisher":"Example Controls","Name":"exampleplc","Version":"2.0.5"}` + "\n",
+	})
+	b, _, _ := bundleFile(t, recPLC)
+	s.loadWith(b)
+	res := s.vulns()
+	if len(res.Vulns) != 1 {
+		t.Fatalf("vulns = %+v, want one", res.Vulns)
+	}
+	want := []MatchedSoftware{
+		{Source: "inventory", Vendor: "Example Controls", Name: "exampleplc", Version: "2.1.0", Status: "affected", FixedIn: []string{"2.2.0"}},
+		{Source: "windows.programs", Vendor: "Example Controls", Name: "exampleplc", Version: "2.0.5", Status: "affected", FixedIn: []string{"2.2.0"}},
+	}
+	if got := res.Vulns[0].Software; !reflect.DeepEqual(got, want) {
+		t.Errorf("software = %+v, want %+v", got, want)
+	}
+}

@@ -250,6 +250,14 @@ func (r Report) markdownVulns(p printer) {
 		for _, z := range v.Path.ZoneCrossings {
 			p("  - Zone crossing: %s", code(z))
 		}
+		for _, sw := range v.Software {
+			fixed := ""
+			if len(sw.FixedIn) > 0 {
+				fixed = ", fixed in " + codes(sw.FixedIn)
+			}
+			p("  - Software: source %s, vendor %s, name %s, version %s: %s%s",
+				code(sw.Source), code(sw.Vendor), code(sw.Name), code(sw.Version), text(sw.Status), fixed)
+		}
 		remedyLines(p, v.Remedy)
 	}
 	if len(r.Unchecked) == 0 {

@@ -175,6 +175,19 @@ type Vuln struct {
 	Status      string `json:"status"`
 	Remedy      Remedy `json:"remedy"`
 	CVEDataAsOf string `json:"cve_data_as_of"`
+	// Software names each matched program or firmware of the host.
+	Software []Software `json:"software"`
+}
+
+// Software is one matched program or firmware, as the collection or the
+// inventory spelled it.
+type Software struct {
+	Source  string   `json:"source"`
+	Vendor  string   `json:"vendor"`
+	Name    string   `json:"name"`
+	Version string   `json:"version"`
+	Status  string   `json:"status"`
+	FixedIn []string `json:"fixed_in"`
 }
 
 // The rule statements of a report. They are fixed text.
@@ -238,10 +251,17 @@ func Build(r graph.Result, now time.Time, toolVersion string) Report {
 		})
 	}
 	for _, v := range r.Vulns {
-		rep.Vulns = append(rep.Vulns, Vuln{
+		vuln := Vuln{
 			Path: pathOf(v.Path), Host: v.Host, CVE: v.CVE, Status: v.Status, CVEDataAsOf: r.CVE.Date,
-			Remedy: remedyOf(v.Remedy),
-		})
+			Remedy: remedyOf(v.Remedy), Software: []Software{},
+		}
+		for _, sw := range v.Software {
+			vuln.Software = append(vuln.Software, Software{
+				Source: sw.Source, Vendor: sw.Vendor, Name: sw.Name, Version: sw.Version,
+				Status: sw.Status, FixedIn: slices.Clone(sw.FixedIn),
+			})
+		}
+		rep.Vulns = append(rep.Vulns, vuln)
 	}
 	return rep
 }
