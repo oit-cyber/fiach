@@ -14,8 +14,6 @@ import (
 	"errors"
 	"fmt"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/oit-cyber/fiach/internal/envelope"
 	"github.com/oit-cyber/fiach/internal/sshsig"
@@ -78,14 +76,15 @@ func validID(s string) bool {
 	return true
 }
 
-// validName reports whether s is 1 to 128 bytes of printable UTF-8. Format
-// characters such as a right-to-left override are not printable.
+// validName reports whether s is 1 to 128 bytes of printable ASCII (0x20 to
+// 0x7E). Non-ASCII text is refused, so a homoglyph or a combining mark
+// cannot make one customer look like another.
 func validName(s string) bool {
-	if len(s) == 0 || len(s) > maxNameBytes || !utf8.ValidString(s) {
+	if len(s) == 0 || len(s) > maxNameBytes {
 		return false
 	}
-	for _, r := range s {
-		if !unicode.IsPrint(r) {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] > 0x7e {
 			return false
 		}
 	}
@@ -113,7 +112,7 @@ func (r Record) check() string {
 	case !validID(r.CustomerID):
 		return "customer_id is not 1 to 64 of a-z, 0-9, hyphen"
 	case !validName(r.CustomerName):
-		return "customer_name is not 1 to 128 bytes of printable text"
+		return "customer_name is not 1 to 128 bytes of printable ASCII"
 	case !isLowerHex64(r.CustodianPublicKey):
 		return "custodian_public_key is not 64 lowercase hex"
 	case r.CustodianKeyID != envelope.KeyID(r.custodianKey()):
@@ -161,10 +160,15 @@ func validReleaseKey(k ed25519.PublicKey) bool { return len(k) == ed25519.Public
 // strictly. It returns the record and the hex SHA-256 of raw. It never
 // repairs: bytes that differ from the canonical form are refused.
 func LoadRecord(raw, sig []byte, release ed25519.PublicKey) (Record, string, error) {
+	return loadRecord(raw, sig, release, MaxRecordBytes)
+}
+
+// loadRecord takes the size limit as a parameter so a test can reach the size rule.
+func loadRecord(raw, sig []byte, release ed25519.PublicKey, maxBytes int) (Record, string, error) {
 	if !validReleaseKey(release) {
 		return Record{}, "", ErrNoReleaseKey
 	}
-	if len(raw) > MaxRecordBytes {
+	if len(raw) > maxBytes {
 		return Record{}, "", recordErr("over the size limit")
 	}
 	// Verify first, so unsigned bytes never reach the JSON decoder.

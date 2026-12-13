@@ -82,10 +82,14 @@ func TestMakeRecord(t *testing.T) {
 			t.Errorf("accepted id %q", id)
 		}
 	}
-	for _, name := range []string{"a\x01b", "", strings.Repeat("n", 129), "a\u202eb"} {
+	for _, name := range []string{"a\x01b", "", strings.Repeat("n", 129), "a\u202eb", "\u0410cme", "e\u0301", "caf\u00e9"} {
 		if _, err := MakeRecord("a", name, pubOf(custodianPriv), at); err == nil {
 			t.Errorf("accepted name %q", name)
 		}
+	}
+	// Positive control: printable ASCII with a space is accepted.
+	if _, err := MakeRecord("a", "Acme Water ~!", pubOf(custodianPriv), at); err != nil {
+		t.Errorf("refused a printable ASCII name: %v", err)
 	}
 	if _, err := MakeRecord("a", "A", ed25519.PublicKey{1}, at); err == nil {
 		t.Error("accepted a short key")
@@ -121,7 +125,6 @@ func TestLoadRecord_Refuses(t *testing.T) {
 	add("key id mismatch", swap(envelope.KeyID(pubOf(custodianPriv)), envelope.KeyID(pubOf(otherPriv))), rel, ErrRecord)
 	add("non-UTC time", swap(`2026-12-13T01:02:03Z`, `2026-12-13T11:02:03+10:00`), rel, ErrRecord)
 	add("zero offset", swap(`2026-12-13T01:02:03Z`, `2026-12-13T01:02:03+00:00`), rel, ErrRecord)
-	add("over size", append(append([]byte{}, good...), bytes.Repeat([]byte(" "), MaxRecordBytes)...), rel, ErrRecord)
 	add("not json", []byte("nope"), rel, ErrRecord)
 	add("bad id", swap(`"customer_id":"a"`, `"customer_id":"A"`), rel, ErrRecord)
 	cases["other signer"] = struct {
@@ -161,6 +164,19 @@ func TestLoadRecord_Refuses(t *testing.T) {
 	}
 	if rec.CustomerID != "a" || len(sum) != 64 {
 		t.Errorf("rec = %+v sum = %q", rec, sum)
+	}
+}
+
+// A valid canonical record is under 4 KiB, so the test lowers the limit. Only
+// the size rule can refuse a record that is canonical and validly signed.
+func TestLoadRecord_RefusesOverSize(t *testing.T) {
+	good, sig := mustRecord(t, "a")
+	rel := pubOf(releasePriv)
+	if _, _, err := loadRecord(good, sig, rel, len(good)); err != nil {
+		t.Fatalf("record at the limit refused: %v", err)
+	}
+	if _, _, err := loadRecord(good, sig, rel, len(good)-1); !errorsIs(err, ErrRecord) {
+		t.Fatalf("err = %v, want ErrRecord", err)
 	}
 }
 
