@@ -17,9 +17,10 @@ type Store struct {
 	tenant string
 	unlock func() error // nil for an ephemeral store
 
-	// afterData is a test hook: Load calls it after the data writes and
-	// before it completes the collections. It is nil in production.
-	afterData func() error
+	// afterData is a test hook: Load calls it after the data writes (the
+	// AFFECTED_BY edges included) and before the CVE stamps. It is nil in
+	// production. afterStamps is the same, after the stamps and before Meta.
+	afterData, afterStamps func() error
 }
 
 // Open opens the encrypted store in dir, creating it if absent. The tenant is

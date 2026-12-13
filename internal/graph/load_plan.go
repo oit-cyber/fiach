@@ -53,6 +53,11 @@ type plan struct {
 	nodes       map[nodeID]map[string]storage.Value
 	edges       map[edgeID]*edgeSpec
 	collections []*collectionPlan
+	// stamps are the cve_* properties of the Software nodes that the CVE
+	// pass checked, by Software key. Write puts them after every
+	// AFFECTED_BY edge: a stamp says "checked", and a reader trusts it only
+	// when the edges that go with it are in the store.
+	stamps map[string]map[string]storage.Value
 	// meta is the CVE Meta node. Write puts it after every AFFECTED_BY edge:
 	// a Software node counts as checked only when its cve_commit equals the
 	// commit of Meta, so a stop before Meta trusts no new result.
@@ -60,7 +65,11 @@ type plan struct {
 }
 
 func newPlan() *plan {
-	return &plan{nodes: map[nodeID]map[string]storage.Value{}, edges: map[edgeID]*edgeSpec{}}
+	return &plan{
+		nodes:  map[nodeID]map[string]storage.Value{},
+		edges:  map[edgeID]*edgeSpec{},
+		stamps: map[string]map[string]storage.Value{},
+	}
 }
 
 // node adds a node, or adds props to a node that the plan already holds, and

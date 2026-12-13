@@ -298,6 +298,20 @@ func (s *Store) write(p *plan) error {
 			return err
 		}
 	}
+	// The stamps come after every AFFECTED_BY edge and before Meta. Meta can
+	// stay as it is (the same bundle again), so a stamp written before the
+	// edges would make a stop show "checked, no CVE" for software that the
+	// load never matched.
+	for _, key := range slices.Sorted(maps.Keys(p.stamps)) {
+		if _, err := nw.put(LabelSoftware, key, p.stamps[key]); err != nil {
+			return err
+		}
+	}
+	if s.afterStamps != nil {
+		if err := s.afterStamps(); err != nil {
+			return err
+		}
+	}
 	// One write per Collection sets the coverage and the status together, so
 	// no reader sees coverage on an open Collection or a complete one without.
 	if p.meta != nil {

@@ -64,15 +64,8 @@ func newLoadEnv(t *testing.T, inventoryRows ...string) *loadEnv {
 	if len(inventoryRows) == 0 {
 		inventoryRows = []string{invWS, invPLC}
 	}
-	invCSV := invHeader + strings.Join(inventoryRows, "")
-	invIn, err := ev.Put(strings.NewReader(invCSV), collectorSH)
-	if err != nil {
-		t.Fatalf("store inventory: %v", err)
-	}
-	inv, rej, err := asset.Load(strings.NewReader(invCSV))
-	if err != nil || len(rej) != 0 {
-		t.Fatalf("asset.Load: rej=%v err=%v", rej, err)
-	}
+	e := &loadEnv{t: t, s: s, ev: ev}
+	e.setInventory(inventoryRows...)
 	zf, err := os.Open("testdata/zones.csv")
 	if err != nil {
 		t.Fatal(err)
@@ -82,7 +75,24 @@ func newLoadEnv(t *testing.T, inventoryRows ...string) *loadEnv {
 	if err != nil {
 		t.Fatalf("LoadZones: %v", err)
 	}
-	return &loadEnv{t: t, s: s, ev: ev, inv: inv, zones: zones, invSHA: invIn.SHA256}
+	e.zones = zones
+	return e
+}
+
+// setInventory stores an inventory file with these rows and makes it the
+// inventory of the next load.
+func (e *loadEnv) setInventory(rows ...string) {
+	e.t.Helper()
+	invCSV := invHeader + strings.Join(rows, "")
+	in, err := e.ev.Put(strings.NewReader(invCSV), collectorSH)
+	if err != nil {
+		e.t.Fatalf("store inventory: %v", err)
+	}
+	inv, rej, err := asset.Load(strings.NewReader(invCSV))
+	if err != nil || len(rej) != 0 {
+		e.t.Fatalf("asset.Load: rej=%v err=%v", rej, err)
+	}
+	e.inv, e.invSHA = inv, in.SHA256
 }
 
 func fixtureRows(t *testing.T, kind string) string {
@@ -845,8 +855,8 @@ func TestLoad_CVEResultIsTiedToItsBundle(t *testing.T) {
 			t.Fatal(err)
 		}
 		b2, _, _ := bundleAt(t, commitTwo, recEditor, recViewer)
-		injected := errors.New("injected after the edges")
-		e.s.afterData = func() error { return injected }
+		injected := errors.New("injected after the stamps")
+		e.s.afterStamps = func() error { return injected }
 		in.Bundle = b2
 		if _, err := e.s.Load(in); !errors.Is(err, injected) {
 			t.Fatalf("Load error = %v", err)
@@ -867,12 +877,58 @@ func TestLoad_CVEResultIsTiedToItsBundle(t *testing.T) {
 			t.Error("control: no software carries the new commit, so the stop came too early to prove anything")
 		}
 		// Positive control: the rerun without the stop makes them trusted.
-		e.s.afterData = nil
+		e.s.afterStamps = nil
 		if _, err := e.s.Load(in); err != nil {
 			t.Fatal(err)
 		}
 		if r := e.cveOf("Example Viewer", "2019 R2"); !r.Checked || r.Commit != commitTwo {
 			t.Errorf("control: viewer = %+v", r)
+		}
+	})
+	t.Run("a stop after the edges and before the stamps trusts no software", func(t *testing.T) {
+		e := newLoadEnv(t, invWS)
+		b1, _, _ := bundleAt(t, commitOne, recEditor, recPLC)
+		in := e.input()
+		in.Bundle = b1
+		if _, err := e.s.Load(in); err != nil { // Meta now names commit one
+			t.Fatal(err)
+		}
+		// A zip and a firmware row come in with no bundle: nothing checks them.
+		e.setInventory(invWS, invPLC)
+		e.load(e.ref(buildZip(t, wsEng1, zipRows(t)), "WS-ENG-1"))
+		firmware := e.node(LabelSoftware, "inventory", "Example Controls", "exampleplc", "2.1.0")
+		if r := e.cveOf("Example Editor", "1.5.0"); r.Checked {
+			t.Fatalf("control: editor = %+v, want not checked before the stop", r)
+		}
+		if r, err := e.s.CVEResultOf(firmware.ID); err != nil || r.Checked {
+			t.Fatalf("control: firmware = %+v (err %v), want not checked before the stop", r, err)
+		}
+		// The same bundle again, stopped after the edges: Meta would not change,
+		// so a stamp written too early would make a false "checked, no CVE".
+		injected := errors.New("injected after the edges")
+		e.s.afterData = func() error { return injected }
+		in = e.input()
+		in.InventorySHA256 = e.invSHA
+		in.Bundle = b1
+		if _, err := e.s.Load(in); !errors.Is(err, injected) {
+			t.Fatalf("Load error = %v", err)
+		}
+		if r := e.cveOf("Example Editor", "1.5.0"); r.Checked {
+			t.Errorf("editor = %+v, want not checked: the load stopped before the stamps", r)
+		}
+		if r, err := e.s.CVEResultOf(firmware.ID); err != nil || r.Checked {
+			t.Errorf("firmware = %+v (err %v), want not checked: the load stopped before the stamps", r, err)
+		}
+		// Positive control: the rerun without the stop checks both.
+		e.s.afterData = nil
+		if _, err := e.s.Load(in); err != nil {
+			t.Fatal(err)
+		}
+		if r := e.cveOf("Example Editor", "1.5.0"); !r.Checked || !slices.Equal(cveIDs(r), []string{"CVE-2099-0100"}) {
+			t.Errorf("control: editor = %+v", r)
+		}
+		if r, err := e.s.CVEResultOf(firmware.ID); err != nil || !r.Checked || !slices.Equal(cveIDs(r), []string{"CVE-2099-0200"}) {
+			t.Errorf("control: firmware = %+v (err %v)", r, err)
 		}
 	})
 	t.Run("software of an open collection is not checked", func(t *testing.T) {

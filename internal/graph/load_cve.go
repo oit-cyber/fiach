@@ -120,7 +120,10 @@ func (l *loader) addMatches(s *Store) error {
 		})
 	}
 	for _, key := range keys {
-		l.p.node(LabelSoftware, key, map[string]storage.Value{"cve_commit": commit})
+		// The node is in the plan so that its AFFECTED_BY edges find it. A
+		// stored node has no property to change here: the stamp comes later.
+		l.p.node(LabelSoftware, key, nil)
+		l.p.stamps[key] = map[string]storage.Value{"cve_commit": commit}
 	}
 	for _, m := range matches {
 		from := nodeID{LabelSoftware, m.software}
