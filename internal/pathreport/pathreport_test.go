@@ -604,3 +604,34 @@ func TestPathReport_UncollectedTargetIsNotCollected(t *testing.T) {
 		t.Errorf("control: JUMP-1 is not NOT VERIFIED:\n%s", cov)
 	}
 }
+
+// CVE data that another matcher version wrote says so: the software was not
+// checked, and the data must be loaded again with this build.
+func TestPathReport_StaleCVEDataSaysLoadAgain(t *testing.T) {
+	const want = "must be loaded again with this build"
+	r := reachResult()
+	r.CVEStale = true
+	for name, out := range map[string]string{"coverage": md(t, r), "vulns": md(t, vulnResultStale())} {
+		if !strings.Contains(out, want) {
+			t.Errorf("%s: the report does not say that the CVE data must be loaded again:\n%s", name, out)
+		}
+	}
+	// Positive control: a current result does not say it.
+	if strings.Contains(md(t, vulnResult()), want) || strings.Contains(md(t, reachResult()), want) {
+		t.Error("control: a result with current or no CVE data says to load again")
+	}
+	var rep Report
+	if err := json.Unmarshal(js(t, r), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if !rep.CVEStale || rep.CVELoaded {
+		t.Errorf("JSON: cve_stale %v, cve_loaded %v, want true and false", rep.CVEStale, rep.CVELoaded)
+	}
+}
+
+func vulnResultStale() graph.Result {
+	r := vulnResult()
+	r.CVE = cve.End{}
+	r.CVEStale = true
+	return r
+}

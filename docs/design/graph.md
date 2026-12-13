@@ -249,8 +249,11 @@ query 5 lists its host as unchecked. It never reads as "not listed in the
 CVE data".
 
 The matcher rules have a version, `cve.MatcherVersion`, now `2`. It is part
-of the CVE basis, so a match that an older matcher stored reads as not
-checked until the next load with a bundle.
+of the CVE basis, and the Meta node stores it as `matcher`. A Meta node with
+no `matcher`, or with another value, is no CVE pass of this build: every
+result reads as not checked, and the report says that the CVE data must be
+loaded again with this build. This holds from the first read after an
+upgrade, not only after the next load.
 
 Remediation in each vulnerability result:
 
@@ -464,5 +467,16 @@ run covers `graph` on Windows.
   not verified (A5).
 - The Windows lab run: the VQL of the artifacts, the netstat `Raddr` and
   protocol values, RDPAuth, and `graph` on Windows.
+- On Windows, `os.Rename` onto the 0400 collector record may fail, because
+  MoveFileEx refuses a read-only target. Check this in the Windows lab run
+  (M-2).
+- A second collector on a zip is accepted without a message. The record keeps
+  every pair (M-3).
+- Two accounts with the same domain and name in one edge give the same hop
+  text. The refs still tell them apart (M-4).
+- Linux lab check: the `Type` of `connections()` must be exactly "TCP" or
+  "UDP", IPv6 included (M-5).
+- A stop between the edge writes and the inventory clean-up leaves the old
+  inventory edges visible until a rerun. This errs toward more data (M-6).
 - Before the first signed release: run `go mod vendor` and compare the
   result with the vendored tree.

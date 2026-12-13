@@ -38,7 +38,11 @@ type Report struct {
 	ResultCap   int       `json:"result_cap"`
 	// CVELoaded is false when no load had a CVE bundle. Then the software was
 	// not checked, and the report never reads that as "no CVE".
-	CVELoaded   bool   `json:"cve_loaded"`
+	CVELoaded bool `json:"cve_loaded"`
+	// CVEStale is true when the store holds CVE data that another matcher
+	// version wrote. The software was not checked, and the CVE data must be
+	// loaded again with this build.
+	CVEStale    bool   `json:"cve_stale"`
 	CVEDataAsOf string `json:"cve_data_as_of"`
 	CVECommit   string `json:"cve_commit"`
 	CVERecords  int    `json:"cve_records"`
@@ -211,7 +215,7 @@ func Build(r graph.Result, now time.Time, toolVersion string) Report {
 	rep := Report{
 		Format: Format, Query: r.Query, GeneratedAt: now.UTC(), ToolVersion: toolVersion,
 		HopLimit: r.Limits.Hops, ResultCap: r.Limits.Max,
-		CVELoaded: r.CVE.End != "", CVEDataAsOf: r.CVE.Date, CVECommit: r.CVE.Commit,
+		CVELoaded: r.CVE.End != "", CVEStale: r.CVEStale, CVEDataAsOf: r.CVE.Date, CVECommit: r.CVE.Commit,
 		CVERecords: r.CVE.Records, CVEUnparsed: r.CVE.Unparsed,
 		Capped: r.Capped, PeersCapped: r.PeersCapped, UnknownZoneFlowsCapped: r.UnknownZoneFlowsCapped,
 		Inputs:    Inputs{Inventory: r.Inputs.Inventory, Zones: r.Inputs.Zones, Conduits: r.Inputs.Conduits},

@@ -165,6 +165,7 @@ func (l *loader) addMatches(s *Store) error {
 	}
 	l.p.meta = map[string]storage.Value{
 		"basis":    basis,
+		"matcher":  storage.StringValue(cve.MatcherVersion),
 		"commit":   commit,
 		"sha256":   storage.StringValue(l.in.Bundle.SHA256()),
 		"date":     storage.StringValue(end.Date),

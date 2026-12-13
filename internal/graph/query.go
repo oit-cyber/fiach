@@ -126,7 +126,11 @@ type Result struct {
 	UnknownZoneFlowsCapped bool
 	Coverage               []HostCoverage
 	CVE                    cve.End
-	Unchecked              []string
+	// CVEStale is true when the store holds CVE data that another matcher
+	// version wrote. No software then reads as checked, and the CVE data must
+	// be loaded again with this build.
+	CVEStale  bool
+	Unchecked []string
 	// Hosts describes each host that the other fields name, by Host key, so
 	// that a report can name a peer by its address.
 	Hosts map[string]HostRef
@@ -191,6 +195,7 @@ func (w *walker) finish(res Result) (Result, error) {
 	if res.Hosts, err = w.hostRefs(res); err != nil {
 		return Result{}, err
 	}
+	res.CVEStale = w.v.cveStale
 	if meta := w.v.meta; meta != nil {
 		// Meta holds no end marker: it is the bundle format name.
 		res.CVE.End = cve.Format

@@ -7,6 +7,8 @@ import (
 	"slices"
 
 	"github.com/dd0wney/graphdb/pkg/storage"
+
+	"github.com/oit-cyber/fiach/internal/cve"
 )
 
 // completeCollectionNodes returns the Collection nodes whose status is
@@ -60,8 +62,12 @@ type View struct {
 	// keys.
 	complete map[uint64]*storage.Node
 	done     map[string]bool
-	// meta is the CVE Meta node, or nil when no load wrote one.
+	// meta is the CVE Meta node, or nil when no load wrote one or when another
+	// matcher version wrote it (see cveStale).
 	meta *storage.Node
+	// cveStale is true when a Meta node exists that this build's matcher did
+	// not write. Its answers came from other rules, so none of them is read.
+	cveStale bool
 	// inputs are the input hashes of the last load that ended, and
 	// inventoryVersion the header version of its inventory.
 	inputs           InputHashes
@@ -92,6 +98,13 @@ func (s *Store) View() (*View, error) {
 	for _, m := range metas {
 		switch propString(m.Properties, keyProperty) {
 		case Key(LabelMeta, "cve"):
+			// A Meta node with no matcher, or another one, is no CVE pass of
+			// this build: the stamps agree with its basis, but the rules that
+			// made them are not the rules that this build applies.
+			if propString(m.Properties, "matcher") != cve.MatcherVersion {
+				v.cveStale = true
+				continue
+			}
 			v.meta = m
 		case Key(LabelMeta, metaInputs):
 			v.inputs = InputHashes{

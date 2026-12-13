@@ -59,9 +59,12 @@ func (r Report) markdownCoverage(p printer) {
 	if r.UnknownZoneFlowsCapped {
 		p("- The list of flows with an end in no known zone is capped at %d. More such flows exist.", r.ResultCap)
 	}
-	if r.CVELoaded {
+	switch {
+	case r.CVELoaded:
 		p("- CVE data as of %s, commit %s, %d records, %d unparsed.", text(r.CVEDataAsOf), text(r.CVECommit), r.CVERecords, r.CVEUnparsed)
-	} else {
+	case r.CVEStale:
+		p("- The CVE data that the store holds came from another matcher version: the software was not checked. The CVE data must be loaded again with this build.")
+	default:
 		p("- The CVE data was not loaded: the software was not checked.")
 	}
 	if r.Inputs == (Inputs{}) {
@@ -281,6 +284,8 @@ func (r Report) markdownVulns(p printer) {
 	p("## Vulnerable stepping stones")
 	p("")
 	switch {
+	case r.CVEStale:
+		p("The CVE data came from another matcher version: the software was not checked, so this list is empty. The CVE data must be loaded again with this build.")
 	case !r.CVELoaded:
 		p("The CVE data was not loaded: the software was not checked, so this list is empty.")
 	case len(r.Vulns) == 0:
