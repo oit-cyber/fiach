@@ -10,6 +10,7 @@ package zone
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/csv"
 	"errors"
 	"fmt"
@@ -91,7 +92,7 @@ type Register struct {
 	// spans are sorted by the first address of each prefix. No two spans
 	// overlap, so ZoneOf needs one binary search.
 	spans    []span
-	conduits map[conduitKey]struct{}
+	conduits map[conduitKey]Conduit
 }
 
 // row is one data row and the line it starts on. Its cells are copied,
@@ -112,7 +113,7 @@ func LoadZones(r io.Reader) (*Register, error) {
 	}
 	reg := &Register{
 		zones:    make(map[string]Zone, len(rows)),
-		conduits: map[conduitKey]struct{}{},
+		conduits: map[conduitKey]Conduit{},
 	}
 	ids := make(map[string]int, len(rows))
 	for _, rw := range rows {
@@ -148,16 +149,16 @@ func (reg *Register) LoadConduits(r io.Reader) error {
 		return err
 	}
 	// Every row is parsed before any conduit is added, so a bad row adds none.
-	added := make(map[conduitKey]struct{}, len(rows))
+	added := make(map[conduitKey]Conduit, len(rows))
 	for _, rw := range rows {
 		c, err := parseConduitRow(rw, reg.zones)
 		if err != nil {
 			return err
 		}
-		added[c.key()] = struct{}{}
+		added[c.key()] = c
 	}
 	if reg.conduits == nil {
-		reg.conduits = make(map[conduitKey]struct{}, len(added))
+		reg.conduits = make(map[conduitKey]Conduit, len(added))
 	}
 	maps.Copy(reg.conduits, added)
 	return nil
@@ -198,6 +199,38 @@ func (reg *Register) ByID(id string) (Zone, bool) {
 	}
 	z.Prefixes = slices.Clone(z.Prefixes)
 	return z, true
+}
+
+// Zones returns a copy of every zone, sorted by ID. A nil Register has none.
+func (reg *Register) Zones() []Zone {
+	if reg == nil {
+		return nil
+	}
+	out := make([]Zone, 0, len(reg.zones))
+	for _, z := range reg.zones {
+		z.Prefixes = slices.Clone(z.Prefixes)
+		out = append(out, z)
+	}
+	slices.SortFunc(out, func(a, b Zone) int { return strings.Compare(a.ID, b.ID) })
+	return out
+}
+
+// Conduits returns a copy of every declared conduit, sorted by from zone, to
+// zone, protocol and port. A nil Register has none.
+func (reg *Register) Conduits() []Conduit {
+	if reg == nil {
+		return nil
+	}
+	out := make([]Conduit, 0, len(reg.conduits))
+	for _, c := range reg.conduits {
+		out = append(out, c)
+	}
+	slices.SortFunc(out, func(a, b Conduit) int {
+		return cmp.Or(
+			strings.Compare(a.From, b.From), strings.Compare(a.To, b.To),
+			strings.Compare(a.Proto, b.Proto), cmp.Compare(a.Port, b.Port))
+	})
+	return out
 }
 
 // Declared reports whether a conduit declares the flow from one zone to the

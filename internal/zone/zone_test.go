@@ -381,3 +381,53 @@ func FuzzLoadConduits(f *testing.F) {
 		}
 	})
 }
+
+func TestZones_SortedCopy(t *testing.T) {
+	reg := mustZones(t, twoZones)
+	got := reg.Zones()
+	if len(got) != 2 || got[0].ID != "office-it" || got[1].ID != "plant-ot" {
+		t.Fatalf("Zones() = %+v, want office-it then plant-ot", got)
+	}
+	if got[1].Class != asset.ClassOT || len(got[1].Prefixes) != 2 {
+		t.Errorf("zone plant-ot = %+v", got[1])
+	}
+	// The copy is the caller's: a change does not reach the register.
+	got[1].Prefixes[0] = netip.MustParsePrefix("203.0.113.0/24")
+	got[0] = Zone{ID: "changed"}
+	again := reg.Zones()
+	if again[0].ID != "office-it" || again[1].Prefixes[0] != netip.MustParsePrefix("10.1.0.0/16") {
+		t.Errorf("Zones() after a caller change = %+v", again)
+	}
+	var nilReg *Register
+	if z := nilReg.Zones(); len(z) != 0 {
+		t.Errorf("nil register Zones() = %v", z)
+	}
+}
+
+func TestConduits_SortedCopy(t *testing.T) {
+	reg := mustZones(t, twoZones)
+	if c := reg.Conduits(); len(c) != 0 {
+		t.Fatalf("Conduits() before any load = %v", c)
+	}
+	mustConduits(t, reg, conduitsHeader+
+		"plant-ot,office-it,udp,514,Example log feed\n"+
+		"office-it,plant-ot,tcp,443,Example historian sync\n"+
+		"office-it,plant-ot,tcp,102,Example engineering\n")
+	got := reg.Conduits()
+	want := []Conduit{
+		{From: "office-it", To: "plant-ot", Proto: "tcp", Port: 102, Description: "Example engineering"},
+		{From: "office-it", To: "plant-ot", Proto: "tcp", Port: 443, Description: "Example historian sync"},
+		{From: "plant-ot", To: "office-it", Proto: "udp", Port: 514, Description: "Example log feed"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("Conduits() = %+v, want %+v", got, want)
+	}
+	got[0].Port = 9
+	if again := reg.Conduits(); !slices.Equal(again, want) {
+		t.Errorf("Conduits() after a caller change = %+v", again)
+	}
+	var nilReg *Register
+	if c := nilReg.Conduits(); len(c) != 0 {
+		t.Errorf("nil register Conduits() = %v", c)
+	}
+}
