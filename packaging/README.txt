@@ -131,5 +131,60 @@ new head chain and the old heads in the tickets no longer match it:
 A new people list that holds a new log key cannot verify the old log. Keep
 the old people list and its .sig to verify the old log.
 
+4. Graph: attack paths into OT (on the laptop, offline)
+-------------------------------------------------------
+The graph joins the collections of one customer with the inventory, the
+zone register and the declared conduits. It shows the paths from IT into
+OT, the accounts that bridge IT and OT, the connections that no declared
+conduit covers, and the known vulnerabilities on those paths. Fiach takes
+no action from a graph report.
+
+The store folder lives between cases in the same encrypted per-customer
+store as the action log. Each customer has one store folder and one store
+key (made with "fiach keygen -store"). The store key stays with the
+custodian between cases, by the same rule as the action log key: it is not
+on the kit stick and not on the laptop. Get it for the case, and delete
+the copy from the laptop at the end. Never put it in a ticket or in the
+evidence store. The key file must have mode 0600. Copy the store folder
+from the store at the start of a case, and copy it back at the end.
+
+The store folder holds a tenant marker, fiach-store.v1. A wrong key and a
+wrong customer give one refusal message and change nothing:
+
+  the store folder belongs to another customer or key, or is not a Fiach
+  store: use the store folder and key of this customer
+
+Check the folder and the key before you try again. Never reuse a folder
+for a second customer: make a new folder and a new key. If a crash leaves
+an empty or short marker in a folder that holds no other file, delete the
+marker and run again. Do not delete a marker in a folder that holds graph
+files.
+
+Run, in the case folder (the report folder must exist):
+
+  fiach keygen -store keys/store.key      (once for each customer)
+  fiach graph load -people people.csv -customer customer.json \
+    -storekey keys/store.key -store graph -inventory inventory.csv \
+    -zones zones.csv -conduits conduits.csv -evidence store \
+    -collections collections.csv \
+    -cve cve/cve.jsonl.gz -cve-sig cve/cve.jsonl.gz.sig -aliases cve/aliases.csv
+  fiach graph paths -people people.csv -customer customer.json \
+    -storekey keys/store.key -store graph -query reach-ot -out reports/reach
+
+The queries are reach-ot, blast, credential, conduit and vuln. Each
+writes FILE.json and FILE.md, and the coverage section comes first. A name
+that exists is refused. If "graph paths" fails after it writes part of
+FILE.md, delete FILE.md before you run it again.
+
+"graph load" exits 3 when a collected host is not verified or has a gap:
+read the "Attention:" lines. "graph paths" exits 0 on success, and a
+result with paths is not an error.
+
+Every vulnerability result cites the date of the CVE data (the cvelistV5
+commit date of the signed bundle in cve/). A line that starts "CNA
+solution:" or "CNA workaround:" quotes the text of the CNA. It is not a
+Fiach statement. With no CVE data, the report says that the software was
+not checked. It never says "not vulnerable".
+
 Fiach never acts on an OT or unknown asset: it gives a recovery
 recommendation only.
