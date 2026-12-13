@@ -1,0 +1,83 @@
+package plan
+
+import (
+	"fmt"
+	"time"
+)
+
+// Render returns the lines a person reads for one item. It is a pure
+// function of the item. All text is fixed in code. Hostile strings (the
+// asset ID and the file path) appear only in their %q form.
+func Render(it Item) []string {
+	switch it.Verdict {
+	case "needs-approval":
+		return renderDiff(it)
+	case "refuse":
+		return renderRefusal(it)
+	}
+	return []string{fmt.Sprintf("host %q: no action", it.AssetID)}
+}
+
+func renderDiff(it Item) []string {
+	head := fmt.Sprintf("host %q (IT)", it.AssetID)
+	switch it.Action {
+	case "kill-process":
+		return []string{
+			head,
+			"action: kill process",
+			fmt.Sprintf("before: process %d started %s is running", it.Target.PID, it.Target.ProcessStart.UTC().Format(time.RFC3339)),
+			"after:  that process is stopped; nothing else on the host changes",
+			"guard:  the host stops the process only if both the PID and the start time match",
+			"never:  no reboot, no other process, no file change",
+		}
+	case "quarantine-file":
+		return []string{
+			head,
+			"action: quarantine file",
+			fmt.Sprintf("before: file %q with SHA-256 %s is in place", it.Target.FilePath, it.Target.FileSHA256),
+			"after:  the file is moved to the quarantine store; the host keeps no copy in place",
+			"guard:  the file hash must match the SHA-256 above at move time",
+			"never:  no reboot, no process stop, no other file change",
+		}
+	case "isolate-host":
+		return []string{
+			head,
+			"action: isolate host",
+			"before: the host has its normal network traffic",
+			"after:  all traffic stops except to the responder's collection channel",
+			"never:  no reboot, no process stop, no file change",
+		}
+	}
+	return []string{head, fmt.Sprintf("action: unknown %q; take no action", it.Action)}
+}
+
+func renderRefusal(it Item) []string {
+	head := fmt.Sprintf("host %q: refused (%q)", it.AssetID, it.Reason)
+	switch it.Reason {
+	case "ot-or-unknown-asset":
+		return append([]string{head}, otRecommendation(it.Action)...)
+	case "out-of-scope":
+		return []string{head, "The asset is outside the authority scope. Take no action. Report it to the asset owner."}
+	case "asset-mismatch":
+		return []string{head, "The collection does not match the inventory record. Take no action. Collect again from the correct host."}
+	case "target-not-exact":
+		return []string{head, "The target is not exact. Take no action. Collect again with the full process or file identity."}
+	case "stop-switch":
+		return []string{head, "The stop switch is on. Take no action until the operator clears it."}
+	}
+	return []string{head, "Policy refused this item. Take no action. Report it to the operator."}
+}
+
+// otRecommendation is the DRAFT recovery text for an OT or unknown asset,
+// from the three points of the spec. The user replaces it. It must never
+// tell a person to stop a process or restart an OT asset, whatever the action.
+func otRecommendation(action string) []string {
+	_ = action // the draft is the same for every action kind
+	return []string{
+		"Fiach takes no action on this asset.",
+		"1. Isolate at the zone conduit, not on the asset.",
+		"2. Decide under site change control, with the asset vendor.",
+		"3. Restore to known-good from a verified backup or a signed vendor image, in a planned outage.",
+		"Never stop a process on the asset. Never power-cycle the asset.",
+	}
+}
