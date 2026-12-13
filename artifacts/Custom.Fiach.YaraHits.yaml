@@ -1,0 +1,69 @@
+name: Custom.Fiach.YaraHits
+description: |
+  Fiach collection artifact, row format version 1.
+
+  Scans files and process memory with one YARA rule set and writes one row
+  for each rule that matches a file or a process. Fiach reads only these
+  columns: Fqdn, Rule, TargetKind ("file" or "process"), FilePath and
+  FileSHA256 for a file, Pid and ProcessStartTime (RFC 3339, UTC) for a
+  process. The last row is {"FiachEnd":"fiach.end.v1"}. A results file
+  without it was cut short, so Fiach marks the collection incomplete.
+
+  Run the collector as root or Administrator. Without it, process memory
+  cannot be read, the scan logs that at INFO level only, and Fiach marks
+  the collection as not admin.
+
+  The artifact reads only. It changes no file and no process.
+
+type: CLIENT
+
+parameters:
+  - name: Rules
+    type: yara
+    description: The YARA rules text. Fiach records its SHA-256 in the report.
+  - name: PathGlobs
+    type: csv
+    description: The file globs to scan.
+    default: |
+      Glob
+      C:/Users/**
+  - name: ProcessRegex
+    type: regex
+    description: Scan only processes whose name matches.
+    default: .
+  - name: MaxFileSize
+    type: int
+    description: Skip files larger than this many bytes.
+    default: 104857600
+
+sources:
+  - query: |
+      LET Host <= SELECT Fqdn FROM info()
+
+      LET Files = SELECT OSPath FROM glob(globs=PathGlobs.Glob)
+        WHERE NOT IsDir AND Size <= MaxFileSize
+
+      LET FileHits = SELECT * FROM foreach(row=Files, query={
+          SELECT Host[0].Fqdn AS Fqdn, Rule, "file" AS TargetKind,
+                 File.FullPath AS FilePath,
+                 hash(path=OSPath).SHA256 AS FileSHA256
+          FROM yara(rules=Rules, files=OSPath)
+        })
+
+      -- The collector holds the rules text in its own memory, so it always
+      -- matches itself. A hit on it would propose action on a PID that is
+      -- free, or reused, once the collector exits.
+      LET Procs = SELECT Pid, CreateTime FROM pslist()
+        WHERE Name =~ ProcessRegex AND Pid != getpid()
+
+      LET ProcHits = SELECT * FROM foreach(row=Procs, query={
+          SELECT Host[0].Fqdn AS Fqdn, Rule, "process" AS TargetKind, Pid,
+                 timestamp_format(time=CreateTime,
+                   format="2006-01-02T15:04:05.999999999Z07:00") AS ProcessStartTime
+          FROM proc_yara(pid=Pid, rules=Rules)
+          GROUP BY Rule
+        })
+
+      LET End = SELECT "fiach.end.v1" AS FiachEnd FROM scope()
+
+      SELECT * FROM chain(a=FileHits, b=ProcHits, c=End)

@@ -1,0 +1,93 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"time"
+
+	"github.com/oit-cyber/fiach/internal/actionlog"
+	"github.com/oit-cyber/fiach/internal/approval"
+	"github.com/oit-cyber/fiach/internal/plan"
+	"github.com/oit-cyber/fiach/internal/respond"
+)
+
+type respondFlags struct {
+	plan, approval, people, inventory, actionLog, logKey string
+}
+
+func parseRespondFlags(args []string, stderr io.Writer) (respondFlags, error) {
+	var f respondFlags
+	fs := flag.NewFlagSet("fiach respond", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.StringVar(&f.plan, "plan", "", "plan file")
+	fs.StringVar(&f.approval, "approval", "", "approval token file")
+	fs.StringVar(&f.people, "people", "", "people list")
+	fs.StringVar(&f.inventory, "inventory", "", "inventory CSV (version 2)")
+	fs.StringVar(&f.actionLog, "actionlog", "", "action log file")
+	fs.StringVar(&f.logKey, "logkey", "", "action log key file")
+	if err := fs.Parse(args); err != nil {
+		return f, fmt.Errorf("%w: %w", errUsage, err)
+	}
+	switch {
+	case fs.NArg() != 0:
+		return f, fmt.Errorf("%w: unexpected argument", errUsage)
+	case f.plan == "" || f.approval == "" || f.people == "" || f.inventory == "" || f.actionLog == "" || f.logKey == "":
+		return f, fmt.Errorf("%w: -plan, -approval, -people, -inventory, -actionlog and -logkey are required", errUsage)
+	}
+	return f, nil
+}
+
+// runRespond checks the plan and the token, then runs the approved item
+// through the dry-run sink. Nothing reaches any host: the sink only repeats
+// the diff that the approver read.
+func runRespond(args []string, stdout, stderr io.Writer, now func() time.Time) (int, error) {
+	f, err := parseRespondFlags(args, stderr)
+	if err != nil {
+		return exitUsage, err
+	}
+	people, err := loadPeople(f.people)
+	if err != nil {
+		return exitError, err
+	}
+	logKey, err := actionlog.LoadKey(f.logKey)
+	if err != nil {
+		return exitError, err
+	}
+	rawPlan, err := readLimited(f.plan, plan.MaxPlanBytes, "plan")
+	if err != nil {
+		return exitError, err
+	}
+	rawToken, err := readLimited(f.approval, approval.MaxTokenBytes, "approval token")
+	if err != nil {
+		return exitError, err
+	}
+	invBytes, err := readInventory(f.inventory)
+	if err != nil {
+		return exitError, err
+	}
+	inv, err := parseInventory(invBytes, "respond", stderr)
+	if err != nil {
+		return exitError, err
+	}
+
+	out, err := respond.Execute(context.Background(), respond.Config{
+		Plan: rawPlan, Token: rawToken, People: people, Inventory: inv, InventorySHA256: sha256Hex(invBytes),
+		LogPath: f.actionLog, LogKey: logKey, Sink: respond.DryRunSink{}, Now: now().UTC(),
+	})
+	if err != nil {
+		return exitError, err
+	}
+	for _, line := range out.Lines {
+		if err := printf(stdout, "%s\n", line); err != nil {
+			return exitError, err
+		}
+	}
+	if !out.Sent {
+		if err := printf(stdout, "Dry run: nothing was sent to any host.\n"); err != nil {
+			return exitError, err
+		}
+	}
+	return exitClean, nil
+}

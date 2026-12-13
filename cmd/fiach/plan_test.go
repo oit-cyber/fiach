@@ -1,0 +1,526 @@
+package main
+
+import (
+	"archive/zip"
+	"bytes"
+	"crypto/ed25519"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/oit-cyber/fiach/internal/actionlog"
+	"github.com/oit-cyber/fiach/internal/approval"
+	"github.com/oit-cyber/fiach/internal/assess"
+	"github.com/oit-cyber/fiach/internal/asset"
+	"github.com/oit-cyber/fiach/internal/detect"
+	"github.com/oit-cyber/fiach/internal/ingest/velociraptor"
+	"github.com/oit-cyber/fiach/internal/plan"
+	"github.com/oit-cyber/fiach/internal/policy"
+	"github.com/oit-cyber/fiach/internal/report"
+)
+
+func TestKeygen_WritesSeedAndRow(t *testing.T) {
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "op.key")
+	logPath := filepath.Join(dir, "log.key")
+	args := []string{"keygen", "-out", keyPath, "-person", "Alex Operator", "-roles", "operator+approver"}
+	code, row, stderr := runCLI(args)
+	if code != exitClean {
+		t.Fatalf("exit %d, %s", code, stderr)
+	}
+	fi, err := os.Stat(keyPath)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("key file: %v, %v", fi, err)
+	}
+	if _, err := actionlog.LoadKey(keyPath); err != nil {
+		t.Fatalf("LoadKey: %v", err)
+	}
+	code, logLine, stderr := runCLI([]string{"keygen", "-out", logPath, "-log"})
+	if code != exitClean || !strings.HasPrefix(logLine, "log_key,") {
+		t.Fatalf("-log: exit %d, %q, %s", code, logLine, stderr)
+	}
+	list := "format,fiach.people.v1\n" + logLine + "key_id,person,roles,public_key_hex\n" + row
+	p, err := approval.LoadPeople(strings.NewReader(list))
+	if err != nil {
+		t.Fatalf("LoadPeople: %v\n%s", err, list)
+	}
+	logKey, err := actionlog.LoadKey(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(p.LogKey(), logKey[ed25519.SeedSize:]) {
+		t.Fatal("log key differs")
+	}
+	before := readFile(t, keyPath)
+	if code, _, _ := runCLI(args); code != exitError {
+		t.Fatalf("second run: exit %d, want %d", code, exitError)
+	}
+	if !bytes.Equal(before, readFile(t, keyPath)) {
+		t.Fatal("the second run replaced the key")
+	}
+}
+
+func TestKeygen_UsageErrors(t *testing.T) {
+	k := filepath.Join(t.TempDir(), "k")
+	cases := map[string][]string{
+		"no out":          {"keygen", "-person", "A", "-roles", "operator"},
+		"no person":       {"keygen", "-out", k, "-roles", "operator"},
+		"no roles":        {"keygen", "-out", k, "-person", "A"},
+		"bad roles":       {"keygen", "-out", k, "-person", "A", "-roles", "root"},
+		"log with person": {"keygen", "-out", k, "-log", "-person", "A"},
+		"log with roles":  {"keygen", "-out", k, "-log", "-roles", "operator"},
+		"extra argument":  {"keygen", "-out", k, "-log", "x"},
+		"unknown flag":    {"keygen", "-out", k, "-log", "-force"},
+	}
+	for name, args := range cases {
+		t.Run(name, func(t *testing.T) {
+			if code, _, _ := runCLI(args); code != exitUsage {
+				t.Fatalf("exit %d, want %d", code, exitUsage)
+			}
+			if _, err := os.Lstat(k); err == nil {
+				t.Fatal("a usage error wrote a key")
+			}
+		})
+	}
+}
+
+// planEnv holds a store with the fixture assessed, keys and a people list.
+type planEnv struct {
+	dir, store, zipSHA, people, opKey, logKey, actionLog, out string
+}
+
+func newPlanEnv(t *testing.T) planEnv { return newPlanEnvFor(t, fixtureZip, exitAttention) }
+
+// newPlanEnvFor assesses zipPath, which must give assessExit.
+func newPlanEnvFor(t *testing.T, zipPath string, assessExit int) planEnv {
+	t.Helper()
+	dir := t.TempDir()
+	e := planEnv{
+		dir: dir, store: filepath.Join(dir, "store"), people: filepath.Join(dir, "people.csv"),
+		opKey: filepath.Join(dir, "op.key"), logKey: filepath.Join(dir, "log.key"),
+		actionLog: filepath.Join(dir, "action.log"), out: filepath.Join(dir, "plan.json"),
+	}
+	rep := filepath.Join(dir, "report")
+	args := []string{"assess", "-zip", zipPath, "-asset-id", "WS-OFF-17", "-inventory", fixtureInv,
+		"-collector-sha256", collectorHex, "-evidence", e.store, "-out", rep}
+	if code, _, stderr := runCLI(args); code != assessExit {
+		t.Fatalf("assess: exit %d, %s", code, stderr)
+	}
+	var r report.Report
+	if err := json.Unmarshal(readFile(t, filepath.Join(rep, "report.json")), &r); err != nil {
+		t.Fatal(err)
+	}
+	e.zipSHA = r.Collection.ZipSHA256
+
+	_, row, _ := mustRun(t, "keygen", "-out", e.opKey, "-person", "Alex Operator", "-roles", "operator")
+	_, logLine, _ := mustRun(t, "keygen", "-out", e.logKey, "-log")
+	list := "format,fiach.people.v1\n" + logLine + "key_id,person,roles,public_key_hex\n" + row
+	if err := os.WriteFile(e.people, []byte(list), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+func mustRun(t *testing.T, args ...string) (int, string, string) {
+	t.Helper()
+	code, stdout, stderr := runCLI(args)
+	if code != exitClean {
+		t.Fatalf("%v: exit %d, %s", args, code, stderr)
+	}
+	return code, stdout, stderr
+}
+
+func (e planEnv) args() []string {
+	return []string{"plan", "-evidence", e.store, "-zip-sha256", e.zipSHA, "-asset-id", "WS-OFF-17",
+		"-inventory", fixtureInv, "-people", e.people, "-key", e.opKey,
+		"-actionlog", e.actionLog, "-logkey", e.logKey, "-out", e.out}
+}
+
+func TestPlan_EndToEnd(t *testing.T) {
+	e := newPlanEnv(t)
+	code, stdout, stderr := runCLI(e.args())
+	if code != exitAttention {
+		t.Fatalf("exit %d, stdout %s, stderr %s", code, stdout, stderr)
+	}
+	people, err := approval.LoadPeople(bytes.NewReader(readFile(t, e.people)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := plan.Read(readFile(t, e.out), people)
+	if err != nil {
+		t.Fatalf("plan.Read: %v", err)
+	}
+	if len(s.Body.Items) != 2 {
+		t.Fatalf("%d items, want 2", len(s.Body.Items))
+	}
+	if s.Body.ZipSHA256 != e.zipSHA || s.Body.CollectorSHA256 != collectorHex {
+		t.Fatalf("hashes: %+v", s.Body)
+	}
+	for _, it := range s.Body.Items {
+		if !strings.Contains(stdout, it.RequestID) || !strings.Contains(stdout, it.Verdict) {
+			t.Fatalf("stdout lacks item %s %s:\n%s", it.RequestID, it.Verdict, stdout)
+		}
+	}
+	lg := readFile(t, e.actionLog)
+	if n := bytes.Count(lg, []byte("\n")); n != len(s.Body.Items) {
+		t.Fatalf("log has %d lines, want %d", n, len(s.Body.Items))
+	}
+	for _, it := range s.Body.Items {
+		if !bytes.Contains(lg, []byte(it.RequestID)) {
+			t.Fatalf("log lacks request %s", it.RequestID)
+		}
+	}
+}
+
+func TestPlan_RefusesExistingOut(t *testing.T) {
+	e := newPlanEnv(t)
+	if err := os.WriteFile(e.out, []byte("kept"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := runCLI(e.args()); code != exitError || !strings.Contains(stderr, "exists") {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	if string(readFile(t, e.out)) != "kept" {
+		t.Fatal("the plan file was replaced")
+	}
+	if _, err := os.Lstat(e.actionLog); err == nil {
+		t.Fatal("the action log was written")
+	}
+}
+
+func TestPlan_RefusesLogKeyMismatch(t *testing.T) {
+	e := newPlanEnv(t)
+	other := filepath.Join(e.dir, "other.key")
+	mustRun(t, "keygen", "-out", other, "-log")
+	args := e.args()
+	args[len(args)-3] = other // the -logkey value
+	if code, _, stderr := runCLI(args); code != exitError || !strings.Contains(stderr, "log_key") {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	if _, err := os.Lstat(e.out); err == nil {
+		t.Fatal("a plan was written")
+	}
+}
+
+func TestPlan_RefusesSameSeed(t *testing.T) {
+	e := newPlanEnv(t)
+	args := e.args()
+	// The same-seed rule must name itself before the people list check.
+	args[len(args)-3] = e.opKey
+	if code, _, stderr := runCLI(args); code != exitError || !strings.Contains(stderr, "same seed") {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+}
+
+func TestPlan_UsageErrors(t *testing.T) {
+	e := newPlanEnv(t)
+	base := e.args()
+	for i := 1; i < len(base); i += 2 {
+		name := base[i]
+		t.Run("no "+name, func(t *testing.T) {
+			args := append(append([]string{}, base[:i]...), base[i+2:]...)
+			if code, _, _ := runCLI(args); code != exitUsage {
+				t.Fatalf("exit %d, want %d", code, exitUsage)
+			}
+		})
+	}
+	t.Run("bad zip hash", func(t *testing.T) {
+		args := e.args()
+		args[4] = "ABC"
+		if code, _, _ := runCLI(args); code != exitUsage {
+			t.Fatalf("exit %d, want %d", code, exitUsage)
+		}
+	})
+	t.Run("extra argument", func(t *testing.T) {
+		if code, _, _ := runCLI(append(e.args(), "x")); code != exitUsage {
+			t.Fatalf("exit %d, want %d", code, exitUsage)
+		}
+	})
+}
+
+func TestTriagePolicy(t *testing.T) {
+	p := triagePolicy()
+	if p.Live || p.Stop || len(p.MinConfidence) != 0 || p.WindowLimit != 0 || p.MaxEvidenceAge.Hours() != 24 {
+		t.Fatalf("policy = %+v", p)
+	}
+}
+
+// cleanZip builds a real-shaped collection with no hits, from the
+// Velociraptor 0.77.4 layout of internal/assess/fixture_test.go.
+func cleanZip(t *testing.T) string {
+	t.Helper()
+	const rules = `rule Fiach_Benign_Test { strings: $a = "FIACH-BENIGN-TEST-STRING" condition: $a }`
+	files := []struct{ name, body string }{
+		{"client_info.json", `{"Hostname":"ws-off-17","Fqdn":"ws-off-17.corp.example","HostID":"9e8d7c6b-5a49-4382-8170-6f5e4d3c2b1a","OS":"windows","IsAdmin":true}`},
+		{"collection_context.json", fmt.Sprintf(`{"session_id":"F.CLEAN001","request":{"artifacts":["%[1]s"],`+
+			`"specs":[{"artifact":"%[1]s","parameters":{"env":[{"key":"Rules","value":%[2]q}]}}]},`+
+			`"create_time":1797074254897412226,"total_collected_rows":1,"state":2,`+
+			`"query_stats":[{"duration":9,"names_with_response":["%[1]s"],"log_rows":2,"result_rows":1}]}`, assess.Artifact, rules)},
+		{"log.json", `{"_ts":1797074254,"level":"DEFAULT","message":"Starting collection of ` + assess.Artifact + `\n"}` + "\n" +
+			fmt.Sprintf(`{"_ts":1797074255,"level":"DEFAULT","message":"Collected 1 rows for %s\n"}`, assess.Artifact) + "\n"},
+		{"results/" + assess.Artifact + ".json", velociraptor.EndRow},
+	}
+	var buf bytes.Buffer
+	w := zip.NewWriter(&buf)
+	for _, f := range files {
+		fw, err := w.Create(f.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fw.Write([]byte(f.body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "clean.zip")
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestPlan_NoItemsExitsClean(t *testing.T) {
+	e := newPlanEnvFor(t, cleanZip(t), exitClean)
+	code, stdout, stderr := runCLI(e.args())
+	if code != exitClean {
+		t.Fatalf("exit %d, stdout %s, stderr %s", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "(0 items)") {
+		t.Fatalf("stdout = %q", stdout)
+	}
+	if _, err := os.Stat(e.out); err != nil {
+		t.Fatalf("an empty plan must still be written: %v", err)
+	}
+}
+
+// A log that cannot be written must leave no plan file: the plan is
+// published only after its proposals are logged.
+func TestPlan_LogFailureLeavesNoPlan(t *testing.T) {
+	skipIfRoot(t)
+	e := newPlanEnv(t)
+	if err := os.WriteFile(e.actionLog, nil, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr := runCLI(e.args())
+	if code != exitError || !strings.Contains(stderr, "proposals not fully logged (0 of 2); no plan written") {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	for _, p := range []string{e.out, e.out + ".tmp"} {
+		if _, err := os.Lstat(p); err == nil {
+			t.Fatalf("%s exists", p)
+		}
+	}
+}
+
+func TestPlan_RefusesExistingTmp(t *testing.T) {
+	e := newPlanEnv(t)
+	if err := os.WriteFile(e.out+".tmp", []byte("kept"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := runCLI(e.args()); code != exitError || !strings.Contains(stderr, "remove this file by hand") {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	if string(readFile(t, e.out+".tmp")) != "kept" {
+		t.Fatal("the tmp file was replaced")
+	}
+}
+
+func TestSameZip(t *testing.T) {
+	h := strings.Repeat("a", 64)
+	if err := sameZip(h, h); err != nil {
+		t.Fatalf("equal hashes: %v", err)
+	}
+	if err := sameZip(strings.Repeat("b", 64), h); err == nil {
+		t.Fatal("different hashes were accepted")
+	}
+}
+
+func TestPlan_OversizeInventory(t *testing.T) {
+	e := newPlanEnv(t)
+	big := filepath.Join(e.dir, "big.csv")
+	if err := os.WriteFile(big, bytes.Repeat([]byte("x"), asset.MaxInventoryBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args := e.args()
+	for i, a := range args {
+		if a == "-inventory" {
+			args[i+1] = big
+		}
+	}
+	if code, _, stderr := runCLI(args); code != exitError || !strings.Contains(stderr, "inventory exceeds") {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+}
+
+func TestPlan_BadMaxZipBytes(t *testing.T) {
+	e := newPlanEnv(t)
+	if code, _, _ := runCLI(append(e.args(), "-max-zip-bytes", "0")); code != exitUsage {
+		t.Fatalf("exit %d, want %d", code, exitUsage)
+	}
+}
+
+func TestKeygen_RefusedRowWritesNoKey(t *testing.T) {
+	k := filepath.Join(t.TempDir(), "k")
+	code, stdout, stderr := runCLI([]string{"keygen", "-out", k, "-person", "Alex  Operator", "-roles", "operator"})
+	if code != exitError || stdout != "" || !strings.Contains(stderr, "loader refuses") {
+		t.Fatalf("exit %d, stdout %q, stderr %s", code, stdout, stderr)
+	}
+	if _, err := os.Lstat(k); err == nil {
+		t.Fatal("a key file was written")
+	}
+}
+
+func skipIfRoot(t *testing.T) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores mode 0400, so the log write would not fail")
+	}
+}
+
+// The log already holds entries from an earlier plan. A read-only log then
+// fails to open: the count is 0 of 2, not an underflow.
+func TestPlan_LogFailureWithEarlierEntries(t *testing.T) {
+	skipIfRoot(t)
+	e := newPlanEnv(t)
+	first := e.args()
+	if code, _, stderr := runCLI(first); code != exitAttention {
+		t.Fatalf("first plan: exit %d, %s", code, stderr)
+	}
+	if err := os.Chmod(e.actionLog, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	second := e.args()
+	second[len(second)-1] = filepath.Join(e.dir, "plan2.json")
+	code, _, stderr := runCLI(second)
+	if code != exitError || !strings.Contains(stderr, "(0 of 2); no plan written") {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	if _, err := os.Lstat(second[len(second)-1]); err == nil {
+		t.Fatal("a plan was written")
+	}
+}
+
+func TestLoggedCount(t *testing.T) {
+	cases := []struct {
+		name          string
+		before, after uint64
+		err           error
+		want          string
+	}{
+		{"some", 3, 4, nil, "1 of 2"},
+		{"none", 3, 3, nil, "0 of 2"},
+		{"log shrank", 3, 1, nil, "count unknown"},
+		{"read error", 3, 5, errors.New("read"), "count unknown"},
+	}
+	for _, c := range cases {
+		if got := loggedCount(c.before, c.after, c.err, 2); got != c.want {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// A held lock must stop plan before it writes anything: another writer may
+// be appending to the same log.
+func TestPlan_HeldLockRefusesAndWritesNothing(t *testing.T) {
+	e := newPlanEnv(t)
+	if err := os.WriteFile(e.actionLog, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lock := e.actionLog + ".lock"
+	if err := os.WriteFile(lock, []byte("held"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr := runCLI(e.args())
+	if code != exitError || !strings.Contains(stderr, "locked") {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	for _, p := range []string{e.out, e.out + ".tmp"} {
+		if _, err := os.Lstat(p); err == nil {
+			t.Fatalf("%s exists", p)
+		}
+	}
+	if len(readFile(t, e.actionLog)) != 0 {
+		t.Fatal("the log changed")
+	}
+	if string(readFile(t, lock)) != "held" {
+		t.Fatal("the lock file changed")
+	}
+}
+
+// publishPlan must never replace a plan that appeared after the start check.
+// The proposals are already logged by then, so the error must say so.
+func TestPublishPlan_NeverReplacesExistingOut(t *testing.T) {
+	e := newPlanEnv(t)
+	if err := os.WriteFile(e.out, []byte("kept"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logKey, err := actionlog.LoadKey(e.logKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	people, err := loadPeople(e.people)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A real plan from an earlier run, so Read gives a valid Signed.
+	other := e
+	other.out = filepath.Join(e.dir, "other.json")
+	if code, _, stderr := runCLI(other.args()); code != exitAttention {
+		t.Fatalf("plan: exit %d, %s", code, stderr)
+	}
+	raw := readFile(t, other.out)
+	signed, err := plan.Read(raw, people)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = publishPlan(e.out, raw, e.actionLog, logKey, signed, signed.Body.CreatedAt)
+	if err == nil || !strings.Contains(err.Error(), "proposals are logged but the plan is not published") {
+		t.Fatalf("err = %v", err)
+	}
+	if string(readFile(t, e.out)) != "kept" {
+		t.Fatal("the plan was replaced")
+	}
+	if _, statErr := os.Lstat(e.out + ".tmp"); statErr == nil {
+		t.Fatal("the tmp file remains")
+	}
+}
+
+// The triage policy must never give Auto, in any build, for a finding that
+// passes every other check. The Makefile runs this test with -tags fiach_auto
+// too, where the build check no longer hides a wrong policy.
+func TestTriagePolicy_NeverAuto(t *testing.T) {
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	const hostKey = "client:C.aabbccddeeff0011"
+	f := detect.Finding{
+		ID: strings.Repeat("f", 64), HostKey: hostKey,
+		Target:       detect.Target{Kind: detect.TargetProcess, PID: 4312, ProcessStart: now.Add(-time.Hour)},
+		Rules:        []string{"R"},
+		Confidence:   100,
+		Sources:      []detect.Source{detect.SourceVelociraptorYARA},
+		EvidenceHash: strings.Repeat("e", 64),
+		ObservedAt:   now.Add(-time.Minute),
+		Proposed:     detect.ActionKillProcess,
+	}
+	a := asset.Asset{HostKey: hostKey, ID: "WS-OFF-17", Class: asset.ClassIT, InScope: true, Known: true}
+	// Positive control: with a window limit the same finding passes every
+	// check but the build one, so a wrong triage policy could be seen.
+	open := policy.Policy{MaxEvidenceAge: 24 * time.Hour, WindowLimit: 1, MinConfidence: map[detect.ActionKind]int{detect.ActionKillProcess: 1}}
+	if d := policy.Decide(f, a, open, policy.WindowState{}, now); d.Reason != policy.ReasonAutoNotBuilt && d.Reason != policy.ReasonAllChecksPassed {
+		t.Fatalf("control: reason = %s, want a pass of every check", d.Reason)
+	}
+	d := policy.Decide(f, a, triagePolicy(), policy.WindowState{}, now)
+	if d.Verdict != policy.NeedsApproval {
+		t.Fatalf("verdict = %v (%s), want needs-approval", d.Verdict, d.Reason)
+	}
+	// The policy, not the build tag, holds Auto back.
+	if d.Reason == policy.ReasonAutoNotBuilt || d.Reason == policy.ReasonAllChecksPassed {
+		t.Fatalf("reason = %s: only the build tag holds Auto back", d.Reason)
+	}
+}

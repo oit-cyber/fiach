@@ -1,0 +1,449 @@
+package main
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/oit-cyber/fiach/internal/actionlog"
+	"github.com/oit-cyber/fiach/internal/approval"
+	"github.com/oit-cyber/fiach/internal/plan"
+)
+
+// respondEnv is a planEnv whose people list has three keys: Alex the
+// operator, Alex again as an approver (a second key for the same person) and
+// Sam the approver.
+type respondEnv struct {
+	planEnv
+	alexApprover, samKey string
+}
+
+func newRespondEnv(t *testing.T) respondEnv {
+	t.Helper()
+	e := respondEnv{planEnv: newPlanEnv(t)}
+	e.alexApprover = filepath.Join(e.dir, "alex2.key")
+	e.samKey = filepath.Join(e.dir, "sam.key")
+	_, alexRow, _ := mustRun(t, "keygen", "-out", e.alexApprover, "-person", "Alex Operator", "-roles", "approver")
+	_, samRow, _ := mustRun(t, "keygen", "-out", e.samKey, "-person", "Sam Approver", "-roles", "approver")
+	// Append the rows: the plan command has not read the list yet.
+	f, err := os.OpenFile(e.people, os.O_APPEND|os.O_WRONLY, 0o600) //nolint:gosec // G304: a path the test builds.
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(alexRow + samRow); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+// otInventory is the fixture inventory with the host classed OT.
+func (e respondEnv) otInventory(t *testing.T) string {
+	t.Helper()
+	body := string(readFile(t, fixtureInv))
+	itRow := "WS-OFF-17,,ws-off-17.corp.example,IT,"
+	if !strings.Contains(body, itRow) {
+		t.Fatal("the fixture inventory changed: the IT row is gone")
+	}
+	path := filepath.Join(e.dir, "inventory-ot.csv")
+	if err := os.WriteFile(path, []byte(strings.Replace(body, itRow, "WS-OFF-17,,ws-off-17.corp.example,OT,", 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// planWith runs plan against inventory and writes the plan to out.
+func (e respondEnv) planWith(t *testing.T, inventory, out string) plan.Signed {
+	t.Helper()
+	args := e.args()
+	for i, a := range args {
+		switch a {
+		case "-inventory":
+			args[i+1] = inventory
+		case "-out":
+			args[i+1] = out
+		}
+	}
+	if code, _, stderr := runCLI(args); code != exitAttention {
+		t.Fatalf("plan: exit %d, %s", code, stderr)
+	}
+	return e.readPlan(t, out)
+}
+
+func (e respondEnv) readPlan(t *testing.T, path string) plan.Signed {
+	t.Helper()
+	people, err := approval.LoadPeople(bytes.NewReader(readFile(t, e.people)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := plan.Read(readFile(t, path), people)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func firstNeedingApproval(t *testing.T, s plan.Signed) plan.Item {
+	t.Helper()
+	for _, it := range s.Body.Items {
+		if it.Verdict == "needs-approval" {
+			return it
+		}
+	}
+	t.Fatal("the plan has no needs-approval item")
+	return plan.Item{}
+}
+
+func (e respondEnv) approveArgs(planPath, inventory, key, requestID, out string) []string {
+	return []string{"approve", "-plan", planPath, "-key", key, "-people", e.people,
+		"-inventory", inventory, "-request", requestID, "-ticket", "CHG-1042", "-out", out}
+}
+
+func (e respondEnv) respondArgs(planPath, token string) []string {
+	return []string{"respond", "-plan", planPath, "-approval", token, "-people", e.people,
+		"-inventory", fixtureInv, "-actionlog", e.actionLog, "-logkey", e.logKey}
+}
+
+// approvedIT makes the IT plan and a token that Sam signs for its first
+// needs-approval item.
+func (e respondEnv) approvedIT(t *testing.T) (plan.Signed, string) {
+	t.Helper()
+	s := e.planWith(t, fixtureInv, e.out)
+	token := filepath.Join(e.dir, "token.json")
+	mustRun(t, e.approveArgs(e.out, fixtureInv, e.samKey, firstNeedingApproval(t, s).RequestID, token)...)
+	return s, token
+}
+
+func logKinds(t *testing.T, path string, key ed25519.PrivateKey) []actionlog.Kind {
+	t.Helper()
+	f, err := os.Open(path) //nolint:gosec // G304: a path the test builds.
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := f.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	var kinds []actionlog.Kind
+	_, err = actionlog.Verify(f, ed25519.PublicKey(key[ed25519.SeedSize:]), actionlog.VerifyOptions{Visit: func(e actionlog.Entry) error {
+		kinds = append(kinds, e.Kind)
+		return nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return kinds
+}
+
+// The kit's done-test in miniature: the same host once as IT and once as OT.
+func TestLab_ApprovedITAndRefusedOT(t *testing.T) {
+	e := newRespondEnv(t)
+	otInv := e.otInventory(t)
+	itPlan := e.planWith(t, fixtureInv, e.out)
+	otOut := filepath.Join(e.dir, "plan-ot.json")
+	otPlan := e.planWith(t, otInv, otOut)
+	item := firstNeedingApproval(t, itPlan)
+
+	token := filepath.Join(e.dir, "token.json")
+	code, stdout, stderr := runCLI(e.approveArgs(e.out, fixtureInv, e.samKey, item.RequestID, token))
+	if code != exitClean {
+		t.Fatalf("approve IT: exit %d, %s", code, stderr)
+	}
+	for _, want := range append([]string{itPlan.Body.PeopleSHA256, itPlan.Body.InventorySHA256}, plan.Render(item)...) {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("approve output lacks %q:\n%s", want, stdout)
+		}
+	}
+
+	if len(otPlan.Body.Items) == 0 {
+		t.Fatal("the OT plan has no items: the refusal loop would prove nothing")
+	}
+	for _, it := range otPlan.Body.Items {
+		otToken := filepath.Join(e.dir, "ot-token-"+it.RequestID+".json")
+		code, _, stderr := runCLI(e.approveArgs(otOut, otInv, e.samKey, it.RequestID, otToken))
+		if code != exitError || !strings.Contains(stderr, "plan: item is not class it") {
+			t.Fatalf("approve OT item %s: exit %d, stderr %s", it.RequestID, code, stderr)
+		}
+		if _, err := os.Lstat(otToken); err == nil {
+			t.Fatal("a token exists for an OT item")
+		}
+	}
+
+	code, stdout, stderr = runCLI(e.respondArgs(e.out, token))
+	if code != exitClean {
+		t.Fatalf("respond: exit %d, %s", code, stderr)
+	}
+	for _, line := range plan.Render(item) {
+		if !strings.Contains(stdout, line) {
+			t.Fatalf("respond output lacks %q:\n%s", line, stdout)
+		}
+	}
+
+	logKey, err := actionlog.LoadKey(e.logKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := logKinds(t, e.actionLog, logKey)
+	proposals := len(itPlan.Body.Items) + len(otPlan.Body.Items)
+	var want []actionlog.Kind
+	for range proposals {
+		want = append(want, actionlog.KindProposal)
+	}
+	want = append(want, actionlog.KindIntent, actionlog.KindResult)
+	if len(got) != len(want) {
+		t.Fatalf("log kinds %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("log kinds %v, want %v", got, want)
+		}
+	}
+}
+
+func TestApprove_RefusesOwnApproval(t *testing.T) {
+	e := newRespondEnv(t)
+	s := e.planWith(t, fixtureInv, e.out)
+	token := filepath.Join(e.dir, "token.json")
+	code, _, stderr := runCLI(e.approveArgs(e.out, fixtureInv, e.alexApprover, firstNeedingApproval(t, s).RequestID, token))
+	if code != exitError || !strings.Contains(stderr, "same person") {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	if _, err := os.Lstat(token); err == nil {
+		t.Fatal("a token was written")
+	}
+}
+
+func TestApprove_RefusesChangedFiles(t *testing.T) {
+	e := newRespondEnv(t)
+	s := e.planWith(t, fixtureInv, e.out)
+	id := firstNeedingApproval(t, s).RequestID
+	token := filepath.Join(e.dir, "token.json")
+	t.Run("inventory", func(t *testing.T) {
+		code, _, stderr := runCLI(e.approveArgs(e.out, e.otInventory(t), e.samKey, id, token))
+		if code != exitError || !strings.Contains(stderr, "inventory_sha256") {
+			t.Fatalf("exit %d, stderr %s", code, stderr)
+		}
+	})
+	t.Run("people", func(t *testing.T) {
+		changed := filepath.Join(e.dir, "people2.csv")
+		if err := os.WriteFile(changed, append(readFile(t, e.people), '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		args := e.approveArgs(e.out, fixtureInv, e.samKey, id, token)
+		for i, a := range args {
+			if a == "-people" {
+				args[i+1] = changed
+			}
+		}
+		code, _, stderr := runCLI(args)
+		if code != exitError || !strings.Contains(stderr, "people_sha256") {
+			t.Fatalf("exit %d, stderr %s", code, stderr)
+		}
+	})
+	if _, err := os.Lstat(token); err == nil {
+		t.Fatal("a token was written")
+	}
+}
+
+func TestApprove_RefusesUnknownRequestAndLongWindow(t *testing.T) {
+	e := newRespondEnv(t)
+	s := e.planWith(t, fixtureInv, e.out)
+	token := filepath.Join(e.dir, "token.json")
+	args := e.approveArgs(e.out, fixtureInv, e.samKey, strings.Repeat("0", 32), token)
+	if code, _, _ := runCLI(args); code != exitError {
+		t.Fatalf("unknown request: exit %d", code)
+	}
+	args = e.approveArgs(e.out, fixtureInv, e.samKey, firstNeedingApproval(t, s).RequestID, token)
+	if code, _, _ := runCLI(append(args, "-for", "5h")); code != exitUsage {
+		t.Fatalf("5h window: exit %d", code)
+	}
+	if _, err := os.Lstat(token); err == nil {
+		t.Fatal("a token was written")
+	}
+}
+
+func TestRespond_SecondRunRefused(t *testing.T) {
+	e := newRespondEnv(t)
+	_, token := e.approvedIT(t)
+	if code, _, stderr := runCLI(e.respondArgs(e.out, token)); code != exitClean {
+		t.Fatalf("first run: exit %d, %s", code, stderr)
+	}
+	before := readFile(t, e.actionLog)
+	code, _, stderr := runCLI(e.respondArgs(e.out, token))
+	if code != exitError || !strings.Contains(stderr, "already has an intent") {
+		t.Fatalf("second run: exit %d, %s", code, stderr)
+	}
+	if !bytes.Equal(before, readFile(t, e.actionLog)) {
+		t.Fatal("the second run changed the log")
+	}
+}
+
+func TestApprove_UsageErrors(t *testing.T) {
+	e := newRespondEnv(t)
+	s := e.planWith(t, fixtureInv, e.out)
+	token := filepath.Join(e.dir, "token.json")
+	base := e.approveArgs(e.out, fixtureInv, e.samKey, firstNeedingApproval(t, s).RequestID, token)
+	for i := 1; i < len(base); i += 2 {
+		t.Run("no "+base[i], func(t *testing.T) {
+			args := append(append([]string{}, base[:i]...), base[i+2:]...)
+			if code, _, _ := runCLI(args); code != exitUsage {
+				t.Fatalf("exit %d, want %d", code, exitUsage)
+			}
+		})
+	}
+	for name, extra := range map[string][]string{
+		"extra argument": {"x"},
+		"zero window":    {"-for", "0s"},
+		"bad window":     {"-for", "soon"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if code, _, _ := runCLI(append(append([]string{}, base...), extra...)); code != exitUsage {
+				t.Fatalf("exit %d, want %d", code, exitUsage)
+			}
+		})
+	}
+	if _, err := os.Lstat(token); err == nil {
+		t.Fatal("a usage error wrote a token")
+	}
+}
+
+func TestRespond_UsageErrors(t *testing.T) {
+	e := newRespondEnv(t)
+	base := e.respondArgs(e.out, filepath.Join(e.dir, "token.json"))
+	for i := 1; i < len(base); i += 2 {
+		t.Run("no "+base[i], func(t *testing.T) {
+			args := append(append([]string{}, base[:i]...), base[i+2:]...)
+			if code, _, _ := runCLI(args); code != exitUsage {
+				t.Fatalf("exit %d, want %d", code, exitUsage)
+			}
+		})
+	}
+	if code, _, _ := runCLI(append(append([]string{}, base...), "x")); code != exitUsage {
+		t.Fatalf("extra argument: exit %d, want %d", code, exitUsage)
+	}
+}
+
+func (e respondEnv) showArgs(requestID string) []string {
+	return []string{"approve", "-show", "-plan", e.out, "-people", e.people,
+		"-inventory", fixtureInv, "-request", requestID}
+}
+
+func dirNames(t *testing.T, dir string) []string {
+	t.Helper()
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, ent := range ents {
+		names = append(names, ent.Name())
+	}
+	return names
+}
+
+// -show lets the approver read the item before any key is chosen.
+func TestApprove_ShowPrintsAndWritesNothing(t *testing.T) {
+	e := newRespondEnv(t)
+	s := e.planWith(t, fixtureInv, e.out)
+	item := firstNeedingApproval(t, s)
+	before := dirNames(t, e.dir)
+	code, stdout, stderr := runCLI(e.showArgs(item.RequestID))
+	if code != exitClean {
+		t.Fatalf("exit %d, %s", code, stderr)
+	}
+	for _, want := range []string{"People list SHA-256:", "Inventory SHA-256:", "Request: " + item.RequestID, "approval: required by the triage policy", "concern: ", "evidence observed:"} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("stdout lacks %q:\n%s", want, stdout)
+		}
+	}
+	if after := dirNames(t, e.dir); strings.Join(before, ",") != strings.Join(after, ",") {
+		t.Fatalf("-show wrote files: before %v, after %v", before, after)
+	}
+}
+
+func TestApprove_ShowRefusesSigningFlags(t *testing.T) {
+	e := newRespondEnv(t)
+	s := e.planWith(t, fixtureInv, e.out)
+	id := firstNeedingApproval(t, s).RequestID
+	for name, extra := range map[string][]string{
+		"key":    {"-key", e.samKey},
+		"out":    {"-out", filepath.Join(e.dir, "t.json")},
+		"ticket": {"-ticket", "CHG-1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if code, _, _ := runCLI(append(e.showArgs(id), extra...)); code != exitUsage {
+				t.Fatalf("exit %d, want %d", code, exitUsage)
+			}
+		})
+	}
+}
+
+func TestApprove_ShowStillRefuses(t *testing.T) {
+	e := newRespondEnv(t)
+	s := e.planWith(t, fixtureInv, e.out)
+	id := firstNeedingApproval(t, s).RequestID
+	args := e.showArgs(id)
+	for i, a := range args {
+		if a == "-inventory" {
+			args[i+1] = e.otInventory(t)
+		}
+	}
+	if code, _, stderr := runCLI(args); code != exitError || !strings.Contains(stderr, "inventory_sha256") {
+		t.Fatalf("exit %d, %s", code, stderr)
+	}
+}
+
+// A mismatch must show both values, so the approver can see which file is wrong.
+func TestApprove_MismatchPrintsBothHashes(t *testing.T) {
+	e := newRespondEnv(t)
+	s := e.planWith(t, fixtureInv, e.out)
+	id := firstNeedingApproval(t, s).RequestID
+	other := e.otInventory(t)
+	code, _, stderr := runCLI(e.approveArgs(e.out, other, e.samKey, id, filepath.Join(e.dir, "token.json")))
+	if code != exitError {
+		t.Fatalf("exit %d", code)
+	}
+	for _, want := range []string{s.Body.InventorySHA256, sha256Hex(readFile(t, other))} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr lacks %s:\n%s", want, stderr)
+		}
+	}
+}
+
+// A collection from a host that does not match its inventory row is
+// unverified. approve must refuse every item of such a plan and sign nothing.
+func TestApprove_RefusesUnverifiedHost(t *testing.T) {
+	e := newRespondEnv(t)
+	body := string(readFile(t, fixtureInv))
+	const goodID = "9e8d7c6b-5a49-4382-8170-6f5e4d3c2b1a"
+	if !strings.Contains(body, goodID) {
+		t.Fatal("the fixture inventory changed: the host_id is gone")
+	}
+	inv := filepath.Join(e.dir, "inventory-mismatch.csv")
+	if err := os.WriteFile(inv, []byte(strings.Replace(body, goodID, "11111111-2222-4333-8444-555555555555", 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := e.planWith(t, inv, e.out)
+	token := filepath.Join(e.dir, "token.json")
+	for _, it := range s.Body.Items {
+		if it.Verdict == "needs-approval" {
+			t.Fatalf("setup: the host should be unverified, item %s needs approval", it.RequestID)
+		}
+		code, _, stderr := runCLI(e.approveArgs(e.out, inv, e.samKey, it.RequestID, token))
+		if code != exitError {
+			t.Fatalf("item %s: exit %d, stderr %s", it.RequestID, code, stderr)
+		}
+	}
+	if len(s.Body.Items) == 0 {
+		t.Fatal("setup: the plan has no items")
+	}
+	if _, err := os.Lstat(token); err == nil {
+		t.Fatal("a token was written")
+	}
+}

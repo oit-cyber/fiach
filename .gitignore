@@ -1,0 +1,31 @@
+# Build output
+/bin/
+/fiach
+
+# Fuzz caches stay local; promote a crasher to testdata/fuzz by hand.
+/testdata/fuzz-cache/
+
+# Never commit client data, keys or runtime state.
+/data/
+/evidence-store/
+*.key
+*.pem
+actionlog*.jsonl
+!**/testdata/**/*.jsonl
+
+# Collections, memory images, triage output and collector binaries: client
+# data or third-party binaries, never source. Synthetic fixtures under
+# testdata/ stay allowed.
+# Character classes, because tools write these extensions in either case.
+*.[zZ][iI][pP]
+!**/testdata/**/*.zip
+*.[rR][aA][wW]
+*.[dD][mM][pP]
+*.[mM][eE][mM]
+*.[vV][mM][eE][mM]
+*.[aA][fF][fF]4
+*.[eE]01
+/fiach-out/
+velociraptor-v*
+
+.remember/
