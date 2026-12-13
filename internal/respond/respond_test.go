@@ -760,3 +760,28 @@ func TestExecute_RefusesForeignInit(t *testing.T) {
 		t.Fatalf("control: %v", err)
 	}
 }
+
+// A failed sink still wrote an intent and a result, so the head must reach
+// the caller: the change ticket needs it.
+func TestExecute_SinkFailureKeepsHead(t *testing.T) {
+	fx := newFixture(t)
+	fx.cfg.Sink = failing{}
+	out, err := Execute(context.Background(), fx.cfg)
+	if !errors.Is(err, ErrSinkFailed) {
+		t.Fatalf("err = %v, want ErrSinkFailed", err)
+	}
+	es := readLog(t, fx.cfg.LogPath)
+	last := es[len(es)-1]
+	if want := (actionlog.Head{Seq: last.Seq, Hash: last.Hash}); out.Head != want {
+		t.Fatalf("Head = %+v, want %+v", out.Head, want)
+	}
+	// Positive control: a working sink gives the same kind of head.
+	ok := newFixture(t)
+	good, err := Execute(context.Background(), ok.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if good.Head.Seq != last.Seq {
+		t.Fatalf("control Head.Seq = %d, want %d", good.Head.Seq, last.Seq)
+	}
+}

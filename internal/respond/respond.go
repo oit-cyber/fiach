@@ -60,7 +60,8 @@ type Outcome struct {
 	Sent  bool
 	Lines []string
 	// Head is set by Execute, not by a sink: the log head after the last
-	// entry that Execute wrote.
+	// entry that Execute wrote. It is set on a failed run too, if Execute
+	// wrote any entry.
 	Head actionlog.Head
 }
 
@@ -197,7 +198,8 @@ func deliver(ctx context.Context, cfg Config, l *actionlog.Log, tok approval.Tok
 		RequestID: item.RequestID, PlanHash: signed.Hash, TokenSHA256: tok.SHA256,
 		ApproverKeyID: tok.ApproverKeyID, ChangeTicket: tok.ChangeTicket, DryRun: dry,
 	}
-	if _, err := l.Append(actionlog.KindIntent, cfg.Now, intent); err != nil {
+	intentHead, err := l.Append(actionlog.KindIntent, cfg.Now, intent)
+	if err != nil {
 		return Outcome{}, fmt.Errorf("respond: write intent: %w", err)
 	}
 	out, sinkErr := cfg.Sink.Send(ctx, Action{RequestID: item.RequestID, Item: item})
@@ -207,15 +209,20 @@ func deliver(ctx context.Context, cfg Config, l *actionlog.Log, tok approval.Tok
 		out = Outcome{}
 	}
 	head, appendErr := l.Append(actionlog.KindResult, cfg.Now, res)
+	// The log changed even when the run failed, and the change ticket needs
+	// the head. It is the last entry that was written.
+	out.Head = intentHead
+	if appendErr == nil {
+		out.Head = head
+	}
 	switch {
 	case sinkErr != nil && appendErr != nil:
-		return Outcome{}, errors.Join(ErrSinkFailed, fmt.Errorf("respond: write result: %w", appendErr))
+		return out, errors.Join(ErrSinkFailed, fmt.Errorf("respond: write result: %w", appendErr))
 	case sinkErr != nil:
-		return Outcome{}, ErrSinkFailed
+		return out, ErrSinkFailed
 	case appendErr != nil:
 		return out, fmt.Errorf("respond: write result: %w", appendErr)
 	}
-	out.Head = head
 	return out, nil
 }
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -12,6 +13,10 @@ import (
 	"github.com/oit-cyber/fiach/internal/plan"
 	"github.com/oit-cyber/fiach/internal/respond"
 )
+
+// respondSink is the sink of respond. It is a variable so that a test can
+// stand in a failing sink. The shipped build always uses the dry-run sink.
+var respondSink respond.Sink = respond.DryRunSink{}
 
 type respondFlags struct {
 	plan, approval, people, customer, inventory, actionLog, logKey string
@@ -77,9 +82,14 @@ func runRespond(args []string, stdout, stderr io.Writer, now func() time.Time) (
 	out, err := respond.Execute(context.Background(), respond.Config{
 		Plan: rawPlan, Token: rawToken, People: chain.People, Inventory: inv, InventorySHA256: sha256Hex(invBytes),
 		CustomerID: chain.Customer.CustomerID, CustomerSHA256: chain.RecordSHA256,
-		LogPath: f.actionLog, LogKey: logKey, Sink: respond.DryRunSink{}, Now: now().UTC(),
+		LogPath: f.actionLog, LogKey: logKey, Sink: respondSink, Now: now().UTC(),
 	})
 	if err != nil {
+		// A failed run may have changed the log. Print the head first, so the
+		// operator can record it.
+		if out.Head.Seq != 0 {
+			err = errors.Join(err, printHead(stdout, out.Head))
+		}
 		return exitError, err
 	}
 	for _, line := range out.Lines {

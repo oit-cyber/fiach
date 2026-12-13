@@ -505,9 +505,14 @@ func TestPublishPlan_NeverReplacesExistingOut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
+	head, err := publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
 	if err == nil || !strings.Contains(err.Error(), "proposals are logged but the plan is not published") {
 		t.Fatalf("err = %v", err)
+	}
+	// The proposals are in the log, so the head must come back with the error.
+	_, verifyOut, _ := mustRun(t, e.verifyArgs()...)
+	if got := fmt.Sprintf("%d:%s", head.Seq, head.Hash); got != headOf(t, verifyOut) {
+		t.Fatalf("head %q, verify head %q", got, headOf(t, verifyOut))
 	}
 	if string(readFile(t, e.out)) != "kept" {
 		t.Fatal("the plan was replaced")

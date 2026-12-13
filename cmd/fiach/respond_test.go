@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -12,6 +14,7 @@ import (
 	"github.com/oit-cyber/fiach/internal/actionlog"
 	"github.com/oit-cyber/fiach/internal/approval"
 	"github.com/oit-cyber/fiach/internal/plan"
+	"github.com/oit-cyber/fiach/internal/respond"
 	"github.com/oit-cyber/fiach/internal/sshsig/sshsigtest"
 	"github.com/oit-cyber/fiach/internal/trust"
 )
@@ -538,4 +541,35 @@ func TestApprove_RefusesUnsignedPeople(t *testing.T) {
 	e2 := newRespondEnv(t)
 	s2 := e2.planWith(t, fixtureInv, e2.out)
 	mustRun(t, e2.approveArgs(e2.out, fixtureInv, e2.samKey, firstNeedingApproval(t, s2).RequestID, filepath.Join(e2.dir, "token.json"))...)
+}
+
+// failingSink fails every send.
+type failingSink struct{}
+
+func (failingSink) Send(context.Context, respond.Action) (respond.Outcome, error) {
+	return respond.Outcome{}, errors.New("sink down")
+}
+
+func TestRespond_SinkFailurePrintsHead(t *testing.T) {
+	e := newRespondEnv(t)
+	_, token := e.approvedIT(t)
+	old := respondSink
+	respondSink = failingSink{}
+	t.Cleanup(func() { respondSink = old })
+	code, stdout, stderr := runCLI(e.respondArgs(e.out, token))
+	if code != exitError || !strings.Contains(stderr, "the sink failed") {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	_, verifyOut, _ := mustRun(t, e.verifyArgs()...)
+	if headOf(t, stdout) != headOf(t, verifyOut) {
+		t.Fatalf("respond head %q, verify head %q", headOf(t, stdout), headOf(t, verifyOut))
+	}
+	// Positive control: the dry-run sink exits 0 and prints a head too.
+	respondSink = respond.DryRunSink{}
+	e2 := newRespondEnv(t)
+	_, token2 := e2.approvedIT(t)
+	code, stdout, stderr = runCLI(e2.respondArgs(e2.out, token2))
+	if code != exitClean || !headLine.MatchString(stdout) {
+		t.Fatalf("control: exit %d, stdout %q, stderr %s", code, stdout, stderr)
+	}
 }

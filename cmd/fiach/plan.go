@@ -157,6 +157,11 @@ func runPlan(args []string, stdout, stderr io.Writer, now func() time.Time) (int
 	}
 	head, err := publishPlan(f.out, raw, f.actionLog, logKey, chain, signed, at)
 	if err != nil {
+		// Proposals may be in the log even when the run failed. Print the
+		// head first, so the operator can record it.
+		if head.Seq != 0 {
+			err = errors.Join(err, printHead(stdout, head))
+		}
 		return exitError, err
 	}
 
@@ -186,7 +191,8 @@ func runPlan(args []string, stdout, stderr io.Writer, now func() time.Time) (int
 // then links the file to out (a link never replaces). A plan file therefore exists only when the
 // log names it. On a log failure the tmp file is removed and the error says
 // how many proposals reached the log. It returns the log head after the last
-// proposal. It never writes an init entry: the log must exist and start with
+// proposal. On an error after the proposals are logged, it returns that head
+// too. It never writes an init entry: the log must exist and start with
 // the init entry for the customer.
 func publishPlan(out string, raw []byte, logPath string, key ed25519.PrivateKey, chain trust.Chain, s plan.Signed, at time.Time) (_ actionlog.Head, err error) {
 	// Before any write, so a refused lock leaves no tmp file. The lock stops
@@ -224,14 +230,14 @@ func publishPlan(out string, raw []byte, logPath string, key ed25519.PrivateKey,
 	// Link fails when out exists, so a plan is never replaced. Rename would
 	// replace it without notice.
 	if err := os.Link(tmp, out); err != nil {
-		return actionlog.Head{}, errors.Join(fmt.Errorf("proposals are logged but the plan is not published: %q was not written (%w); the request IDs in the log have no plan file; the tmp file is removed", out, err), os.Remove(tmp))
+		return head, errors.Join(fmt.Errorf("proposals are logged but the plan is not published: %q was not written (%w); the request IDs in the log have no plan file; the tmp file is removed", out, err), os.Remove(tmp))
 	}
 	if err := os.Remove(tmp); err != nil {
-		return actionlog.Head{}, fmt.Errorf("plan is published at %q but removing the tmp file failed: %w", out, err)
+		return head, fmt.Errorf("plan is published at %q but removing the tmp file failed: %w", out, err)
 	}
 	d, err := os.Open(filepath.Dir(out)) //nolint:gosec // G304: the directory of the operator's -out.
 	if err != nil {
-		return actionlog.Head{}, fmt.Errorf("sync plan directory: %w", err)
+		return head, fmt.Errorf("sync plan directory: %w", err)
 	}
 	return head, errors.Join(d.Sync(), d.Close())
 }
