@@ -4,6 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/oit-cyber/fiach/internal/asset"
 	"github.com/oit-cyber/fiach/internal/cve"
@@ -124,8 +127,8 @@ func (in LoadInput) check() error {
 	}
 	seen := map[string]int{}
 	for i, c := range in.Collections {
-		if !evidence.IsSHA256Hex(c.ZipSHA256) {
-			return fmt.Errorf("graph: collection %d: the zip hash is not a lowercase hex SHA-256", i)
+		if err := CheckCollectionRef(c); err != nil {
+			return fmt.Errorf("graph: collection %d: %w", i, err)
 		}
 		// One zip is one Collection: a second entry would add its rows to the
 		// same part again.
@@ -133,9 +136,6 @@ func (in LoadInput) check() error {
 			return fmt.Errorf("graph: collection %d: the same zip as collection %d", i, first)
 		}
 		seen[c.ZipSHA256] = i
-		if c.AssetID == "" {
-			return fmt.Errorf("graph: collection %d: no asset ID", i)
-		}
 	}
 	return nil
 }
@@ -148,4 +148,26 @@ func sortedNodeIDs[V any](m map[nodeID]V) []nodeID {
 	}
 	slices.SortFunc(ids, nodeID.compare)
 	return ids
+}
+
+// CheckCollectionRef refuses a ref that the store must not take. The asset ID
+// comes from an operator file and becomes claimed_id, so it must be valid
+// UTF-8 with no control byte and no more than asset.MaxIDLen bytes: a bad ID
+// would otherwise make every later report fail. An error names the rule only,
+// never the bytes of the ID.
+func CheckCollectionRef(c CollectionRef) error {
+	if !evidence.IsSHA256Hex(c.ZipSHA256) {
+		return errors.New("the zip hash is not a lowercase hex SHA-256")
+	}
+	switch id := c.AssetID; {
+	case id == "":
+		return errors.New("no asset ID")
+	case len(id) > asset.MaxIDLen:
+		return fmt.Errorf("the asset ID is longer than %d bytes", asset.MaxIDLen)
+	case !utf8.ValidString(id):
+		return errors.New("the asset ID is not valid UTF-8")
+	case strings.ContainsFunc(id, unicode.IsControl):
+		return errors.New("the asset ID holds a control character")
+	}
+	return nil
 }

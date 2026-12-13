@@ -2033,3 +2033,42 @@ func TestView_VisibleIncoming(t *testing.T) {
 		t.Errorf("a type that the host has no incoming edge of gave %d edges (err %v)", len(only), err)
 	}
 }
+
+// A collection ref with a hostile asset ID is refused before any write. The
+// ID would otherwise reach the store as claimed_id and break every report.
+func TestLoad_RefusesAHostileAssetID(t *testing.T) {
+	cases := map[string]string{
+		"invalid UTF-8": "WS-\xffENG-1",
+		"NUL":           "WS\x00-1",
+		"C0 control":    "WS\n1",
+		"DEL":           "WS\x7f1",
+		"C1 control":    "WS\u008512",
+		"too long":      strings.Repeat("A", asset.MaxIDLen+1),
+		"empty":         "",
+	}
+	for name, id := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := newLoadEnv(t)
+			// The zip is stored, so only the asset ID can make the load fail.
+			good := e.ref(buildZip(t, wsEng1, baseRows(t)), "WS-ENG-1").ZipSHA256
+			_, err := e.s.Load(e.input(CollectionRef{ZipSHA256: good, AssetID: id}))
+			if err == nil {
+				t.Fatal("the asset ID was accepted")
+			}
+			if strings.Contains(err.Error(), id) && id != "" {
+				t.Errorf("the error carries the input bytes: %q", err)
+			}
+			if n, ed := e.totals(); n != 0 || ed != 0 {
+				t.Errorf("a refused load wrote %d nodes and %d edges", n, ed)
+			}
+		})
+	}
+	// Positive control: a valid ID at the length limit passes the check, and a
+	// stored zip with a valid ID loads.
+	good := strings.Repeat("a", 64)
+	if err := CheckCollectionRef(CollectionRef{ZipSHA256: good, AssetID: strings.Repeat("A", asset.MaxIDLen)}); err != nil {
+		t.Errorf("a valid ref was refused: %v", err)
+	}
+	e := newLoadEnv(t)
+	e.load(e.ref(buildZip(t, wsEng1, baseRows(t)), "WS-ENG-1"))
+}

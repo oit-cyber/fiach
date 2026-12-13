@@ -282,22 +282,35 @@ func readCollections(path string) ([]graph.CollectionRef, error) {
 		return nil, errors.New("collections file: the header is not zip_sha256,asset_id")
 	}
 	var refs []graph.CollectionRef
+	seen := map[string]int{} // zip hash to the line of its first row
 	for {
 		rec, err := cr.Read()
 		if errors.Is(err, io.EOF) {
 			break
 		}
-		line, _ := cr.FieldPos(0)
 		if err != nil {
+			// FieldPos panics when Read returned no record, so the line of a
+			// broken row comes from the parse error.
+			line := 0
+			var pe *csv.ParseError
+			if errors.As(err, &pe) {
+				line = pe.StartLine
+			}
 			return nil, fmt.Errorf("collections file: line %d is not a row of two fields", line)
 		}
+		line, _ := cr.FieldPos(0)
 		if len(refs) == maxCollectionRows {
 			return nil, fmt.Errorf("collections file: more than %d rows", maxCollectionRows)
 		}
-		if !evidence.IsSHA256Hex(rec[0]) || rec[1] == "" {
-			return nil, fmt.Errorf("collections file: line %d needs a lowercase hex SHA-256 and an asset ID", line)
+		ref := graph.CollectionRef{ZipSHA256: rec[0], AssetID: rec[1]}
+		if err := graph.CheckCollectionRef(ref); err != nil {
+			return nil, fmt.Errorf("collections file: line %d: %w", line, err)
 		}
-		refs = append(refs, graph.CollectionRef{ZipSHA256: rec[0], AssetID: rec[1]})
+		if first, dup := seen[ref.ZipSHA256]; dup {
+			return nil, fmt.Errorf("collections file: line %d repeats the zip of line %d", line, first)
+		}
+		seen[ref.ZipSHA256] = line
+		refs = append(refs, ref)
 	}
 	if len(refs) == 0 {
 		return nil, errors.New("collections file: no rows")

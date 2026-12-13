@@ -31,7 +31,9 @@ import (
 const (
 	MaxInventoryBytes = 16 << 20
 	MaxRows           = 200_000
-	maxFQDNLen        = 253
+	// MaxIDLen bounds an asset ID.
+	MaxIDLen   = 64
+	maxFQDNLen = 253
 	// maxTextLen bounds the zone, vendor, product and firmware cells.
 	maxTextLen = 256
 	// maxIPsPerRow bounds the addresses in one ips cell.

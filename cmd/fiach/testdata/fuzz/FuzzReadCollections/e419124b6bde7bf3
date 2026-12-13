@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("zip_sha256,asset_id\n\"")

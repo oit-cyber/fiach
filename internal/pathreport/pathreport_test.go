@@ -364,7 +364,7 @@ func FuzzEscape(f *testing.F) {
 			t.Fatalf("span %q unquotes to %q, %v", span, back, err)
 		}
 		if !utf8.ValidString(s) {
-			return // json refuses invalid UTF-8, and the parsers do too
+			return // JSON refuses invalid UTF-8 (errEncode), so the importers must keep such a name out of the store: see graph.CheckCollectionRef
 		}
 		r := reachResult()
 		r.Hosts[keyWS] = graph.HostRef{AssetID: s, Class: "IT", Zones: []string{s}, Verified: true}
