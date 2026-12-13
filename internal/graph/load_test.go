@@ -1869,3 +1869,55 @@ func TestView_PartsHoldCompleteCollectionsOnly(t *testing.T) {
 		}
 	}
 }
+
+// LOGGED_ON goes from an Account to a Host, so a walk from the Host reaches
+// its Accounts through incoming edges. The walk follows the same visibility
+// rule as the outgoing one.
+func TestView_VisibleIncoming(t *testing.T) {
+	e := newLoadEnv(t)
+	e.load(e.ref(buildZip(t, wsEng1, baseRows(t)), "WS-ENG-1"))
+	rows := baseRows(t)
+	rows[artifactLogons] = `{"Account":"mallory","Domain":"CORP","SID":"S-1-5-21-1-2-3-1666","LogonType":2,"SourceIP":"","Time":"2026-12-12T10:00:00Z","EventID":4624}` + "\n"
+	injected := errors.New("injected")
+	e.s.afterData = func() error { return injected }
+	if _, err := e.s.Load(e.input(e.ref(buildZip(t, wsEng1, rows), "WS-ENG-1"))); !errors.Is(err, injected) {
+		t.Fatalf("Load error = %v", err)
+	}
+	ws := e.node(LabelHost, "WS-ENG-1")
+	v := e.view()
+	in, err := v.VisibleIncoming(ws.ID, EdgeLoggedOn, EdgeRemoteLogon)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, ed := range in {
+		from, _ := e.endpoints(ed)
+		names = append(names, from.Properties["name"].String())
+	}
+	slices.Sort(names)
+	// The LOGGED_ON edge of alice and the REMOTE_LOGON edge of the PLC Host
+	// (which has no name). The open collection adds mallory.
+	if len(in) != 2 || !slices.Contains(names, "alice") {
+		t.Errorf("incoming edges from %q, want alice and the PLC host only", names)
+	}
+	for _, ed := range in {
+		if from, _ := e.endpoints(ed); str(from.Properties, "name") == "mallory" {
+			t.Errorf("the walk reached the Account of an open collection")
+		}
+		if ed.ToNodeID != ws.ID {
+			t.Errorf("an incoming edge ends at node %d, want the host %d", ed.ToNodeID, ws.ID)
+		}
+	}
+	// Positive controls: the raw store holds the open edge, and the type
+	// filter keeps the other types out.
+	raw, err := e.s.gs.GetIncomingEdgesForTenant(ws.ID, e.s.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) <= len(in) {
+		t.Errorf("control: the raw store holds %d incoming edges, the view %d", len(raw), len(in))
+	}
+	if only, err := v.VisibleIncoming(ws.ID, EdgeFlowsTo); err != nil || len(only) != 0 {
+		t.Errorf("a type that the host has no incoming edge of gave %d edges (err %v)", len(only), err)
+	}
+}
