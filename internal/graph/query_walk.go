@@ -90,6 +90,8 @@ type walker struct {
 	// that a walk reached. Its coverage goes with the result.
 	touched map[uint64]bool
 	limits  Limits
+	// accounts maps an Account key to "domain\name", read once on first use.
+	accounts map[string]string
 }
 
 func newWalker(v *View) *walker {
@@ -262,7 +264,10 @@ func decodeRefs(e *storage.Edge) ([]evidence.Ref, error) {
 
 // edgeDetail is the sorted services of a FLOWS_TO edge, or the sorted account
 // keys of a REMOTE_LOGON edge with the logon types.
-func edgeDetail(e *storage.Edge) ([]string, error) {
+// edgeDetail returns the services of a FLOWS_TO edge, or one line for each
+// account of a REMOTE_LOGON edge: "domain\name type N". The account text is
+// byte-exact from input. A display escapes it.
+func (w *walker) edgeDetail(e *storage.Edge) ([]string, error) {
 	bad := errors.New("graph: an edge view has a bad detail property")
 	switch e.Type {
 	case EdgeFlowsTo:
@@ -291,7 +296,11 @@ func edgeDetail(e *storage.Edge) ([]string, error) {
 			for j, t := range st.Types {
 				types[j] = strconv.Itoa(t)
 			}
-			out[i] = st.Account + " type " + strings.Join(types, ",")
+			account, err := w.accountText(st.Account)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = account + " type " + strings.Join(types, ",")
 		}
 		slices.Sort(out)
 		return out, nil
@@ -300,7 +309,7 @@ func edgeDetail(e *storage.Edge) ([]string, error) {
 }
 
 func (w *walker) hopEdgeOf(e *storage.Edge) (hopEdge, error) {
-	detail, err := edgeDetail(e)
+	detail, err := w.edgeDetail(e)
 	if err != nil {
 		return hopEdge{}, err
 	}
@@ -490,4 +499,24 @@ func (w *walker) coverage() ([]HostCoverage, error) {
 		out[i] = hc
 	}
 	return out, nil
+}
+
+// accountText names an Account by its key as "domain\name", the form a
+// Windows logon uses.
+func (w *walker) accountText(key string) (string, error) {
+	if w.accounts == nil {
+		nodes, err := w.s.gs.GetNodesByLabelForTenant(w.s.tenant, LabelAccount)
+		if err != nil {
+			return "", errors.New("graph: read Account nodes")
+		}
+		w.accounts = make(map[string]string, len(nodes))
+		for _, n := range nodes {
+			w.accounts[propString(n.Properties, keyProperty)] = propString(n.Properties, "domain") + `\` + propString(n.Properties, "name")
+		}
+	}
+	text, ok := w.accounts[key]
+	if !ok {
+		return "", errors.New("graph: a logon edge names an account with no Account node")
+	}
+	return text, nil
 }

@@ -174,8 +174,28 @@ func TestReachOT_RemoteLogonIsAHop(t *testing.T) {
 	if !ok || len(p.Hops) != 1 || p.Hops[0].Edge != EdgeRemoteLogon {
 		t.Fatalf("path = %+v (found %v), want one REMOTE_LOGON hop", p, ok)
 	}
-	if want := []string{accountKey("alice", sidAlice) + " type 10"}; !slices.Equal(p.Hops[0].Detail, want) {
+	// The detail names the account by domain and name, not by key hash.
+	if want := []string{`CORP\alice type 10`}; !slices.Equal(p.Hops[0].Detail, want) {
 		t.Errorf("Detail = %v, want %v", p.Hops[0].Detail, want)
+	}
+	if strings.Contains(strings.Join(p.Hops[0].Detail, " "), accountKey("alice", sidAlice)) {
+		t.Error("Detail holds the account key hash")
+	}
+}
+
+// A hostile account name stays byte-exact in the detail. The report escapes
+// it.
+func TestReachOT_RemoteLogonDetailKeepsTheNameBytes(t *testing.T) {
+	s := newSite(t, invWS, invP1)
+	name := "adm" + "\u202e" + "nil"
+	s.collect("PLC-1", plc1, map[string]string{artifactLogons: logon(name, sidAlice, 10, "192.0.2.10")})
+	s.load()
+	p, ok := findPath(s.reach(DefaultLimits).Paths, hk("WS-ENG-1"), hk("PLC-1"))
+	if !ok || len(p.Hops) != 1 {
+		t.Fatalf("path = %+v (found %v), want one hop", p, ok)
+	}
+	if want := []string{"CORP\\adm\u202enil type 10"}; !slices.Equal(p.Hops[0].Detail, want) {
+		t.Errorf("Detail = %q, want %q", p.Hops[0].Detail, want)
 	}
 }
 

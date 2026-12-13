@@ -690,7 +690,7 @@ func (w *walker) undeclared(e *storage.Edge, declared map[[2]string]map[string]b
 		return nil, err
 	}
 	w.touched[from.id], w.touched[to.id] = true, true
-	services, err := edgeDetail(e)
+	services, err := w.edgeDetail(e)
 	if err != nil {
 		return nil, err
 	}
