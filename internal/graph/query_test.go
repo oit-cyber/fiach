@@ -1048,3 +1048,42 @@ func TestVulnerableSteppingStones_NamesTheSoftware(t *testing.T) {
 		t.Errorf("software = %+v, want %+v", got, want)
 	}
 }
+
+// The OT crossing comes first even when the key order would put an IT-only
+// crossing first. The test takes the host with the smaller key as the source
+// of the IT-only crossing, so that only the OT-first comparator can put the
+// OT crossing at Flows[0].
+func TestUndeclaredConduits_OTCrossingSortsFirstAgainstKeyOrder(t *testing.T) {
+	type side struct {
+		id, ip string
+		zip    zipHost
+	}
+	ws, jump := side{"WS-ENG-1", "192.0.2.10", wsEng1}, side{"JUMP-1", "203.0.113.5", jump1}
+	small, large := ws, jump
+	if hk(jump.id) < hk(ws.id) {
+		small, large = jump, ws
+	}
+	if hk(small.id) >= hk(large.id) {
+		t.Fatal("control: the two host keys do not differ")
+	}
+	s := newSite(t, invWS, invJump, invP1)
+	// small to large crosses it-lan and dmz: no OT zone. large to PLC-1
+	// crosses into ot-cell.
+	s.collect(small.id, small.zip, map[string]string{artifactConnections: conn(small.ip, large.ip, 443)})
+	s.collect(large.id, large.zip, map[string]string{artifactConnections: conn(large.ip, "198.51.100.20", 502)})
+	s.load()
+	res, err := s.s.UndeclaredConduits(DefaultLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Flows) != 2 {
+		t.Fatalf("flows = %+v, want 2", res.Flows)
+	}
+	if got := res.Flows[0]; got.From != hk(large.id) || got.ToZone != "ot-cell" {
+		t.Errorf("Flows[0] = %+v, want the OT crossing from %s", got, large.id)
+	}
+	// Control: the key order alone would put the IT-only crossing first.
+	if flowOrder(res.Flows[1], res.Flows[0]) >= 0 {
+		t.Errorf("control: key order does not put %+v before %+v", res.Flows[1], res.Flows[0])
+	}
+}
