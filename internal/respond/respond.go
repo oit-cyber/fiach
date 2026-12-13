@@ -97,6 +97,9 @@ type Outcome struct {
 	Head actionlog.Head
 	// Delivery is set by Execute, not by a sink, and on a sink error too.
 	Delivery Delivery
+	// RequestID is the request ID of the plan item that Execute checked. It
+	// is set by Execute, not by a sink, on success only.
+	RequestID string
 }
 
 // Sink delivers one approved action.
@@ -250,6 +253,7 @@ func deliver(ctx context.Context, cfg Config, l *actionlog.Log, tok approval.Tok
 		out = Outcome{}
 	}
 	out.Delivery = res.Delivery
+	out.RequestID = item.RequestID
 	head, appendErr := l.Append(actionlog.KindResult, cfg.Now(), res)
 	// The log changed even when the run failed, and the change ticket needs
 	// the head. It is the last entry that was written.

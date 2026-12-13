@@ -95,6 +95,11 @@ func runRespond(args []string, stdout, stderr io.Writer, now func() time.Time) (
 		}
 		return exitError, err
 	}
+	// The same three lines that approve prints, so that the operator sees
+	// the checked hashes before anything is shown for the sink.
+	if err := printf(stdout, "People list SHA-256: %s\nInventory SHA-256: %s\nRequest: %s\n", chain.People.SHA256(), inv.SHA256(), out.RequestID); err != nil {
+		return exitError, err
+	}
 	for _, line := range out.Lines {
 		if err := printf(stdout, "%s\n", line); err != nil {
 			return exitError, err

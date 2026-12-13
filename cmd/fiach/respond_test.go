@@ -580,3 +580,26 @@ func TestRespond_SinkFailurePrintsHead(t *testing.T) {
 		t.Errorf("control: dry run printed the unknown-delivery warning")
 	}
 }
+
+// TestRespond_PrintsCheckedHashes checks that respond prints the same three
+// lines that approve prints, before the first sink line.
+func TestRespond_PrintsCheckedHashes(t *testing.T) {
+	e := newRespondEnv(t)
+	s, token := e.approvedIT(t)
+	item := firstNeedingApproval(t, s)
+
+	code, stdout, stderr := runCLI(e.respondArgs(e.out, token))
+	if code != exitClean {
+		t.Fatalf("respond: exit %d, %s", code, stderr)
+	}
+	header := "People list SHA-256: " + s.Body.PeopleSHA256 + "\n" +
+		"Inventory SHA-256: " + s.Body.InventorySHA256 + "\n" +
+		"Request: " + item.RequestID + "\n"
+	if !strings.HasPrefix(stdout, header) {
+		t.Fatalf("respond output does not start with the checked hashes:\nwant prefix %q\ngot %q", header, stdout)
+	}
+	first := plan.Render(item)[0]
+	if i := strings.Index(stdout, first); i < len(header) {
+		t.Fatalf("sink line %q at offset %d comes before the checked hashes", first, i)
+	}
+}
