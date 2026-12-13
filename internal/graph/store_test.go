@@ -18,6 +18,10 @@ import (
 
 const marker = "fiach-marker-7d1f"
 
+// secretStrings are the strings that must never reach disk in clear: a value,
+// a label, two property names and the tenant ID.
+var secretStrings = []string{marker, LabelHost, "name", "key", "cust-a"}
+
 func testKey(b byte) [32]byte {
 	var k [32]byte
 	for i := range k {
@@ -150,6 +154,21 @@ func TestOpen_TenantIsCustomerID(t *testing.T) {
 	}
 }
 
+func TestOpen_SameKeyUnderTwoTenantsMakesTwoNodes(t *testing.T) {
+	s := mustOpen(t, filepath.Join(t.TempDir(), "s"), testKey(1), "cust-a")
+	defer mustClose(t, s)
+	for _, tenant := range []string{"cust-a", "cust-b"} {
+		_, created, err := s.gs.UpsertNodeForTenant(tenant, []string{LabelHost},
+			map[string]storage.Value{"key": storage.StringValue(Key(LabelHost, "h1"))}, LabelHost, "key")
+		if err != nil || !created {
+			t.Fatalf("upsert under %s: created=%v err=%v", tenant, created, err)
+		}
+	}
+	if hostCount(t, s, "cust-a") != 1 || hostCount(t, s, "cust-b") != 1 {
+		t.Fatal("want one node for each tenant")
+	}
+}
+
 func TestOpen_TwoCyclesInOneProcess(t *testing.T) {
 	for i := range 2 {
 		s := mustOpen(t, filepath.Join(t.TempDir(), "s"), testKey(1), "cust-a")
@@ -223,7 +242,10 @@ func needleForms(needle string) [][]byte {
 	for pad := range 3 {
 		enc := base64.StdEncoding.EncodeToString([]byte(strings.Repeat("x", pad) + needle))
 		// Drop the characters that the neighbouring bytes change.
-		forms = append(forms, []byte(enc[4:len(enc)-4]))
+		// A short needle has no stable middle, and an empty form would match every file.
+		if len(enc) > 8 {
+			forms = append(forms, []byte(enc[4:len(enc)-4]))
+		}
 	}
 	return forms
 }
@@ -277,9 +299,13 @@ func TestStore_NoPlaintextOnDisk(t *testing.T) {
 		t.Fatalf("parent after close = %v, want only the store", got)
 	}
 
-	hits, all := filesContaining(t, parent, marker)
-	if len(hits) > 0 {
-		t.Fatalf("plaintext marker found in %v", hits)
+	var all []string
+	for _, str := range secretStrings {
+		var hits []string
+		hits, all = filesContaining(t, parent, str)
+		if len(hits) > 0 {
+			t.Errorf("plaintext %q found in %v", str, hits)
+		}
 	}
 	// Positive control inside this test: the walk must see real data files.
 	var sawWAL, sawSnapshot bool
@@ -307,9 +333,10 @@ func TestStore_PlaintextVisibleWithoutEncryption(t *testing.T) {
 	if err := gs.Close(); err != nil {
 		t.Fatal(err)
 	}
-	hits, _ := filesContaining(t, dir, marker)
-	if len(hits) == 0 {
-		t.Fatal("control failed: marker not visible in an unencrypted store")
+	for _, str := range secretStrings {
+		if hits, _ := filesContaining(t, dir, str); len(hits) == 0 {
+			t.Errorf("control failed: %q not visible in an unencrypted store", str)
+		}
 	}
 }
 

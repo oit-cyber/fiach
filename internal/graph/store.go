@@ -47,19 +47,6 @@ func Open(dir string, key [32]byte, tenant string) (*Store, error) {
 	return &Store{gs: gs, tenant: tenant, unlock: unlock}, nil
 }
 
-// OpenEphemeral opens an unencrypted scratch store that writes no WAL and no
-// snapshot. It is for tests.
-func OpenEphemeral(dir string, tenant string) (*Store, error) {
-	if tenant == "" {
-		return nil, errors.New("graph: tenant (customer ID) is empty")
-	}
-	gs, err := openStorage(storage.StorageConfig{DataDir: dir, Ephemeral: true})
-	if err != nil {
-		return nil, err
-	}
-	return &Store{gs: gs, tenant: tenant}, nil
-}
-
 func openStorage(cfg storage.StorageConfig) (*storage.GraphStorage, error) {
 	gs, err := storage.NewGraphStorageWithConfig(cfg)
 	if err != nil {
