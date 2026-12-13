@@ -92,7 +92,8 @@ Builder's calls, recorded here so that the user can check them:
 - The hard-link probe runs on each folder that Fiach publishes into with a
   hard link: the evidence store (`assess`, `plan`) and the folder of the
   `plan -out` file. No `-case` flag.
-- The release public key is `packaging/release.pub`, read with `go:embed`.
+- The release public key is `internal/release/release.pub`, read with
+  `go:embed` (`go:embed` cannot read a file outside its own package).
   Tests replace it through an unexported seam with a key made in the test.
 - Reproducible means: the same bytes on any machine with the pinned
   toolchain (`toolchain go1.27.5` in `go.mod`). The version comes only from
@@ -200,7 +201,7 @@ and the inventory. These three files go into the case folder.
 
 ## Commands
 
-- `fiach keygen -custodian -out K -customer ID` writes a custodian seed and
+- `fiach keygen -custodian -out K` writes a custodian seed and
   prints the custodian public key and key ID for the record.
 - `fiach customer make -id ID -name NAME -custodian-key HEX -out R` writes
   the unsigned record. The release holder signs it with
