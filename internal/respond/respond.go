@@ -1,0 +1,246 @@
+// Package respond runs one approved plan item. Execute checks the signed
+// plan and a second person's token, writes the intent to the signed action
+// log, calls a sink, and writes the result.
+//
+// This package has no network code. The only sink is DryRunSink, which sends
+// nothing to any host.
+package respond
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"time"
+
+	"github.com/oit-cyber/fiach/internal/actionlog"
+	"github.com/oit-cyber/fiach/internal/approval"
+	"github.com/oit-cyber/fiach/internal/asset"
+	"github.com/oit-cyber/fiach/internal/envelope"
+	"github.com/oit-cyber/fiach/internal/plan"
+)
+
+// Errors that Execute returns. Messages name a rule and never carry input bytes.
+var (
+	// ErrNoProposal means the action log holds no proposal for the request ID.
+	ErrNoProposal = errors.New("respond: the action log has no proposal for this request")
+	// ErrAlreadyUsed means the action log already holds an intent for the request ID.
+	ErrAlreadyUsed = errors.New("respond: the request already has an intent in the action log")
+	// ErrHashMismatch means a file given to Execute differs from the plan.
+	// The message names people_sha256 or inventory_sha256.
+	ErrHashMismatch = errors.New("respond: file does not match the plan")
+	// ErrSinkFailed means the sink returned an error. The result entry records it.
+	ErrSinkFailed = errors.New("respond: the sink failed")
+)
+
+// resultSinkFailed is the rule name that a failed result entry holds.
+const resultSinkFailed = "sink-failed"
+
+// Action is the one item that a sink acts on.
+type Action struct {
+	RequestID string
+	Item      plan.Item
+}
+
+// Outcome is what a sink did. Lines are for a person to read.
+type Outcome struct {
+	Sent  bool
+	Lines []string
+}
+
+// Sink delivers one approved action.
+type Sink interface {
+	Send(ctx context.Context, a Action) (Outcome, error)
+}
+
+// DryRunSink sends nothing. It repeats the diff that a person approved.
+type DryRunSink struct{}
+
+// DryRun reports that this sink sends nothing. Execute records it in the intent.
+func (DryRunSink) DryRun() bool { return true }
+
+// Send refuses any action other than kill-process, quarantine-file and isolate-host.
+func (DryRunSink) Send(_ context.Context, a Action) (Outcome, error) {
+	switch a.Item.Action {
+	case "kill-process", "quarantine-file", "isolate-host":
+		return Outcome{Sent: false, Lines: plan.Render(a.Item)}, nil
+	}
+	return Outcome{}, errors.New("respond: action kind is not supported")
+}
+
+// Intent is the payload of an intent entry.
+type Intent struct {
+	RequestID     string `json:"request_id"`
+	PlanHash      string `json:"plan_hash"`
+	TokenSHA256   string `json:"token_sha256"`
+	ApproverKeyID string `json:"approver_key_id"`
+	ChangeTicket  string `json:"change_ticket"`
+	DryRun        bool   `json:"dry_run"`
+}
+
+// Result is the payload of a result entry. Error holds a rule name only,
+// never input bytes and never text from a sink.
+type Result struct {
+	RequestID string `json:"request_id"`
+	Sent      bool   `json:"sent"`
+	Error     string `json:"error,omitempty"`
+}
+
+// Config is everything Execute needs.
+type Config struct {
+	Plan, Token     []byte
+	People          *approval.People
+	Inventory       *asset.Inventory
+	InventorySHA256 string
+	LogPath         string
+	LogKey          ed25519.PrivateKey
+	Sink            Sink
+	Now             time.Time
+}
+
+// Execute runs the checks in order, then writes the intent, calls the sink
+// and writes the result. If the intent cannot be written, the sink is never
+// called. A token that reached the intent entry is used, whatever the sink does.
+func Execute(ctx context.Context, cfg Config) (Outcome, error) {
+	if cfg.People == nil || cfg.Inventory == nil || cfg.Sink == nil {
+		return Outcome{}, errors.New("respond: config lacks people, inventory or sink")
+	}
+	// First, so that a wrong key never reads or writes the log.
+	if len(cfg.LogKey) != ed25519.PrivateKeySize || !ed25519.PublicKey(cfg.LogKey[ed25519.SeedSize:]).Equal(cfg.People.LogKey()) {
+		return Outcome{}, errors.New("respond: log key is not the log key of the people list")
+	}
+	signed, err := plan.Read(cfg.Plan, cfg.People)
+	if err != nil {
+		return Outcome{}, err
+	}
+	if signed.Body.PeopleSHA256 != cfg.People.SHA256() {
+		return Outcome{}, fmt.Errorf("%w: people_sha256", ErrHashMismatch)
+	}
+	if signed.Body.InventorySHA256 != cfg.InventorySHA256 {
+		return Outcome{}, fmt.Errorf("%w: inventory_sha256", ErrHashMismatch)
+	}
+
+	requestID, err := tokenRequestID(cfg)
+	if err != nil {
+		return Outcome{}, err
+	}
+	item, want, err := signed.Request(requestID)
+	if err != nil {
+		return Outcome{}, err
+	}
+	tok, err := approval.Verify(cfg.Token, cfg.People, want, signed.Operator, cfg.Now)
+	if err != nil {
+		return Outcome{}, err
+	}
+	if err := plan.CheckAsset(item, cfg.Inventory); err != nil {
+		return Outcome{}, err
+	}
+	if err := checkLog(cfg, requestID); err != nil {
+		return Outcome{}, err
+	}
+
+	l, err := actionlog.Open(cfg.LogPath, cfg.LogKey)
+	if err != nil {
+		return Outcome{}, fmt.Errorf("respond: open action log: %w", err)
+	}
+	out, err := deliver(ctx, cfg, l, tok, signed, item)
+	// The log must close cleanly, or the entries may not be on disk.
+	if cerr := l.Close(); cerr != nil {
+		err = errors.Join(err, fmt.Errorf("respond: close action log: %w", cerr))
+	}
+	return out, err
+}
+
+func deliver(ctx context.Context, cfg Config, l *actionlog.Log, tok approval.Token, signed plan.Signed, item plan.Item) (Outcome, error) {
+	// A sink that does not say it is a dry run is recorded as a real one.
+	d, ok := cfg.Sink.(interface{ DryRun() bool })
+	dry := ok && d.DryRun()
+	intent := Intent{
+		RequestID: item.RequestID, PlanHash: signed.Hash, TokenSHA256: tok.SHA256,
+		ApproverKeyID: tok.ApproverKeyID, ChangeTicket: tok.ChangeTicket, DryRun: dry,
+	}
+	if _, err := l.Append(actionlog.KindIntent, cfg.Now, intent); err != nil {
+		return Outcome{}, fmt.Errorf("respond: write intent: %w", err)
+	}
+	out, sinkErr := cfg.Sink.Send(ctx, Action{RequestID: item.RequestID, Item: item})
+	res := Result{RequestID: item.RequestID, Sent: out.Sent}
+	if sinkErr != nil {
+		res = Result{RequestID: item.RequestID, Error: resultSinkFailed}
+		out = Outcome{}
+	}
+	if _, err := l.Append(actionlog.KindResult, cfg.Now, res); err != nil {
+		return out, fmt.Errorf("respond: write result: %w", err)
+	}
+	if sinkErr != nil {
+		return Outcome{}, ErrSinkFailed
+	}
+	return out, nil
+}
+
+// tokenRequestID reads the request ID from the token. This read is only a
+// lookup key for the plan item. approval.Verify then checks the whole token
+// against that item.
+func tokenRequestID(cfg Config) (string, error) {
+	keyOf := func(id string) (ed25519.PublicKey, bool) {
+		p, ok := cfg.People.Key(id)
+		return p.Public, ok
+	}
+	body, _, err := envelope.Open(approval.TokenDomain, cfg.Token, approval.MaxTokenBytes, keyOf)
+	if err != nil {
+		return "", err
+	}
+	var peek struct {
+		RequestID string `json:"request_id"`
+	}
+	if err := json.Unmarshal(body, &peek); err != nil {
+		return "", errors.New("respond: token has no request_id")
+	}
+	return peek.RequestID, nil
+}
+
+// checkLog verifies the whole log, then requires a proposal and no intent
+// for the request ID. It decodes only request_id from each payload.
+func checkLog(cfg Config, requestID string) error {
+	f, err := os.Open(cfg.LogPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return ErrNoProposal
+	}
+	if err != nil {
+		return fmt.Errorf("respond: read action log: %w", err)
+	}
+	defer f.Close() //nolint:errcheck // read-only file
+	return scanLog(f, cfg.People.LogKey(), requestID)
+}
+
+func scanLog(r io.Reader, pub ed25519.PublicKey, requestID string) error {
+	var proposed, used bool
+	_, err := actionlog.Verify(r, pub, actionlog.VerifyOptions{Visit: func(e actionlog.Entry) error {
+		if e.Kind != actionlog.KindProposal && e.Kind != actionlog.KindIntent {
+			return nil
+		}
+		var p struct {
+			RequestID string `json:"request_id"`
+		}
+		if err := json.Unmarshal(e.Payload, &p); err != nil || p.RequestID != requestID {
+			return nil
+		}
+		if e.Kind == actionlog.KindIntent {
+			used = true
+		} else {
+			proposed = true
+		}
+		return nil
+	}})
+	switch {
+	case err != nil:
+		return fmt.Errorf("respond: action log does not verify: %w", err)
+	case used:
+		return ErrAlreadyUsed
+	case !proposed:
+		return ErrNoProposal
+	}
+	return nil
+}
