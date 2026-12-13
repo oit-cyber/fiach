@@ -19,7 +19,8 @@ die() { echo "release: $*" >&2; exit 1; }
 WORK_DIRS=()
 cleanup() {
 	local d
-	for d in "${WORK_DIRS[@]}"; do rm -rf "$d"; done
+	# Try every folder: one failed rm must not leave the later ones behind.
+	for d in "${WORK_DIRS[@]}"; do rm -rf -- "$d" || echo "release: could not remove $d" >&2; done
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -35,7 +36,8 @@ abs_file() {
 check_vr_binary() {
 	local name="$1" want got
 	[ -f "$VR_CACHE/$name" ] || die "missing in VR_CACHE: $name"
-	want="$(awk -v n="$name" '$2 == n { print $1 }' "$ROOT/packaging/velociraptor.sha256")"
+	# VR_PINS lets release-test.sh pin stub binaries.
+	want="$(awk -v n="$name" '$2 == n { print $1 }' "${VR_PINS:-$ROOT/packaging/velociraptor.sha256}")"
 	[ -n "$want" ] || die "no pinned SHA-256 for $name"
 	got="$(sha256sum "$VR_CACHE/$name" | cut -d' ' -f1)"
 	[ "$got" = "$want" ] || die "SHA-256 of $name differs from packaging/velociraptor.sha256"

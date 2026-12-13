@@ -1,7 +1,7 @@
 GO ?= go
 FUZZTIME ?= 60s
 
-.PHONY: all build test race lint fmt fuzz check release release-check sign
+.PHONY: all build test race lint fmt fuzz check release-test release release-check sign
 
 all: check
 
@@ -32,13 +32,16 @@ fuzz:
 	  done; \
 	done
 
-check: fmt build lint test
+check: fmt build lint test release-test
 
 # VERSION is a tag at HEAD, RULES a YARA rule file, VR_CACHE a folder outside
 # the repo with the pinned Velociraptor binaries. Make passes these to the
 # scripts through the environment.
 release:
 	scripts/release.sh
+
+release-test:
+	scripts/release-test.sh
 
 release-check:
 	scripts/release-check.sh
