@@ -240,6 +240,7 @@ func TestGraphLoad_RequiresChain(t *testing.T) {
 			t.Fatalf("the refused run created %s", p)
 		}
 	}
+	e.requireNoInventoryBlob(t, "a refused chain")
 	// Positive control: the same files with the right record load, so the
 	// refusal came from the record.
 	if code, _, stderr := runCLI(e.loadArgs()); code != exitClean {
@@ -247,6 +248,68 @@ func TestGraphLoad_RequiresChain(t *testing.T) {
 	}
 	if _, err := os.Lstat(e.store); err != nil {
 		t.Fatalf("control: the load made no store: %v", err)
+	}
+	if !e.hasInventoryBlob(t) {
+		t.Fatal("control: the load stored no inventory, so the check above cannot fail")
+	}
+}
+
+func (e graphEnv) hasInventoryBlob(t *testing.T) bool {
+	t.Helper()
+	ev, err := evidence.Open(e.evidence, 1<<30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(gInventory))
+	_, err = ev.Collector(hex.EncodeToString(sum[:]))
+	return err == nil
+}
+
+func (e graphEnv) requireNoInventoryBlob(t *testing.T, after string) {
+	t.Helper()
+	if e.hasInventoryBlob(t) {
+		t.Errorf("the evidence store holds the inventory after %s: an input was read before the gate", after)
+	}
+}
+
+// A store that is already locked stops the run before any evidence write.
+func TestGraphLoad_LockedStoreWritesNoEvidence(t *testing.T) {
+	e := newGraphEnv(t)
+	if err := os.WriteFile(e.store+".lock", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := runCLI(e.loadArgs()); code != exitError || !strings.Contains(stderr, "locked") {
+		t.Fatalf("locked store: exit %d, stderr %q", code, stderr)
+	}
+	e.requireNoInventoryBlob(t, "a locked store")
+	// Positive control: with the lock removed the same run loads and stores
+	// the inventory.
+	if err := os.Remove(e.store + ".lock"); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := runCLI(e.loadArgs()); code != exitClean {
+		t.Fatalf("control: exit %d, %s", code, stderr)
+	}
+	if !e.hasInventoryBlob(t) {
+		t.Fatal("control: the load stored no inventory")
+	}
+}
+
+// graph load exits 3 when a host is not verified or has a gap. Its asset ID
+// comes from the responder and the inventory does not confirm it.
+func TestGraphLoad_ExitsAttentionForAnUnverifiedHost(t *testing.T) {
+	// Positive control: the confirmed asset ID of the fixture exits clean.
+	if code, _, stderr := runCLI(newGraphEnv(t).loadArgs()); code != exitClean {
+		t.Fatalf("control: exit %d, %s", code, stderr)
+	}
+	e := newGraphEnv(t)
+	rows := "zip_sha256,asset_id\n" + e.zipSHA + ",WS-NOT-IN-INVENTORY\n"
+	if err := os.WriteFile(e.collections, []byte(rows), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr := runCLI(e.loadArgs())
+	if code != exitAttention || !strings.Contains(stdout, "Attention: asset") {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
 }
 
@@ -523,5 +586,83 @@ func TestGraphPaths_EveryQueryRuns(t *testing.T) {
 		if code, _, _ := runCLI(withFlag(t, args, "-out", filepath.Join(e.ob.dir, "bad2"))); code != exitUsage {
 			t.Errorf("%v: exit %d, want %d", args[len(args)-2:], code, exitUsage)
 		}
+	}
+}
+
+// A failed second write must not leave FILE.json behind: a rerun would be
+// refused because the name exists.
+func TestGraphPaths_RemovesTheJSONWhenTheMarkdownFails(t *testing.T) {
+	e := newGraphEnv(t)
+	if code, _, stderr := runCLI(e.loadArgs()); code != exitClean {
+		t.Fatalf("load: exit %d, %s", code, stderr)
+	}
+	old := writeReport
+	t.Cleanup(func() { writeReport = old })
+	writeReport = func(path string, body []byte) error {
+		if strings.HasSuffix(path, ".md") {
+			return fmt.Errorf("create file: disk full")
+		}
+		return old(path, body)
+	}
+	if code, _, stderr := runCLI(e.pathsArgs("reach-ot")); code != exitError || !strings.Contains(stderr, "disk full") {
+		t.Fatalf("failing write: exit %d, stderr %q", code, stderr)
+	}
+	if _, err := os.Lstat(e.out + ".json"); err == nil {
+		t.Error("the JSON file stayed after the Markdown write failed")
+	}
+	// Positive control: with the writer restored, a rerun with the same -out
+	// is not refused, and both files exist.
+	writeReport = old
+	if code, _, stderr := runCLI(e.pathsArgs("reach-ot")); code != exitClean {
+		t.Fatalf("rerun: exit %d, stderr %q", code, stderr)
+	}
+	for _, p := range []string{e.out + ".json", e.out + ".md"} {
+		if _, err := os.Lstat(p); err != nil {
+			t.Errorf("rerun: %v", err)
+		}
+	}
+}
+
+func TestLoadStoreKey_Refusals(t *testing.T) {
+	good := strings.Repeat("ab", 32)
+	cases := []struct {
+		name, body string
+		mode       os.FileMode
+	}{
+		{"group readable", good + "\n", 0o640},
+		{"group writable", good + "\n", 0o620},
+		{"other readable", good + "\n", 0o604},
+		{"uppercase hex", strings.ToUpper(good) + "\n", 0o600},
+		{"no newline", good, 0o600},
+		{"CRLF", good + "\r\n", 0o600},
+		{"too short", good[:62] + "\n", 0o600},
+		{"too long", good + "ab\n", 0o600},
+		{"not hex", strings.Repeat("zz", 32) + "\n", 0o600},
+		{"empty", "", 0o600},
+		{"all zero", strings.Repeat("00", 32) + "\n", 0o600},
+		{"extra line", good + "\n" + good + "\n", 0o600},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "store.key")
+			if err := os.WriteFile(path, []byte(tc.body), tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, tc.mode); err != nil { // the umask can clear a bit
+				t.Fatal(err)
+			}
+			if _, err := loadStoreKey(path); err == nil {
+				t.Fatal("the key file was accepted")
+			}
+		})
+	}
+	// Positive control: the valid key in a 0600 file loads, and the bytes match.
+	path := filepath.Join(t.TempDir(), "store.key")
+	if err := os.WriteFile(path, []byte(good+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	key, err := loadStoreKey(path)
+	if err != nil || key[0] != 0xab || key[31] != 0xab {
+		t.Fatalf("valid key: %x, %v", key, err)
 	}
 }

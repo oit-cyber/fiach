@@ -106,6 +106,9 @@ func loadStoreKey(path string) (key [32]byte, err error) {
 		return key, errors.New("store key: the file is not 64 lowercase hex characters and a newline")
 	}
 	copy(key[:], raw)
+	if key == [32]byte{} {
+		return key, errors.New("store key: the key is 32 zero bytes")
+	}
 	return key, nil
 }
 
@@ -401,6 +404,9 @@ func contains(list []string, s string) bool {
 	return false
 }
 
+// writeReport is writeNew. A test replaces it to make one write fail.
+var writeReport = writeNew
+
 // runGraphPaths runs one query and writes FILE.json and FILE.md. It refuses
 // before any work when either file exists.
 func runGraphPaths(args []string, stdout, stderr io.Writer, now func() time.Time) (code int, err error) {
@@ -435,7 +441,13 @@ func runGraphPaths(args []string, stdout, stderr io.Writer, now func() time.Time
 		return exitError, err
 	}
 	for i, body := range [][]byte{js, rep.Markdown()} {
-		if err := writeNew(names[i], body); err != nil {
+		if err := writeReport(names[i], body); err != nil {
+			// Remove the files that this run made, so that a rerun with the same
+			// -out is not refused. The file that failed is not removed: when the
+			// failure was "exists", it belongs to someone else.
+			for _, made := range names[:i] {
+				err = errors.Join(err, os.Remove(made))
+			}
 			return exitError, err
 		}
 	}
