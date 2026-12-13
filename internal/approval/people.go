@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"strings"
 
 	"github.com/oit-cyber/fiach/internal/envelope"
 )
@@ -48,8 +49,12 @@ type Person struct {
 // People is an accepted people list. It is never partly loaded.
 type People struct {
 	byKey  map[string]Person
+	logKey ed25519.PublicKey
 	sha256 string
 }
+
+// LogKey is the action log public key that the list binds.
+func (p *People) LogKey() ed25519.PublicKey { return p.logKey }
 
 // Key returns the person for a key ID.
 func (p *People) Key(keyID string) (Person, bool) {
@@ -86,9 +91,11 @@ var roleNames = map[string]Role{
 }
 
 // LoadPeople parses the people list. It is a trust root, so any bad row
-// rejects the whole file and the result is then nil. logKey is the action
-// log public key, which must not appear in the list.
-func LoadPeople(r io.Reader, logKey ed25519.PublicKey) (*People, error) {
+// rejects the whole file and the result is then nil. A list with no people is
+// refused. The log_key line names the action log public key, which no person
+// may hold. One name may sit on several keys, but two names that differ only
+// by ASCII case are refused, because a later check compares names byte-exact.
+func LoadPeople(r io.Reader) (*People, error) {
 	data, err := io.ReadAll(io.LimitReader(r, MaxPeopleBytes+1))
 	if err != nil {
 		return nil, peopleErr(0, "read failed")
@@ -112,13 +119,25 @@ func LoadPeople(r io.Reader, logKey ed25519.PublicKey) (*People, error) {
 	}
 	rec, err = cr.Read()
 	if err != nil {
-		return nil, peopleErr(2, "header missing or malformed")
+		return nil, peopleErr(2, "log_key line missing or malformed")
+	}
+	if len(rec) != 2 || rec[0] != "log_key" || !hexKeyRE.MatchString(rec[1]) {
+		return nil, peopleErr(2, "log_key line is wrong")
+	}
+	logKey, err := hex.DecodeString(rec[1])
+	if err != nil {
+		return nil, peopleErr(2, "log_key does not decode")
+	}
+	rec, err = cr.Read()
+	if err != nil {
+		return nil, peopleErr(3, "header missing or malformed")
 	}
 	if !equalStrings(rec, peopleHeader) {
-		return nil, peopleErr(2, "header is wrong")
+		return nil, peopleErr(3, "header is wrong")
 	}
 
 	byKey := make(map[string]Person)
+	folded := make(map[string]string)
 	for {
 		rec, err = cr.Read()
 		if errors.Is(err, io.EOF) {
@@ -144,16 +163,21 @@ func LoadPeople(r io.Reader, logKey ed25519.PublicKey) (*People, error) {
 		if _, dup := byKey[person.KeyID]; dup {
 			return nil, peopleErr(line, "duplicate key_id")
 		}
+		fold := asciiFold(person.Name)
+		if prev, seen := folded[fold]; seen && prev != person.Name {
+			return nil, peopleErr(line, "person differs from an earlier person only by case")
+		}
+		folded[fold] = person.Name
 		byKey[person.KeyID] = person
 	}
 	if len(byKey) == 0 {
 		return nil, peopleErr(0, "no people")
 	}
-	return &People{byKey: byKey, sha256: hex.EncodeToString(sum[:])}, nil
+	return &People{byKey: byKey, logKey: logKey, sha256: hex.EncodeToString(sum[:])}, nil
 }
 
 // parsePerson checks one row. It returns the rule that failed, or "".
-func parsePerson(rec []string, logKey ed25519.PublicKey) (Person, string) {
+func parsePerson(rec []string, logKey []byte) (Person, string) {
 	if len(rec) != len(peopleHeader) {
 		return Person{}, "wrong column count"
 	}
@@ -169,11 +193,11 @@ func parsePerson(rec []string, logKey ed25519.PublicKey) (Person, string) {
 	if keyID != envelope.KeyID(pub) {
 		return Person{}, "key_id does not match public_key_hex"
 	}
-	if len(logKey) > 0 && bytes.Equal(pub, logKey) {
+	if bytes.Equal(pub, logKey) {
 		return Person{}, "public_key_hex is the action log key"
 	}
 	if !validName(name) {
-		return Person{}, "person must be 1 to 64 printable ASCII bytes"
+		return Person{}, "person must be 1 to 64 printable ASCII bytes with no edge or doubled spaces"
 	}
 	role, ok := roleNames[roles]
 	if !ok {
@@ -186,12 +210,27 @@ func validName(s string) bool {
 	if len(s) == 0 || len(s) > maxNameBytes {
 		return false
 	}
+	// No edge or doubled spaces, so that a name cannot pass for another.
+	if s[0] == ' ' || s[len(s)-1] == ' ' || strings.Contains(s, "  ") {
+		return false
+	}
 	for i := 0; i < len(s); i++ {
 		if s[i] < 0x20 || s[i] > 0x7e {
 			return false
 		}
 	}
 	return true
+}
+
+// asciiFold lowers ASCII letters only.
+func asciiFold(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
 }
 
 func equalStrings(a, b []string) bool {

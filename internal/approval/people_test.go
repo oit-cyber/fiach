@@ -23,16 +23,18 @@ func row(name, roles string, pub ed25519.PublicKey) string {
 	return fmt.Sprintf("%s,%s,%s,%s\n", envelope.KeyID(pub), name, roles, hex.EncodeToString(pub))
 }
 
-const head = "format,fiach.people.v1\nkey_id,person,roles,public_key_hex\n"
-
 var logKey = seedKey(0x7f)
+
+func logLine(k ed25519.PublicKey) string { return "log_key," + hex.EncodeToString(k) + "\n" }
+
+var head = "format,fiach.people.v1\n" + logLine(logKey) + "key_id,person,roles,public_key_hex\n"
 
 func TestLoadPeople_ReadsFixture(t *testing.T) {
 	data, err := os.ReadFile("testdata/people_v1.csv")
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := LoadPeople(bytes.NewReader(data), logKey)
+	p, err := LoadPeople(bytes.NewReader(data))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,12 +60,24 @@ func TestLoadPeople_ReadsFixture(t *testing.T) {
 
 func TestLoadPeople_AcceptsBothRoles(t *testing.T) {
 	// Positive control for the reject table: a good list loads.
-	p, err := LoadPeople(strings.NewReader(head+row("Both", "operator+approver", seedKey(3))), logKey)
+	p, err := LoadPeople(strings.NewReader(head + row("Both", "operator+approver", seedKey(3))))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := p.Key(envelope.KeyID(seedKey(3))); !got.Roles.Has(RoleOperator | RoleApprover) {
 		t.Errorf("roles = %v", got.Roles)
+	}
+}
+
+func TestLoadPeople_AcceptsOneNameOnTwoKeys(t *testing.T) {
+	// Positive control for the case-fold reject: the same bytes are one person.
+	in := head + row("Alex Operator", "operator", seedKey(1)) + row("Alex Operator", "approver", seedKey(2))
+	p, err := LoadPeople(strings.NewReader(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.LogKey().Equal(logKey) {
+		t.Error("LogKey does not match the log_key line")
 	}
 }
 
@@ -82,8 +96,8 @@ func TestLoadPeople_RejectsWholeFile(t *testing.T) {
 	cases := map[string]string{
 		"over size":       head + good + "#" + strings.Repeat("x", MaxPeopleBytes),
 		"over MaxPeople":  many,
-		"wrong format":    "format,fiach.people.v2\nkey_id,person,roles,public_key_hex\n" + good,
-		"wrong header":    "format,fiach.people.v1\nkey_id,name,roles,public_key_hex\n" + good,
+		"wrong format":    "format,fiach.people.v2\n" + logLine(logKey) + "key_id,person,roles,public_key_hex\n" + good,
+		"wrong header":    "format,fiach.people.v1\n" + logLine(logKey) + "key_id,name,roles,public_key_hex\n" + good,
 		"key_id mismatch": head + good + badID,
 		"duplicate":       head + good + good,
 		"empty name":      head + good + row("", "operator", k2),
@@ -98,10 +112,17 @@ func TestLoadPeople_RejectsWholeFile(t *testing.T) {
 		"extra column":    head + good + strings.TrimSuffix(row("Sam", "approver", k2), "\n") + ",x\n",
 		"bare quote":      head + good + "a,b\"c,d,e\n",
 		"empty list":      head,
+		"no log_key":      "format,fiach.people.v1\nkey_id,person,roles,public_key_hex\n" + good,
+		"short log_key":   "format,fiach.people.v1\nlog_key,abcd\nkey_id,person,roles,public_key_hex\n" + good,
+		"upper log_key":   "format,fiach.people.v1\nlog_key," + strings.ToUpper(hex.EncodeToString(logKey)) + "\nkey_id,person,roles,public_key_hex\n" + good,
+		"leading space":   head + good + row(" Sam", "operator", k2),
+		"trailing space":  head + good + row("Sam ", "operator", k2),
+		"double space":    head + good + row("Sam  X", "operator", k2),
+		"case-fold names": head + good + row("alex operator", "operator", k2),
 	}
 	for name, in := range cases {
 		t.Run(name, func(t *testing.T) {
-			p, err := LoadPeople(strings.NewReader(in), logKey)
+			p, err := LoadPeople(strings.NewReader(in))
 			if err == nil || p != nil {
 				t.Fatalf("accepted: p=%v err=%v", p, err)
 			}
@@ -111,7 +132,7 @@ func TestLoadPeople_RejectsWholeFile(t *testing.T) {
 
 func TestLoadPeople_ErrorsDoNotCopyInput(t *testing.T) {
 	in := head + row("SECRET\u202e", "operator", seedKey(1))
-	_, err := LoadPeople(strings.NewReader(in), logKey)
+	_, err := LoadPeople(strings.NewReader(in))
 	if err == nil {
 		t.Fatal("accepted a bad name")
 	}
@@ -119,7 +140,7 @@ func TestLoadPeople_ErrorsDoNotCopyInput(t *testing.T) {
 		t.Errorf("error copies input: %q", err)
 	}
 	// Positive control: the error does name the line.
-	if !strings.Contains(err.Error(), "line 3") {
+	if !strings.Contains(err.Error(), "line 4") {
 		t.Errorf("error does not name the line: %q", err)
 	}
 }
@@ -131,19 +152,36 @@ func FuzzLoadPeople(f *testing.F) {
 	}
 	f.Add(seed)
 	f.Fuzz(func(t *testing.T, data []byte) {
-		p, err := LoadPeople(bytes.NewReader(data), logKey)
+		p, err := LoadPeople(bytes.NewReader(data))
 		if err != nil {
 			if p != nil {
 				t.Fatal("partial list with error")
 			}
 			return
 		}
+		if len(p.byKey) == 0 || len(p.byKey) > MaxPeople {
+			t.Fatalf("accepted %d people", len(p.byKey))
+		}
+		folded := map[string]string{}
 		for id, person := range p.byKey {
 			got, ok := p.Key(id)
 			if !ok || got.KeyID != id || envelope.KeyID(got.Public) != id {
 				t.Fatalf("key %q inconsistent", id)
 			}
-			_ = person
+			if !validName(person.Name) {
+				t.Fatalf("accepted a bad name %q", person.Name)
+			}
+			if person.Roles == 0 {
+				t.Fatalf("person %q has no role", person.Name)
+			}
+			if person.Public.Equal(p.LogKey()) {
+				t.Fatal("a person holds the log key")
+			}
+			f := asciiFold(person.Name)
+			if prev, seen := folded[f]; seen && prev != person.Name {
+				t.Fatalf("names %q and %q differ only by case", prev, person.Name)
+			}
+			folded[f] = person.Name
 		}
 	})
 }
