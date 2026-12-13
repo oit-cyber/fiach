@@ -149,11 +149,20 @@ type HostCoverageView struct {
 }
 
 // CoverageOf derives the coverage and the findings of a Host from its
-// complete Collections, through the FROM_COLLECTION edges. An open
+// complete Collections, through the FROM_COLLECTION edges. A Collection counts
+// only when its own `host` property names this Host. An open
 // Collection counts for nothing, even one that was complete before a rerun
 // reopened it. Task 11 reads host coverage and findings only through this
 // function.
 func (s *Store) CoverageOf(host uint64) (HostCoverageView, error) {
+	hostNode, err := s.gs.GetNodeForTenant(host, s.tenant)
+	if err != nil {
+		return HostCoverageView{}, errors.New("graph: read a Host node")
+	}
+	hostKey, err := hostNode.Properties[keyProperty].AsString()
+	if err != nil {
+		return HostCoverageView{}, errors.New("graph: a Host node has no key")
+	}
 	edges, err := s.gs.GetOutgoingEdgesForTenant(host, s.tenant)
 	if err != nil {
 		return HostCoverageView{}, errors.New("graph: read edges")
@@ -169,6 +178,11 @@ func (s *Store) CoverageOf(host uint64) (HostCoverageView, error) {
 			return HostCoverageView{}, errors.New("graph: read a Collection node")
 		}
 		if status, err := n.Properties["status"].AsString(); err != nil || status != statusComplete {
+			continue
+		}
+		// A rerun can move a zip to another Host and leaves the old
+		// FROM_COLLECTION edge. The Collection names its own Host.
+		if own, err := n.Properties["host"].AsString(); err != nil || own != hostKey {
 			continue
 		}
 		cc, err := decodeCollectionCoverage(n.Properties)

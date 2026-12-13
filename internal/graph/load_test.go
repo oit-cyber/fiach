@@ -1734,3 +1734,30 @@ func TestLoad_RefusesTheSameZipTwice(t *testing.T) {
 	other[artifactSoftware] = ""
 	e.load(ref, e.ref(buildZip(t, wsEng1, other), "WS-ENG-1"))
 }
+
+// A rerun can move a zip to another Host: an inventory change makes the zip
+// unverified, so its Collection names the zip's own Host. The FROM_COLLECTION
+// edge of the old Host stays, and the old Host must not show the collection.
+func TestLoad_CoverageFollowsTheCollectionsOwnHost(t *testing.T) {
+	e := newLoadEnv(t)
+	ref := e.ref(buildZip(t, wsEng1, baseRows(t)), "WS-ENG-1")
+	e.load(ref)
+	ws := e.node(LabelHost, "WS-ENG-1")
+	if cov := e.coverageOf(ws); !cov.Collected || len(cov.Collections) != 1 {
+		t.Fatalf("control: coverage = %+v, want one collection", cov)
+	}
+	// The inventory now holds another host ID for the asset: the zip fails the
+	// identity check.
+	e.setInventory(strings.Replace(invWS, wsHostID, "0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f", 1), invPLC)
+	e.load(ref)
+	own := e.node(LabelHost, asset.CollectionHostKey(ref.ZipSHA256))
+	if own == nil {
+		t.Fatal("control: the rerun wrote no Host for the unverified zip")
+	}
+	if cov := e.coverageOf(own); !cov.Collected || len(cov.Collections) != 1 || cov.Verified {
+		t.Errorf("unverified Host coverage = %+v, want one unverified collection", cov)
+	}
+	if cov := e.coverageOf(ws); cov.Collected || len(cov.Collections) != 0 || len(cov.FindingIDs) != 0 {
+		t.Errorf("old Host coverage = %+v, want not collected: its collection moved to another Host", cov)
+	}
+}
