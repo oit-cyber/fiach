@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/oit-cyber/fiach/internal/asset"
 	"github.com/oit-cyber/fiach/internal/cve"
 	"github.com/oit-cyber/fiach/internal/evidence"
 	"github.com/oit-cyber/fiach/internal/graph"
@@ -66,6 +67,13 @@ func openGraph(g graphFlags) (*graph.Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	return openGraphOf(g, chain)
+}
+
+// openGraphOf reads the store key and opens the store of a verified chain.
+// Opening the store takes the lock and makes the folder and its tenant marker
+// when they are new, so a caller that has inputs to check does so first.
+func openGraphOf(g graphFlags, chain trust.Chain) (*graph.Store, error) {
 	key, err := loadStoreKey(g.storeKey)
 	if err != nil {
 		return nil, err
@@ -152,15 +160,25 @@ func parseGraphLoadFlags(args []string, stderr io.Writer) (graphLoadFlags, error
 }
 
 // runGraphLoad reads the stored zips, the zones and the CVE data into the
-// store of the customer. The chain comes first, then the store lock, then the
-// inputs, so a bad record or a locked store stops the run before any input is
-// read or any store write.
+// store of the customer. The order is: the chain, then the checks of the
+// input files that need no store, then the store (and its lock), then the
+// evidence writes. A bad record stops the run before any input is read. A bad
+// input file leaves no store folder and no tenant marker. A locked store
+// stops the run before any evidence write.
 func runGraphLoad(args []string, stdout, stderr io.Writer) (code int, err error) {
 	f, err := parseGraphLoadFlags(args, stderr)
 	if err != nil {
 		return exitUsage, err
 	}
-	s, err := openGraph(f.graphFlags)
+	chain, err := loadChain(f.people, f.customer)
+	if err != nil {
+		return exitError, err
+	}
+	files, err := readLoadFiles(f, stderr)
+	if err != nil {
+		return exitError, err
+	}
+	s, err := openGraphOf(f.graphFlags, chain)
 	if err != nil {
 		return exitError, err
 	}
@@ -170,7 +188,7 @@ func runGraphLoad(args []string, stdout, stderr io.Writer) (code int, err error)
 		}
 	}()
 
-	in, closeInputs, err := readLoadInput(f, stderr)
+	in, closeInputs, err := readLoadInput(f, files)
 	if err != nil {
 		return exitError, err
 	}
@@ -183,28 +201,45 @@ func runGraphLoad(args []string, stdout, stderr io.Writer) (code int, err error)
 	return printLoadSummary(stdout, sum)
 }
 
-// readLoadInput reads every input of one load. The inventory goes into the
-// evidence store first, so that a firmware edge can point at its row. The
-// returned function closes the CVE bundle.
-func readLoadInput(f graphLoadFlags, stderr io.Writer) (_ graph.LoadInput, _ func() error, err error) {
+// loadFiles are the input files of one load that need no store to check.
+type loadFiles struct {
+	inv      *asset.Inventory
+	invBytes []byte
+	reg      *zone.Register
+	regFiles [2][]byte
+	refs     []graph.CollectionRef
+}
+
+// readLoadFiles reads and checks the inventory, the zone register, the conduit
+// list and the collections file. It touches no store, so a refused input
+// leaves nothing behind. The zones are checked against the inventory here, so
+// a refused load also writes no evidence.
+func readLoadFiles(f graphLoadFlags, stderr io.Writer) (loadFiles, error) {
+	var files loadFiles
+	var err error
+	if files.invBytes, err = readInventory(f.inventory); err != nil {
+		return loadFiles{}, err
+	}
+	if files.inv, err = parseInventory(files.invBytes, "graph load", stderr); err != nil {
+		return loadFiles{}, err
+	}
+	if files.reg, files.regFiles, err = readZones(f.zones, f.conduits); err != nil {
+		return loadFiles{}, err
+	}
+	if err = graph.CheckInventoryZones(files.inv, files.reg); err != nil {
+		return loadFiles{}, err
+	}
+	if files.refs, err = readCollections(f.collections); err != nil {
+		return loadFiles{}, err
+	}
+	return files, nil
+}
+
+// readLoadInput puts the checked files in the evidence store and reads the CVE
+// data. The inventory goes into the evidence store first, so that a firmware
+// edge can point at its row. The returned function closes the CVE bundle.
+func readLoadInput(f graphLoadFlags, files loadFiles) (_ graph.LoadInput, _ func() error, err error) {
 	noClose := func() error { return nil }
-	invBytes, err := readInventory(f.inventory)
-	if err != nil {
-		return graph.LoadInput{}, noClose, err
-	}
-	inv, err := parseInventory(invBytes, "graph load", stderr)
-	if err != nil {
-		return graph.LoadInput{}, noClose, err
-	}
-	// The zones are read and checked against the inventory before the
-	// inventory goes into the evidence store, so a refused load writes nothing.
-	reg, regFiles, err := readZones(f.zones, f.conduits)
-	if err != nil {
-		return graph.LoadInput{}, noClose, err
-	}
-	if err := graph.CheckInventoryZones(inv, reg); err != nil {
-		return graph.LoadInput{}, noClose, err
-	}
 	store, err := evidence.Open(f.evidence, f.maxZipBytes)
 	if err != nil {
 		return graph.LoadInput{}, noClose, err
@@ -219,19 +254,15 @@ func readLoadInput(f graphLoadFlags, stderr io.Writer) (_ graph.LoadInput, _ fun
 	for i, file := range []struct {
 		what string
 		body []byte
-	}{{"inventory", invBytes}, {"zone register", regFiles[0]}, {"conduit list", regFiles[1]}} {
+	}{{"inventory", files.invBytes}, {"zone register", files.regFiles[0]}, {"conduit list", files.regFiles[1]}} {
 		hashes[i] = sha256Hex(file.body)
 		if _, err := store.Put(bytes.NewReader(file.body), hashes[i]); err != nil {
 			return graph.LoadInput{}, noClose, fmt.Errorf("store %s: %w", file.what, err)
 		}
 	}
-	refs, err := readCollections(f.collections)
-	if err != nil {
-		return graph.LoadInput{}, noClose, err
-	}
 	in := graph.LoadInput{
-		Store: store, Inventory: inv, InventorySHA256: hashes[0], ZonesSHA256: hashes[1], ConduitsSHA256: hashes[2],
-		Zones: reg, Collections: refs, Limits: velociraptor.DefaultCollectionLimits,
+		Store: store, Inventory: files.inv, InventorySHA256: hashes[0], ZonesSHA256: hashes[1], ConduitsSHA256: hashes[2],
+		Zones: files.reg, Collections: files.refs, Limits: velociraptor.DefaultCollectionLimits,
 	}
 	if f.cve == "" {
 		return in, noClose, nil

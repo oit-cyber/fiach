@@ -753,3 +753,32 @@ func TestGraphLoad_SaysTheInventoryIsVersion2(t *testing.T) {
 		t.Errorf("control: exit %d, stdout %q", code, stdout)
 	}
 }
+
+// A refused input must leave no store behind: on a new -store folder, the
+// folder, its tenant marker and its lock must not exist after the refusal.
+func TestGraphLoad_RefusedInputCreatesNoStore(t *testing.T) {
+	e := newGraphEnv(t)
+	typo := strings.Replace(gInventory, ",ot-cell,", ",ot-cel,", 1)
+	if err := os.WriteFile(e.inventory, []byte(typo), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := runCLI(e.loadArgs()); code != exitError {
+		t.Fatalf("exit %d, stderr %q: want exit %d", code, stderr, exitError)
+	}
+	for _, p := range []string{e.store, e.store + ".lock"} {
+		if _, err := os.Lstat(p); err == nil {
+			t.Errorf("the refused load created %s", filepath.Base(p))
+		}
+	}
+	// Positive control: the same files with the right zone make the store, so
+	// the check above can fail.
+	if err := os.WriteFile(e.inventory, []byte(gInventory), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := runCLI(e.loadArgs()); code != exitClean {
+		t.Fatalf("control: exit %d, %s", code, stderr)
+	}
+	if _, err := os.Lstat(e.store); err != nil {
+		t.Errorf("control: the load made no store: %v", err)
+	}
+}

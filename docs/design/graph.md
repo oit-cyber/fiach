@@ -384,9 +384,12 @@ Recommendation: A now, and an issue on graphdb for B.
     verified or has a gap, and one `Attention:` line names each such host),
     1 on an error, 2 on a usage error. A host that no zip covers does not
     change the exit code.
-  - The order is the chain, then the store key, then the store lock, then
-    the inputs. A bad record or a locked store stops the run before any input
-    is read and before any evidence write.
+  - The order is the chain, then the checks of the inventory, the zone
+    register, the conduit list and the collections file, then the store key,
+    then the store lock, then the evidence writes. A bad record stops the run
+    before any input is read. A refused input file leaves no store folder and
+    no tenant marker. A locked store stops the run before any evidence write.
+    The CVE bundle and the alias table are read after the lock.
 - `fiach graph paths -people P -customer RECORD -storekey K -store DIR
   -query reach-ot|blast|credential|conduit|vuln [-hops N] [-max N] -out FILE`:
   FILE.json and FILE.md, with the coverage section first. The Markdown
