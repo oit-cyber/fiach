@@ -119,7 +119,7 @@ func (r Report) markdownPaths(p printer) {
 
 func (r Report) markdownPath(p printer, title string, path Path) {
 	p("")
-	p("### %s: %s to %s, %d hops", title, r.label(path.Source), r.label(path.Target), len(path.Hops))
+	p("### %s: %s to %s (hops: %d)", title, r.label(path.Source), r.label(path.Target), len(path.Hops))
 	p("")
 	if path.ViaUnknownPeer {
 		p("- This path goes via an unknown peer. Two collections can share one address, so the join may be false.")
@@ -194,7 +194,7 @@ func (r Report) markdownVulns(p printer) {
 	}
 	for i, v := range r.Vulns {
 		// The line ends with the date so that no reader sees a CVE without it.
-		p("- Finding %d: %s %s on %s, path %s to %s, %d hops. CVE data as of %s",
+		p("- Finding %d: %s %s on %s, path %s to %s, hops: %d. CVE data as of %s",
 			i+1, code(v.CVE), text(v.Status), r.label(v.Host), r.label(v.Path.Source), r.label(v.Path.Target), len(v.Path.Hops), text(v.CVEDataAsOf))
 		if v.Path.ViaUnknownPeer {
 			p("  - This path goes via an unknown peer. The join may be false.")

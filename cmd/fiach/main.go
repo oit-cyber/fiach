@@ -14,6 +14,8 @@
 //	fiach approve -plan P -key K -people L -customer R -inventory I -request R -ticket T [-for D] -out O
 //	fiach approve -show -plan P -people L -customer R -inventory I -request R
 //	fiach respond -plan P -approval T -people L -customer R -inventory I -actionlog G -logkey J
+//	fiach graph load -people L -customer R -storekey K -store D -inventory I -zones Z -conduits C -evidence S -collections F [-cve B -cve-sig G [-aliases A]]
+//	fiach graph paths -people L -customer R -storekey K -store D -query reach-ot|blast|credential|conduit|vuln [-hops N] [-max N] -out FILE
 //
 // assess is read-only: it stores the collection zip in the evidence store at
 // S, checks it, and writes report.json and report.md to O. It never replaces
@@ -123,6 +125,8 @@ const usageText = `usage:
   fiach approve -plan P -key K -people L -customer R -inventory I -request R -ticket T [-for D] -out O
   fiach approve -show -plan P -people L -customer R -inventory I -request R
   fiach respond -plan P -approval T -people L -customer R -inventory I -actionlog G -logkey J
+  fiach graph load -people L -customer R -storekey K -store D -inventory I -zones Z -conduits C -evidence S -collections F [-cve B -cve-sig G [-aliases A]]
+  fiach graph paths -people L -customer R -storekey K -store D -query reach-ot|blast|credential|conduit|vuln [-hops N] [-max N] -out FILE
 `
 
 func run(args []string, stdout, stderr io.Writer, now func() time.Time) int {
@@ -153,6 +157,8 @@ func run(args []string, stdout, stderr io.Writer, now func() time.Time) int {
 		code, err = runApprove(rest, stdout, stderr, now)
 	case "respond":
 		code, err = runRespond(rest, stdout, stderr, now)
+	case "graph":
+		code, err = runGraph(rest, stdout, stderr, now)
 	default:
 		return say(stderr, exitUsage, "%s", usageText)
 	}
