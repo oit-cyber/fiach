@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/dd0wney/graphdb/pkg/storage"
 )
@@ -137,6 +138,53 @@ func (w *nodeWriter) put(label, key string, props map[string]storage.Value) (uin
 	}
 	maps.Copy(cur.Properties, diff)
 	return cur.ID, nil
+}
+
+// staleBasisProps returns the names, sorted, of the per-basis properties with
+// this prefix that belong to another basis.
+func staleBasisProps(props map[string]storage.Value, prefix, basis string) []string {
+	var stale []string
+	for name := range props {
+		if strings.HasPrefix(name, prefix) && name != prefix+basis {
+			stale = append(stale, name)
+		}
+	}
+	slices.Sort(stale)
+	return stale
+}
+
+// dropOtherBases removes the text and the match properties of every basis
+// except the one that Meta now names. Without it, each new bundle would add
+// one property to each matched CVE and edge for ever. It runs only after Meta
+// moved, because until then the old basis is the trusted one. The edges stay:
+// an edge with no match for the trusted basis is stale and never read.
+func (w *nodeWriter) dropOtherBases(basis string) error {
+	vulns, err := w.index(LabelVulnerability)
+	if err != nil {
+		return err
+	}
+	for _, n := range vulns {
+		stale := staleBasisProps(n.Properties, textPrefix, basis)
+		if len(stale) == 0 {
+			continue
+		}
+		if err := w.s.gs.PatchNodeForTenant(n.ID, nil, stale, w.s.tenant); err != nil {
+			return fmt.Errorf("graph: drop stale text: %w", err)
+		}
+		for _, name := range stale {
+			delete(n.Properties, name)
+		}
+	}
+	for _, e := range w.s.gs.GetEdgesByTypeForTenant(w.s.tenant, EdgeAffectedBy) {
+		stale := staleBasisProps(e.Properties, matchPrefix, basis)
+		if len(stale) == 0 {
+			continue
+		}
+		if err := w.s.gs.PatchEdgeForTenant(e.ID, nil, stale, nil, w.s.tenant); err != nil {
+			return fmt.Errorf("graph: drop stale match: %w", err)
+		}
+	}
+	return nil
 }
 
 // openCollection writes the Collection node with status open. A Collection
@@ -316,6 +364,16 @@ func (s *Store) write(p *plan) error {
 	// no reader sees coverage on an open Collection or a complete one without.
 	if p.meta != nil {
 		if _, err := nw.put(LabelMeta, Key(LabelMeta, "cve"), p.meta); err != nil {
+			return err
+		}
+	}
+	if p.meta != nil {
+		// Meta moved to this basis, so no reader trusts another basis again.
+		basis, err := p.meta["basis"].AsString()
+		if err != nil {
+			return errors.New("graph: the Meta plan has no basis")
+		}
+		if err := nw.dropOtherBases(basis); err != nil {
 			return err
 		}
 	}

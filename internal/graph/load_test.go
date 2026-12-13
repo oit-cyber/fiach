@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -664,13 +665,23 @@ func TestLoad_SoftwareMatchesBundle(t *testing.T) {
 	got := map[string]hit{} // "software name -> CVE" to match and rule
 	for _, ed := range e.edges(EdgeAffectedBy) {
 		from, to := e.endpoints(ed)
-		got[str(from.Properties, "name")+" -> "+str(to.Properties, "id")] = hit{str(ed.Properties, "match"), str(ed.Properties, "rule")}
-		if str(ed.Properties, "cve_basis") != basisOf(commitOne) || str(ed.Properties, "cve_id") != str(to.Properties, "id") {
-			t.Errorf("AFFECTED_BY edge carries cve_basis %q, cve_id %q", str(ed.Properties, "cve_basis"), str(ed.Properties, "cve_id"))
+		var h struct {
+			Match string `json:"match"`
+			Rule  string `json:"rule"`
+		}
+		if err := json.Unmarshal(ed.Properties["match_"+basisOf(commitOne)].Data, &h); err != nil {
+			t.Errorf("AFFECTED_BY edge has no match for the basis of commit one: %v", err)
+		}
+		got[str(from.Properties, "name")+" -> "+str(to.Properties, "id")] = hit{h.Match, h.Rule}
+		if str(ed.Properties, "cve_id") != str(to.Properties, "id") {
+			t.Errorf("AFFECTED_BY edge carries cve_id %q", str(ed.Properties, "cve_id"))
 		}
 		if str(to.Properties, "id") == "CVE-2099-0100" {
-			if fixed := listOf[string](t, ed.Properties, "fixed_in"); !slices.Equal(fixed, []string{"2.0.0"}) {
-				t.Errorf("fixed_in = %v", fixed)
+			var h struct {
+				FixedIn []string `json:"fixed_in"`
+			}
+			if err := json.Unmarshal(ed.Properties["match_"+basisOf(commitOne)].Data, &h); err != nil || !slices.Equal(h.FixedIn, []string{"2.0.0"}) {
+				t.Errorf("fixed_in = %v (err %v)", h.FixedIn, err)
 			}
 		}
 	}
@@ -693,14 +704,22 @@ func TestLoad_SoftwareMatchesBundle(t *testing.T) {
 	if v == nil {
 		t.Fatal("no Vulnerability CVE-2099-0100")
 	}
-	if got := listOf[string](t, v.Properties, "solutions"); !slices.Equal(got, []string{"Upgrade Example Editor."}) {
-		t.Errorf("solutions = %v", got)
+	var text struct {
+		Solutions   []string `json:"solutions"`
+		Workarounds []string `json:"workarounds"`
+		References  []string `json:"references"`
 	}
-	if got := listOf[string](t, v.Properties, "workarounds"); !slices.Equal(got, []string{"Disable macros."}) {
-		t.Errorf("workarounds = %v", got)
+	if err := json.Unmarshal(v.Properties["text_"+basisOf(commitOne)].Data, &text); err != nil {
+		t.Fatalf("the text of the basis: %v", err)
 	}
-	if got := listOf[string](t, v.Properties, "references"); !slices.Equal(got, []string{"https://example.invalid/a"}) {
-		t.Errorf("references = %v", got)
+	if !slices.Equal(text.Solutions, []string{"Upgrade Example Editor."}) {
+		t.Errorf("solutions = %v", text.Solutions)
+	}
+	if !slices.Equal(text.Workarounds, []string{"Disable macros."}) {
+		t.Errorf("workarounds = %v", text.Workarounds)
+	}
+	if !slices.Equal(text.References, []string{"https://example.invalid/a"}) {
+		t.Errorf("references = %v", text.References)
 	}
 
 	meta := e.node(LabelMeta, "cve")
@@ -787,6 +806,19 @@ func (e *loadEnv) cveOf(name, version string) CVEResult {
 	return res
 }
 
+// staleEdges counts the AFFECTED_BY edges that hold no match for the basis.
+// Such an edge stays in the store and no reader trusts it.
+func (e *loadEnv) staleEdges(basis string) int {
+	e.t.Helper()
+	n := 0
+	for _, ed := range e.edges(EdgeAffectedBy) {
+		if _, ok := ed.Properties["match_"+basis]; !ok {
+			n++
+		}
+	}
+	return n
+}
+
 func cveIDs(r CVEResult) []string {
 	var ids []string
 	for _, m := range r.Matches {
@@ -850,13 +882,7 @@ func TestLoad_CVEResultIsTiedToItsBundle(t *testing.T) {
 		if !v.Checked || len(v.Matches) != 0 {
 			t.Errorf("viewer = %+v, want checked at the new commit with no match", v)
 		}
-		stale := 0
-		for _, ed := range e.edges(EdgeAffectedBy) {
-			if str(ed.Properties, "cve_basis") == basisOf(commitOne) {
-				stale++
-			}
-		}
-		if stale == 0 {
+		if e.staleEdges(basisOf(commitTwo)) == 0 {
 			t.Error("control: no stale AFFECTED_BY edge is left, so the test does not show that stale edges are ignored")
 		}
 	})
@@ -1004,13 +1030,7 @@ func TestLoad_CVEBasisFollowsTheAliasTable(t *testing.T) {
 	if r := e.cveOf("Example Editor", "1.5.0"); !r.Checked || len(r.Matches) != 0 {
 		t.Errorf("editor = %+v, want checked with no match: the old alias edge is stale", r)
 	}
-	stale := 0
-	for _, ed := range e.edges(EdgeAffectedBy) {
-		if str(ed.Properties, "cve_basis") == basisOf(commitOne, sum(rawOne)) {
-			stale++
-		}
-	}
-	if stale == 0 {
+	if e.staleEdges(basisOf(commitOne, sum(rawTwo))) == 0 {
 		t.Error("control: the old edge is gone, so the test does not show that a stale edge is ignored")
 	}
 	// A load with aliases and no hash, or a hash and no aliases, is refused.
@@ -1021,6 +1041,57 @@ func TestLoad_CVEBasisFollowsTheAliasTable(t *testing.T) {
 	in.Aliases, in.AliasesSHA256 = nil, sum(rawTwo)
 	if _, err := e.s.Load(in); err == nil {
 		t.Error("a hash with no aliases was accepted")
+	}
+}
+
+// A load with a newer bundle that stops before Meta must not change what the
+// trusted bundle shows: the remediation text, and the edge that carries the
+// match, belong to the basis that Meta names.
+func TestLoad_StoppedLoadKeepsTheTrustedCVEText(t *testing.T) {
+	const recEditorNew = `{"id":"CVE-2099-0100","affected":[{"source":"cna","vendor":"Example Software","product":"Example Editor","versions":[{"version":"1.0.0","status":"affected","lessThan":"3.0.0","versionType":"semver"}]}],"solutions":["Upgrade to the new build."],"workarounds":["Block the new macro."],"references":["https://example.invalid/new"]}`
+	e := newLoadEnv(t)
+	b1, _, _ := bundleAt(t, commitOne, recEditor)
+	in := e.input(e.ref(buildZip(t, wsEng1, baseRows(t)), "WS-ENG-1"))
+	in.Bundle = b1
+	if _, err := e.s.Load(in); err != nil {
+		t.Fatal(err)
+	}
+	old := e.cveOf("Example Editor", "1.5.0")
+	if len(old.Matches) != 1 || old.Matches[0].Solutions[0] != "Upgrade Example Editor." || old.Matches[0].FixedIn[0] != "2.0.0" {
+		t.Fatalf("control: result = %+v", old)
+	}
+	b2, _, _ := bundleAt(t, commitTwo, recEditorNew)
+	in.Bundle = b2
+	injected := errors.New("injected")
+	e.s.afterData = func() error { return injected } // after the edges, before the stamps
+	if _, err := e.s.Load(in); !errors.Is(err, injected) {
+		t.Fatalf("Load error = %v", err)
+	}
+	if got := e.cveOf("Example Editor", "1.5.0"); !reflect.DeepEqual(got, old) {
+		t.Errorf("trusted result after a stopped load = %+v, want the old result %+v", got, old)
+	}
+	// Positive control: the new text is in the store, so the check can fail.
+	vuln := e.node(LabelVulnerability, "CVE-2099-0100")
+	if _, ok := vuln.Properties["text_"+basisOf(commitTwo)]; !ok {
+		t.Error("control: the stopped load wrote no text for the new basis")
+	}
+	// The rerun moves Meta, shows the new text and drops the old basis.
+	e.s.afterData = nil
+	if _, err := e.s.Load(in); err != nil {
+		t.Fatal(err)
+	}
+	got := e.cveOf("Example Editor", "1.5.0")
+	if len(got.Matches) != 1 || got.Matches[0].Solutions[0] != "Upgrade to the new build." || got.Matches[0].FixedIn[0] != "3.0.0" {
+		t.Errorf("after the rerun = %+v, want the new text", got)
+	}
+	vuln = e.node(LabelVulnerability, "CVE-2099-0100")
+	if _, ok := vuln.Properties["text_"+basisOf(commitOne)]; ok {
+		t.Error("the old basis text is still on the Vulnerability node after Meta moved")
+	}
+	for _, ed := range e.edges(EdgeAffectedBy) {
+		if _, ok := ed.Properties["match_"+basisOf(commitOne)]; ok {
+			t.Error("the old basis match is still on the edge after Meta moved")
+		}
 	}
 }
 

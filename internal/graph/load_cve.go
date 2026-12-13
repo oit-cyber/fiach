@@ -111,15 +111,23 @@ func (l *loader) addMatches(s *Store) error {
 		return errors.New("graph: the CVE bundle gave no end record or no commit")
 	}
 	commit := storage.StringValue(end.Commit)
-	basis := storage.StringValue(cveBasis(end.Commit, l.in.AliasesSHA256))
+	basisText := cveBasis(end.Commit, l.in.AliasesSHA256)
+	basis := storage.StringValue(basisText)
 
+	// The remediation text and the match are stored under the basis. A load
+	// that stops before Meta adds a property for its own basis and leaves the
+	// one that the trusted basis reads (see CVEResultOf).
 	for _, id := range slices.Sorted(maps.Keys(infos)) {
 		info := infos[id]
+		text, err := listValue(cveText{
+			Solutions: nonNil(info.solutions), Workarounds: nonNil(info.workarounds), References: nonNil(info.references),
+		})
+		if err != nil {
+			return err
+		}
 		l.p.node(LabelVulnerability, Key(LabelVulnerability, id), map[string]storage.Value{
-			"id":          storage.StringValue(id),
-			"solutions":   mustList(nonNil(info.solutions)),
-			"workarounds": mustList(nonNil(info.workarounds)),
-			"references":  mustList(nonNil(info.references)),
+			"id":                storage.StringValue(id),
+			textProp(basisText): text,
 		})
 	}
 	for _, key := range keys {
@@ -131,12 +139,13 @@ func (l *loader) addMatches(s *Store) error {
 	for _, m := range matches {
 		from := nodeID{LabelSoftware, m.software}
 		to := nodeID{LabelVulnerability, Key(LabelVulnerability, m.cve)}
+		hit, err := listValue(cveHit{Match: m.match.Status, Rule: m.match.Rule, FixedIn: nonNil(m.match.FixedIn)})
+		if err != nil {
+			return err
+		}
 		l.p.plainEdge(EdgeAffectedBy, from, to, map[string]storage.Value{
-			"match":     storage.StringValue(m.match.Status),
-			"rule":      storage.StringValue(m.match.Rule),
-			"fixed_in":  mustList(nonNil(m.match.FixedIn)),
-			"cve_id":    storage.StringValue(m.cve),
-			"cve_basis": basis,
+			"cve_id":             storage.StringValue(m.cve),
+			matchProp(basisText): hit,
 		})
 	}
 	l.p.meta = map[string]storage.Value{
@@ -149,6 +158,31 @@ func (l *loader) addMatches(s *Store) error {
 	l.sum.CVE = true
 	l.sum.Vulnerabilities = len(infos)
 	return nil
+}
+
+// Property names that hold a value for one basis. A stored match and the
+// text of a CVE are kept per basis, so that a load which stops before Meta
+// cannot change what the trusted basis shows.
+const (
+	textPrefix  = "text_"  // on a Vulnerability node
+	matchPrefix = "match_" // on an AFFECTED_BY edge
+)
+
+func textProp(basis string) string  { return textPrefix + basis }
+func matchProp(basis string) string { return matchPrefix + basis }
+
+// cveText is the remediation text of one CVE for one basis.
+type cveText struct {
+	Solutions   []string `json:"solutions"`
+	Workarounds []string `json:"workarounds"`
+	References  []string `json:"references"`
+}
+
+// cveHit is how one product matched one CVE for one basis.
+type cveHit struct {
+	Match   string   `json:"match"`
+	Rule    string   `json:"rule"`
+	FixedIn []string `json:"fixed_in"`
 }
 
 // cveBasis is the key that a stored CVE result is trusted by: the hex SHA-256

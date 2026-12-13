@@ -2,6 +2,7 @@ package graph
 
 import (
 	"cmp"
+	"encoding/json/v2"
 	"errors"
 	"slices"
 
@@ -82,10 +83,11 @@ func (s *Store) CVEResultOf(software uint64) (CVEResult, error) {
 		if e.Type != EdgeAffectedBy {
 			continue
 		}
-		if got, err := e.Properties["cve_basis"].AsString(); err != nil || got != basis {
+		// An edge is trusted only if it holds a match for the basis of Meta.
+		if _, ok := e.Properties[matchProp(basis)]; !ok {
 			continue
 		}
-		m, err := s.cveMatch(e)
+		m, err := s.cveMatch(e, basis)
 		if err != nil {
 			return CVEResult{}, err
 		}
@@ -95,35 +97,27 @@ func (s *Store) CVEResultOf(software uint64) (CVEResult, error) {
 	return res, nil
 }
 
-func (s *Store) cveMatch(e *storage.Edge) (CVEMatch, error) {
+func (s *Store) cveMatch(e *storage.Edge, basis string) (CVEMatch, error) {
 	bad := errors.New("graph: an AFFECTED_BY edge or its Vulnerability node has a bad property")
 	v, err := s.gs.GetNodeForTenant(e.ToNodeID, s.tenant)
 	if err != nil {
 		return CVEMatch{}, bad
 	}
 	var m CVEMatch
-	for _, f := range []struct {
-		props map[string]storage.Value
-		name  string
-		dst   *string
-	}{
-		{v.Properties, "id", &m.CVE}, {e.Properties, "match", &m.Status}, {e.Properties, "rule", &m.Rule},
-	} {
-		if *f.dst, err = f.props[f.name].AsString(); err != nil {
-			return CVEMatch{}, bad
-		}
+	if m.CVE, err = v.Properties["id"].AsString(); err != nil {
+		return CVEMatch{}, bad
 	}
-	for _, f := range []struct {
-		props map[string]storage.Value
-		name  string
-		dst   *[]string
-	}{
-		{e.Properties, "fixed_in", &m.FixedIn}, {v.Properties, "solutions", &m.Solutions},
-		{v.Properties, "workarounds", &m.Workarounds}, {v.Properties, "references", &m.References},
-	} {
-		if *f.dst, err = decodeStrings(f.props[f.name]); err != nil {
-			return CVEMatch{}, bad
-		}
+	var hit cveHit
+	var text cveText
+	if err := json.Unmarshal(e.Properties[matchProp(basis)].Data, &hit); err != nil {
+		return CVEMatch{}, bad
 	}
+	// The edge is trusted, and the text of the same basis was written before
+	// it. Missing text is a broken store, not an empty text.
+	if err := json.Unmarshal(v.Properties[textProp(basis)].Data, &text); err != nil {
+		return CVEMatch{}, bad
+	}
+	m.Status, m.Rule, m.FixedIn = hit.Match, hit.Rule, hit.FixedIn
+	m.Solutions, m.Workarounds, m.References = text.Solutions, text.Workarounds, text.References
 	return m, nil
 }
