@@ -24,20 +24,28 @@ type hostInfo struct {
 	id                   uint64
 	key, assetID, zone   string
 	ot, critical, listed bool
+	// zones are the zone IDs of the IN_ZONE edges, sorted. A Host can be in
+	// more than one: its inventory zone column and the zone prefix of each
+	// address. The zone property keeps only the primary one. zoneOT is true
+	// when any of them has class OT.
+	zones  []string
+	zoneOT bool
 }
 
-// zoneName is the zone of the host for a query. A host with no zone is in the
-// zone "unknown".
-func (h *hostInfo) zoneName() string {
-	if h.zone == "" {
-		return unknownZone
+// zoneSet is the sorted zones of the host for a query. A host in no zone is
+// in the zone "unknown".
+func (h *hostInfo) zoneSet() []string {
+	if len(h.zones) == 0 {
+		return []string{unknownZone}
 	}
-	return h.zone
+	return h.zones
 }
 
 // unknownPeer is a Host that neither the inventory nor a zone prefix holds.
 // It is OT for the containment rule and is never an OT target of a query.
-func (h *hostInfo) unknownPeer() bool { return !h.listed && h.zoneName() == unknownZone }
+func (h *hostInfo) unknownPeer() bool {
+	return !h.listed && (h.zone == "" || h.zone == unknownZone)
+}
 
 // otTarget is a Host that is OT by the class rule and is in the inventory or
 // in a zone.
@@ -121,8 +129,31 @@ func (w *walker) hostFromNode(n *storage.Node) (*hostInfo, error) {
 		contradicted = len(by) > 0
 	}
 	h.ot = propString(n.Properties, "class") != "IT" || contradicted
+	if err := w.readZones(h); err != nil {
+		return nil, err
+	}
 	w.hosts[n.ID], w.byKey[key] = h, h
 	return h, nil
+}
+
+// readZones fills the zone set of a host from its IN_ZONE edges. These are
+// register edges with no parts, so they are always visible.
+func (w *walker) readZones(h *hostInfo) error {
+	edges, err := w.v.VisibleOutgoing(h.id, EdgeInZone)
+	if err != nil {
+		return err
+	}
+	for _, e := range edges {
+		z, err := w.s.gs.GetNodeForTenant(e.ToNodeID, w.s.tenant)
+		if err != nil {
+			return errors.New("graph: read a Zone node")
+		}
+		h.zones = append(h.zones, propString(z.Properties, "id"))
+		h.zoneOT = h.zoneOT || propString(z.Properties, "class") == "OT"
+	}
+	slices.Sort(h.zones)
+	h.zones = slices.Compact(h.zones)
+	return nil
 }
 
 func (w *walker) host(id uint64) (*hostInfo, error) {
@@ -358,29 +389,41 @@ func (w *walker) pathTo(src, target uint64, steps map[uint64]step) (Path, error)
 			return Path{}, err
 		}
 		p.Hops[i] = Hop{From: prev.key, To: next.key, Edge: e.typ, Detail: e.detail, Refs: e.refs}
-		if a, b := prev.zoneName(), next.zoneName(); a != b {
-			p.ZoneCrossings = append(p.ZoneCrossings, a+" -> "+b)
+		p.ZoneCrossings = append(p.ZoneCrossings, crossings(prev, next)...)
+		// The end of a path is no stepping stone, so it does not count.
+		if i < len(edges)-1 && next.unknownPeer() {
+			p.ViaUnknownPeer = true
 		}
 		prev = next
 	}
 	return p, nil
 }
 
-// zoneNodes returns the zone ID of each Zone node by node ID, and the class
-// of each zone by zone ID. The zone nodes are register data, so a label scan
-// is safe here.
-func (w *walker) zoneNodes() (idByNode map[uint64]string, classByID map[string]string, err error) {
+// crossings names each zone that a hop enters: a zone of the far host that
+// the near host is not in, in sorted order. The text is "from -> to", and
+// from holds all zones of the near host, joined by a comma.
+func crossings(from, to *hostInfo) []string {
+	var out []string
+	for _, z := range to.zoneSet() {
+		if !slices.Contains(from.zoneSet(), z) {
+			out = append(out, strings.Join(from.zoneSet(), ",")+" -> "+z)
+		}
+	}
+	return out
+}
+
+// zoneIDs returns the zone ID of each Zone node, by node ID. The zone nodes
+// are register data, so a label scan is safe here.
+func (w *walker) zoneIDs() (map[uint64]string, error) {
 	nodes, err := w.s.gs.GetNodesByLabelForTenant(w.s.tenant, LabelZone)
 	if err != nil {
-		return nil, nil, errors.New("graph: read Zone nodes")
+		return nil, errors.New("graph: read Zone nodes")
 	}
-	idByNode, classByID = map[uint64]string{}, map[string]string{}
+	out := map[uint64]string{}
 	for _, n := range nodes {
-		id := propString(n.Properties, "id")
-		idByNode[n.ID] = id
-		classByID[id] = propString(n.Properties, "class")
+		out[n.ID] = propString(n.Properties, "id")
 	}
-	return idByNode, classByID, nil
+	return out, nil
 }
 
 // coverage maps the complete Collections of each host that the query looked

@@ -45,20 +45,30 @@ type Hop struct {
 }
 
 // Path is a shortest path from Source to Target, as Host keys. A zone
-// crossing is "from zone -> to zone", in path order.
+// crossing is "from zones -> entered zone", in path order. A host in more
+// than one zone gives one crossing for each zone that the hop enters, in
+// sorted order. ViaUnknownPeer is true when an unknown peer is a stepping
+// stone of the path, not its end: two collections can share one internet
+// address, so the report must say that a path is joined there.
 type Path struct {
 	Source, Target string
 	Hops           []Hop
 	ZoneCrossings  []string
+	ViaUnknownPeer bool
 }
 
 // Bridge is an account that reaches IT hosts and OT hosts. Account and the
-// hosts are keys. OTHosts holds the OT hosts that the account logged on to,
-// and the OT hosts that a host it logged on to has a FLOWS_TO edge into.
+// hosts are keys. OTHosts holds the OT targets that the account logged on to,
+// and the OT targets that a host it logged on to has a FLOWS_TO edge into.
+// ITRefs are the LOGGED_ON references of the IT hosts. OTRefs are the
+// LOGGED_ON references of the OT hosts and the FLOWS_TO references of each
+// flow into an OT host. Each list holds at most 16, shared as equally as
+// possible between the hosts, so that every OT host keeps evidence while
+// there are 16 or fewer hosts.
 type Bridge struct {
 	Account          string
 	ITHosts, OTHosts []string
-	Refs             []evidence.Ref
+	ITRefs, OTRefs   []evidence.Ref
 }
 
 // UndeclaredFlow is one service of a FLOWS_TO edge between two zones that the
@@ -90,10 +100,13 @@ type Result struct {
 	Flows        []UndeclaredFlow
 	Vulns        []VulnPath
 	UnknownPeers []Path
-	Capped       bool
-	Coverage     []HostCoverage
-	CVE          cve.End
-	Unchecked    []string
+	// Capped: a list of paths, bridges, flows or vulns was cut to Max.
+	// PeersCapped: UnknownPeers was cut to Max.
+	Capped      bool
+	PeersCapped bool
+	Coverage    []HostCoverage
+	CVE         cve.End
+	Unchecked   []string
 }
 
 // begin checks the limits and opens the one View that a query uses.
@@ -117,6 +130,8 @@ func (w *walker) finish(res Result) (Result, error) {
 	}
 	res.Coverage = cov
 	if meta := w.v.meta; meta != nil {
+		// Meta holds no end marker: it is the bundle format name.
+		res.CVE.End = cve.Format
 		res.CVE.Commit = propString(meta.Properties, "commit")
 		res.CVE.Date = propString(meta.Properties, "date")
 		for name, dst := range map[string]*int{"records": &res.CVE.Records, "unparsed": &res.CVE.Unparsed} {
@@ -207,10 +222,8 @@ func (s *Store) ReachOT(l Limits) (Result, error) {
 }
 
 func (w *walker) finishPaths(res Result, l Limits, paths, unknown []Path) (Result, error) {
-	var c1, c2 bool
-	res.Paths, c1 = capList(paths, l.Max)
-	res.UnknownPeers, c2 = capList(unknown, l.Max)
-	res.Capped = c1 || c2
+	res.Paths, res.Capped = capList(paths, l.Max)
+	res.UnknownPeers, res.PeersCapped = capList(unknown, l.Max)
 	return w.finish(res)
 }
 
@@ -280,25 +293,25 @@ func (w *walker) hostByKey(key string) (*hostInfo, error) {
 	return nil, errors.New("graph: a path names a Host that the query did not read")
 }
 
-// accountUse is what one account did, as the LOGGED_ON edges say.
+// accountUse is what one account did, as the LOGGED_ON edges say: the hosts
+// and the references of its logons on each host.
 type accountUse struct {
 	hosts map[uint64]*hostInfo
-	refs  []evidence.Ref
+	refs  map[uint64][]evidence.Ref
 }
 
 // CredentialBridge answers: which accounts logged on to an IT host and to an
-// OT host, or to a host with a FLOWS_TO edge into an OT zone. It takes one
-// hop from the account each way, and so does no path search.
+// OT host, or to a host with a FLOWS_TO edge into an OT host. It takes one
+// hop from the account each way, and so does no path search. An OT host is an
+// OT target as ReachOT says (OT by the class rule, in the inventory or in a
+// zone), or a host in a zone of class OT. An unverified collected host and
+// any other unknown peer is no OT target and no IT host.
 func (s *Store) CredentialBridge(l Limits) (Result, error) {
 	w, err := s.begin(l)
 	if err != nil {
 		return Result{}, err
 	}
 	hosts, err := w.candidates()
-	if err != nil {
-		return Result{}, err
-	}
-	_, zoneClass, err := w.zoneNodes()
 	if err != nil {
 		return Result{}, err
 	}
@@ -311,7 +324,7 @@ func (s *Store) CredentialBridge(l Limits) (Result, error) {
 		for _, e := range edges {
 			use := accounts[e.FromNodeID]
 			if use == nil {
-				use = &accountUse{hosts: map[uint64]*hostInfo{}}
+				use = &accountUse{hosts: map[uint64]*hostInfo{}, refs: map[uint64][]evidence.Ref{}}
 				accounts[e.FromNodeID] = use
 			}
 			use.hosts[h.id] = h
@@ -319,12 +332,16 @@ func (s *Store) CredentialBridge(l Limits) (Result, error) {
 			if err != nil {
 				return Result{}, err
 			}
-			use.refs = append(use.refs, refs...)
+			use.refs[h.id] = append(use.refs[h.id], refs...)
 		}
 	}
+	ids, err := w.sortedAccounts(accounts)
+	if err != nil {
+		return Result{}, err
+	}
 	var bridges []Bridge
-	for _, id := range sortedKeysOfAccounts(w, accounts) {
-		b, ok, err := w.bridgeOf(id, accounts[id], zoneClass)
+	for _, id := range ids {
+		b, ok, err := w.bridgeOf(id, accounts[id])
 		if err != nil {
 			return Result{}, err
 		}
@@ -333,39 +350,66 @@ func (s *Store) CredentialBridge(l Limits) (Result, error) {
 		}
 	}
 	res := Result{Query: "credential-bridge"}
-	var capped bool
-	res.Bridges, capped = capList(bridges, l.Max)
-	res.Capped = capped
+	res.Bridges, res.Capped = capList(bridges, l.Max)
 	return w.finish(res)
 }
 
-// sortedKeysOfAccounts returns the account node IDs in the order of their keys.
-func sortedKeysOfAccounts(w *walker, accounts map[uint64]*accountUse) []uint64 {
+// sortedAccounts returns the account node IDs in the order of their keys.
+func (w *walker) sortedAccounts(accounts map[uint64]*accountUse) ([]uint64, error) {
 	keys := map[uint64]string{}
 	for id := range accounts {
-		if n, err := w.s.gs.GetNodeForTenant(id, w.s.tenant); err == nil {
-			keys[id] = propString(n.Properties, keyProperty)
+		n, err := w.s.gs.GetNodeForTenant(id, w.s.tenant)
+		if err != nil {
+			return nil, errors.New("graph: read an Account node")
 		}
+		keys[id] = propString(n.Properties, keyProperty)
 	}
 	ids := slices.Collect(maps.Keys(accounts))
 	slices.SortFunc(ids, func(a, b uint64) int { return cmp.Or(cmp.Compare(keys[a], keys[b]), cmp.Compare(a, b)) })
-	return ids
+	return ids, nil
 }
 
-func (w *walker) bridgeOf(account uint64, use *accountUse, zoneClass map[string]string) (Bridge, bool, error) {
+// bridgeSide holds the hosts of one side of a bridge and the evidence of
+// each, by host key.
+type bridgeSide map[string][]evidence.Ref
+
+func (b bridgeSide) add(key string, refs []evidence.Ref) { b[key] = append(b[key], refs...) }
+
+// refs returns at most maxEdgeRefs references: one from each host in key
+// order, then the next from each host, and so on.
+func (b bridgeSide) refs() []evidence.Ref {
+	var out []evidence.Ref
+	keys := slices.Sorted(maps.Keys(b))
+	for round := 0; len(out) < maxEdgeRefs; round++ {
+		added := false
+		for _, k := range keys {
+			if round < len(b[k]) && len(out) < maxEdgeRefs {
+				out = append(out, b[k][round])
+				added = true
+			}
+		}
+		if !added {
+			break
+		}
+	}
+	return out
+}
+
+func (w *walker) bridgeOf(account uint64, use *accountUse) (Bridge, bool, error) {
 	n, err := w.s.gs.GetNodeForTenant(account, w.s.tenant)
 	if err != nil {
 		return Bridge{}, false, errors.New("graph: read an Account node")
 	}
-	it, ot := map[string]bool{}, map[string]bool{}
+	it, ot := bridgeSide{}, bridgeSide{}
 	for _, h := range use.hosts {
-		if h.ot {
-			ot[h.key] = true
-		} else {
-			it[h.key] = true
+		switch {
+		case h.otTarget():
+			ot.add(h.key, use.refs[h.id])
+		case !h.ot:
+			it.add(h.key, use.refs[h.id])
 		}
-		// A host that flows into an OT zone is a way into OT even when the
-		// account never logged on to the OT side.
+		// A host that flows into an OT host is a way into OT even when the
+		// account never logged on to the OT side. The flow is the evidence.
 		edges, err := w.v.VisibleOutgoing(h.id, EdgeFlowsTo)
 		if err != nil {
 			return Bridge{}, false, err
@@ -376,18 +420,23 @@ func (w *walker) bridgeOf(account uint64, use *accountUse, zoneClass map[string]
 				return Bridge{}, false, err
 			}
 			w.touched[far.id] = true
-			if far.ot && zoneClass[far.zone] == "OT" {
-				ot[far.key] = true
+			if !far.otTarget() && !far.zoneOT {
+				continue
 			}
+			refs, err := decodeRefs(e)
+			if err != nil {
+				return Bridge{}, false, err
+			}
+			ot.add(far.key, refs)
 		}
 	}
 	if len(it) == 0 || len(ot) == 0 {
 		return Bridge{}, false, nil
 	}
-	refs, _ := capList(use.refs, maxEdgeRefs)
 	return Bridge{
 		Account: propString(n.Properties, keyProperty),
-		ITHosts: slices.Sorted(maps.Keys(it)), OTHosts: slices.Sorted(maps.Keys(ot)), Refs: refs,
+		ITHosts: slices.Sorted(maps.Keys(it)), OTHosts: slices.Sorted(maps.Keys(ot)),
+		ITRefs: it.refs(), OTRefs: ot.refs(),
 	}, true, nil
 }
 
@@ -430,7 +479,8 @@ func (s *Store) UndeclaredConduits(l Limits) (Result, error) {
 		}
 	}
 	slices.SortFunc(flows, func(a, b UndeclaredFlow) int {
-		return cmp.Or(cmp.Compare(a.From, b.From), cmp.Compare(a.To, b.To), cmp.Compare(a.Service, b.Service))
+		return cmp.Or(cmp.Compare(a.From, b.From), cmp.Compare(a.To, b.To),
+			cmp.Compare(a.FromZone, b.FromZone), cmp.Compare(a.ToZone, b.ToZone), cmp.Compare(a.Service, b.Service))
 	})
 	res := Result{Query: "undeclared-conduit"}
 	res.Flows, res.Capped = capList(flows, l.Max)
@@ -440,7 +490,7 @@ func (s *Store) UndeclaredConduits(l Limits) (Result, error) {
 // declaredConduits returns the services of each conduit, by "from zone" and
 // "to zone" as a pair.
 func (w *walker) declaredConduits() (map[[2]string]map[string]bool, error) {
-	zoneID, _, err := w.zoneNodes()
+	zoneID, err := w.zoneIDs()
 	if err != nil {
 		return nil, err
 	}
@@ -462,7 +512,8 @@ func (w *walker) declaredConduits() (map[[2]string]map[string]bool, error) {
 }
 
 // undeclared returns the services of one FLOWS_TO edge that no conduit
-// declares. A flow inside one known zone is no crossing.
+// declares, one row for each pair of different zones from the zone sets of
+// the two ends. A flow inside one known zone is no crossing.
 func (w *walker) undeclared(e *storage.Edge, declared map[[2]string]map[string]bool) ([]UndeclaredFlow, error) {
 	from, err := w.host(e.FromNodeID)
 	if err != nil {
@@ -473,11 +524,6 @@ func (w *walker) undeclared(e *storage.Edge, declared map[[2]string]map[string]b
 		return nil, err
 	}
 	w.touched[from.id], w.touched[to.id] = true, true
-	fz, tz := from.zoneName(), to.zoneName()
-	unknown := fz == unknownZone || tz == unknownZone
-	if fz == tz && !unknown {
-		return nil, nil
-	}
 	services, err := edgeDetail(e)
 	if err != nil {
 		return nil, err
@@ -487,11 +533,19 @@ func (w *walker) undeclared(e *storage.Edge, declared map[[2]string]map[string]b
 		return nil, err
 	}
 	var out []UndeclaredFlow
-	for _, svc := range services {
-		if !unknown && declared[[2]string{fz, tz}][svc] {
-			continue
+	for _, fz := range from.zoneSet() {
+		for _, tz := range to.zoneSet() {
+			unknown := fz == unknownZone || tz == unknownZone
+			if fz == tz && !unknown {
+				continue
+			}
+			for _, svc := range services {
+				if !unknown && declared[[2]string{fz, tz}][svc] {
+					continue
+				}
+				out = append(out, UndeclaredFlow{From: from.key, To: to.key, FromZone: fz, ToZone: tz, Service: svc, Refs: refs})
+			}
 		}
-		out = append(out, UndeclaredFlow{From: from.key, To: to.key, FromZone: fz, ToZone: tz, Service: svc, Refs: refs})
 	}
 	return out, nil
 }
