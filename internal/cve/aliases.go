@@ -68,10 +68,13 @@ func LoadAliases(r io.Reader) (*Aliases, error) {
 		return nil, err
 	}
 
-	cr := csv.NewReader(bytes.NewReader(data))
+	// The digest names the exact input bytes. A spreadsheet program often
+	// saves CSV with a UTF-8 byte-order mark: the parse drops one mark, as
+	// the inventory and zone loaders do.
+	sum := sha256.Sum256(data)
+	cr := csv.NewReader(bytes.NewReader(bytes.TrimPrefix(data, []byte("\ufeff"))))
 	cr.FieldsPerRecord = len(requiredAliasHeader)
 	cr.ReuseRecord = true
-	sum := sha256.Sum256(data)
 	a := &Aliases{m: map[aliasKey]aliasValue{}, sha256: hex.EncodeToString(sum[:])}
 	for n := 0; ; n++ {
 		rec, err := cr.Read()

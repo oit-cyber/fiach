@@ -46,7 +46,6 @@ func TestLoadAliases_Rejects(t *testing.T) {
 	cases := map[string]string{
 		"empty file":     "",
 		"wrong header":   "source,publisher,name,vendor,product\n",
-		"bom":            "\xef\xbb\xbf" + aliasHeader,
 		"short row":      aliasHeader + "a,b,c,d\n",
 		"long row":       aliasHeader + "a,b,c,d,e,f\n",
 		"empty cell":     aliasHeader + "a,b," + secret + ",,e\n",
@@ -55,6 +54,7 @@ func TestLoadAliases_Rejects(t *testing.T) {
 		"blank line":     aliasHeader + "a,b,c,d,e\n\na,b,z,d,e\n",
 		"bad quote":      aliasHeader + "a,b,\"" + secret + ",d,e\n",
 		"invalid utf8":   aliasHeader + "a,b,\xff" + secret + ",d,e\n",
+		"two boms":       "\xef\xbb\xbf\xef\xbb\xbf" + aliasHeader,
 		"nul byte":       aliasHeader + "a,b,c" + secret + "\x00,d,e\n",
 		"quoted newline": aliasHeader + "a,b,\"c\n" + secret + "\",d,e\n",
 	}
@@ -165,5 +165,23 @@ func TestLoadAliases_LinuxRowsNeedNoPublisher(t *testing.T) {
 		if _, err := LoadAliases(stringsReader(aliasHeader + row)); !errors.Is(err, ErrAliases) {
 			t.Errorf("%s: err = %v, want ErrAliases", name, err)
 		}
+	}
+}
+
+// A spreadsheet program often saves CSV with a UTF-8 byte-order mark. The
+// loader strips one mark, as the inventory and zone loaders do. The digest
+// still names the exact input bytes, mark included.
+func TestLoadAliases_StripsAByteOrderMark(t *testing.T) {
+	in := "\xef\xbb\xbf" + aliasHeader + "software,Acme,Studio,Example Controls,exampleplc\n"
+	a, err := LoadAliases(stringsReader(in))
+	if err != nil {
+		t.Fatalf("a file with a byte-order mark: %v", err)
+	}
+	if v, p, ok := a.Lookup("software", "Acme", "Studio"); !ok || v != "Example Controls" || p != "exampleplc" {
+		t.Errorf("lookup = %q %q %v", v, p, ok)
+	}
+	want := sha256.Sum256([]byte(in))
+	if a.SHA256() != hex.EncodeToString(want[:]) {
+		t.Error("SHA256 does not name the input bytes with the mark")
 	}
 }
