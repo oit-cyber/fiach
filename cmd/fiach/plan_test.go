@@ -11,13 +11,16 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/oit-cyber/fiach/internal/actionlog"
 	"github.com/oit-cyber/fiach/internal/approval"
 	"github.com/oit-cyber/fiach/internal/assess"
 	"github.com/oit-cyber/fiach/internal/asset"
+	"github.com/oit-cyber/fiach/internal/detect"
 	"github.com/oit-cyber/fiach/internal/ingest/velociraptor"
 	"github.com/oit-cyber/fiach/internal/plan"
+	"github.com/oit-cyber/fiach/internal/policy"
 	"github.com/oit-cyber/fiach/internal/report"
 )
 
@@ -486,5 +489,38 @@ func TestPublishPlan_NeverReplacesExistingOut(t *testing.T) {
 	}
 	if _, statErr := os.Lstat(e.out + ".tmp"); statErr == nil {
 		t.Fatal("the tmp file remains")
+	}
+}
+
+// The triage policy must never give Auto, in any build, for a finding that
+// passes every other check. The Makefile runs this test with -tags fiach_auto
+// too, where the build check no longer hides a wrong policy.
+func TestTriagePolicy_NeverAuto(t *testing.T) {
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	const hostKey = "client:C.aabbccddeeff0011"
+	f := detect.Finding{
+		ID: strings.Repeat("f", 64), HostKey: hostKey,
+		Target:       detect.Target{Kind: detect.TargetProcess, PID: 4312, ProcessStart: now.Add(-time.Hour)},
+		Rules:        []string{"R"},
+		Confidence:   100,
+		Sources:      []detect.Source{detect.SourceVelociraptorYARA},
+		EvidenceHash: strings.Repeat("e", 64),
+		ObservedAt:   now.Add(-time.Minute),
+		Proposed:     detect.ActionKillProcess,
+	}
+	a := asset.Asset{HostKey: hostKey, ID: "WS-OFF-17", Class: asset.ClassIT, InScope: true, Known: true}
+	// Positive control: with a window limit the same finding passes every
+	// check but the build one, so a wrong triage policy could be seen.
+	open := policy.Policy{MaxEvidenceAge: 24 * time.Hour, WindowLimit: 1, MinConfidence: map[detect.ActionKind]int{detect.ActionKillProcess: 1}}
+	if d := policy.Decide(f, a, open, policy.WindowState{}, now); d.Reason != policy.ReasonAutoNotBuilt && d.Reason != policy.ReasonAllChecksPassed {
+		t.Fatalf("control: reason = %s, want a pass of every check", d.Reason)
+	}
+	d := policy.Decide(f, a, triagePolicy(), policy.WindowState{}, now)
+	if d.Verdict != policy.NeedsApproval {
+		t.Fatalf("verdict = %v (%s), want needs-approval", d.Verdict, d.Reason)
+	}
+	// The policy, not the build tag, holds Auto back.
+	if d.Reason == policy.ReasonAutoNotBuilt || d.Reason == policy.ReasonAllChecksPassed {
+		t.Fatalf("reason = %s: only the build tag holds Auto back", d.Reason)
 	}
 }

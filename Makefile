@@ -10,7 +10,7 @@ build:
 
 test:
 	$(GO) test -count=1 ./...
-	FIACH_EXPECT_AUTO=1 $(GO) test -count=1 -tags fiach_auto ./internal/policy/
+	FIACH_EXPECT_AUTO=1 $(GO) test -count=1 -tags fiach_auto ./internal/policy/ ./cmd/fiach/
 
 race:
 	$(GO) test -race -count=1 ./...

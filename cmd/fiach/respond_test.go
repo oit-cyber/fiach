@@ -415,3 +415,35 @@ func TestApprove_MismatchPrintsBothHashes(t *testing.T) {
 		}
 	}
 }
+
+// A collection from a host that does not match its inventory row is
+// unverified. approve must refuse every item of such a plan and sign nothing.
+func TestApprove_RefusesUnverifiedHost(t *testing.T) {
+	e := newRespondEnv(t)
+	body := string(readFile(t, fixtureInv))
+	const goodID = "9e8d7c6b-5a49-4382-8170-6f5e4d3c2b1a"
+	if !strings.Contains(body, goodID) {
+		t.Fatal("the fixture inventory changed: the host_id is gone")
+	}
+	inv := filepath.Join(e.dir, "inventory-mismatch.csv")
+	if err := os.WriteFile(inv, []byte(strings.Replace(body, goodID, "11111111-2222-4333-8444-555555555555", 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := e.planWith(t, inv, e.out)
+	token := filepath.Join(e.dir, "token.json")
+	for _, it := range s.Body.Items {
+		if it.Verdict == "needs-approval" {
+			t.Fatalf("setup: the host should be unverified, item %s needs approval", it.RequestID)
+		}
+		code, _, stderr := runCLI(e.approveArgs(e.out, inv, e.samKey, it.RequestID, token))
+		if code != exitError {
+			t.Fatalf("item %s: exit %d, stderr %s", it.RequestID, code, stderr)
+		}
+	}
+	if len(s.Body.Items) == 0 {
+		t.Fatal("setup: the plan has no items")
+	}
+	if _, err := os.Lstat(token); err == nil {
+		t.Fatal("a token was written")
+	}
+}

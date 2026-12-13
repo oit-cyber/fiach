@@ -103,13 +103,14 @@ func TestRender_OTRecommendation(t *testing.T) {
 }
 
 // exemptLine reports a line that starts with "never" or "do not" and holds
-// no other clause. A colon or semicolon, or a full stop before the last
-// character, makes it a line with more than one clause.
+// no other clause. A colon, a semicolon, a comma or the word "then", or a
+// full stop before the last character, makes it a line with more than one
+// clause.
 func exemptLine(l string) bool {
 	if !strings.HasPrefix(l, "never") && !strings.HasPrefix(l, "do not") {
 		return false
 	}
-	if strings.ContainsAny(l, ":;") {
+	if strings.ContainsAny(l, ":;,") || strings.Contains(l, " then ") {
 		return false
 	}
 	return !strings.Contains(strings.TrimSuffix(l, "."), ".")
@@ -142,6 +143,9 @@ func TestRender_OTNeverSaysStopOrReboot(t *testing.T) {
 		"Never delay: reboot the asset.",
 		"Never wait. Reboot the asset.",
 		"Do not wait; reboot the asset.",
+		"Never wait, reboot the asset",
+		"Do not wait, then reboot the asset",
+		"Never wait then reboot the asset",
 	} {
 		if !violatesOT(bad) {
 			t.Errorf("positive control: checker must flag %q", bad)
