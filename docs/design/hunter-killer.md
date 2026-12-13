@@ -6,6 +6,12 @@ and are open items.
 
 ## Decisions (Darragh, 2026-12-12)
 
+- **Superseded by [response-sink.md](response-sink.md) (2026-12-13).** Fiach
+  refuses every containment action on an OT or unknown asset and gives a
+  recovery recommendation only. Each IT action needs a signed approval from
+  a second person. Automatic action exists only in a build with the
+  `fiach_auto` tag, which release builds never set. The original decision
+  follows for the record.
 - Containment actions (kill process, quarantine file, isolate host) run
   automatically on IT hosts. On OT assets an operator approves each action
   through site change control. An asset without a positive IT tag is OT.
