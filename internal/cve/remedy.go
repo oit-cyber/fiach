@@ -16,7 +16,9 @@ var controlsOT = []string{
 }
 
 const (
-	patchNoteOT  = "A patch on this asset needs the asset owner's change process and outage window."
+	// PatchNoteOT is the first Patch item of an OT or unknown asset. It is
+	// Fiach's text, and every later Patch item is CNA text.
+	PatchNoteOT  = "A patch on this asset needs the asset owner's change process and outage window."
 	itChangeStep = "Patch in the next change window."
 )
 
@@ -38,7 +40,7 @@ func Remediation(rec Record, m Match, class asset.Class) Remedy {
 	}
 	r.Controls = slices.Clone(controlsOT)
 	if r.OTFirst {
-		r.Patch = append([]string{patchNoteOT}, rec.Solutions...)
+		r.Patch = append([]string{PatchNoteOT}, rec.Solutions...)
 		return r
 	}
 	r.Patch = slices.Clone(rec.Solutions)

@@ -383,3 +383,28 @@ func FuzzEscape(f *testing.F) {
 		}
 	})
 }
+
+// A line of CNA text is labelled as the CNA's, so that a reader does not take
+// it for Fiach's advice. Fiach's own lines carry their own labels.
+func TestMarkdown_LabelsTheCNAText(t *testing.T) {
+	r := vulnResult()
+	r.Vulns[0].Remedy.Patch = []string{cve.PatchNoteOT, "Update Example Controls firmware"}
+	r.Vulns[0].Remedy.Workarounds = []string{"Disable the web service"}
+	out := md(t, r)
+	for _, want := range []string{
+		"CNA solution: `\"Update Example Controls firmware\"`",
+		"CNA workaround: `\"Disable the web service\"`",
+		"Patch note: `\"" + cve.PatchNoteOT + "\"`",
+		"Compensating control: `\"Segment the zone\"`",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the report lacks %q:\n%s", want, out)
+		}
+	}
+	// Positive control: Fiach's own note is not labelled as the CNA's.
+	for _, l := range strings.Split(out, "\n") {
+		if strings.Contains(l, cve.PatchNoteOT) && strings.Contains(l, "CNA") {
+			t.Errorf("a Fiach note is labelled CNA: %q", l)
+		}
+	}
+}

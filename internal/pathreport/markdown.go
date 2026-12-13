@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/oit-cyber/fiach/internal/cve"
 )
 
 // maxEvidenceShown is how many evidence records the Markdown prints for one
@@ -216,14 +218,24 @@ func (r Report) markdownVulns(p printer) {
 	}
 }
 
+// remedyLines prints the remedy. Text that the CNA wrote is labelled so, so
+// that a reader does not take it for advice from Fiach. Fiach's own note is the
+// one Patch item that equals cve.PatchNoteOT.
 func remedyLines(p printer, rm Remedy) {
 	if rm.OTFirst {
 		p("  - Remedy: the host is OT or unknown. Plan the change with the plant owner first.")
 	}
+	for _, item := range rm.Patch {
+		label := "CNA solution"
+		if item == cve.PatchNoteOT {
+			label = "Patch note"
+		}
+		p("  - %s: %s", label, code(item))
+	}
 	for _, g := range []struct {
 		name string
 		list []string
-	}{{"Patch", rm.Patch}, {"Fixed in", rm.FixedIn}, {"Workaround", rm.Workarounds}, {"Compensating control", rm.Controls}} {
+	}{{"Fixed in", rm.FixedIn}, {"CNA workaround", rm.Workarounds}, {"Compensating control", rm.Controls}} {
 		for _, item := range g.list {
 			p("  - %s: %s", g.name, code(item))
 		}
