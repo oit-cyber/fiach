@@ -257,16 +257,22 @@ write_sums() {
 # setting, untracked files. Each of these is asked for here. It prints the
 # physical path of the checkout.
 check_cvelist_dir() {
-	local dir top status hidden
+	local dir top status flags hidden
 	[ -n "${CVELIST_DIR:-}" ] || die "set CVELIST_DIR to a clean cvelistV5 git checkout"
 	[ -d "$CVELIST_DIR" ] || die "CVELIST_DIR is not a folder"
 	dir="$(cd -- "$CVELIST_DIR" && pwd -P)" || die "cannot enter CVELIST_DIR"
 	top="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null)" || die "CVELIST_DIR is not a git checkout"
 	[ "$(cd -- "$top" && pwd -P)" = "$dir" ] || die "CVELIST_DIR is not the top of a git checkout"
-	status="$(git -C "$dir" -c status.showUntrackedFiles=all status --porcelain --ignored=matching --untracked-files=all)" ||
+	# submodule.<name>.ignore=all and core.fileMode=false hide a changed
+	# submodule and a mode change, so both are set here.
+	status="$(git -C "$dir" -c status.showUntrackedFiles=all -c core.fileMode=true status --porcelain \
+		--ignored=matching --untracked-files=all --ignore-submodules=none)" ||
 		die "git status failed in CVELIST_DIR"
 	[ -z "$status" ] || die "CVELIST_DIR has local changes or untracked files"
-	hidden="$(git -C "$dir" ls-files -v | grep -E '^[a-zS]')" || [ "$?" -eq 1 ] || die "git ls-files failed in CVELIST_DIR"
+	# Captured in its own step: in a pipeline, a failed git and a grep with no
+	# match would pass as "no hidden files".
+	flags="$(git -C "$dir" ls-files -v)" || die "git ls-files failed in CVELIST_DIR"
+	hidden="$(grep -E '^[a-zS]' <<<"$flags")" || [ "$?" -eq 1 ] || die "grep failed on the git ls-files output"
 	[ -z "$hidden" ] || die "CVELIST_DIR has files marked assume-unchanged or skip-worktree"
 	echo "$dir"
 }
@@ -297,7 +303,7 @@ sums_paths() { cut -c67- "$1"; }
 # the release namespace. The new SHA256SUMS differs from the old one only by
 # the line for the bundle signature. Neither signature replaces an earlier one.
 sign_kit() {
-	local kit key="$2" old
+	local kit key="$2" old keep
 	verify_sign_key "$key"
 	kit="$(abs_dir "$1")" || exit 1
 	[ -f "$kit/cve/cve.jsonl.gz" ] || die "no CVE bundle in $kit"
@@ -310,13 +316,20 @@ sign_kit() {
 	[ "$(list_kit_files "$kit")" = "$(sums_paths "$kit/SHA256SUMS")" ] ||
 		die "the files of the kit differ from the list in SHA256SUMS: build the kit again"
 	old="$(cat -- "$kit/SHA256SUMS")"
+	# A copy outside the kit, so that a refused sign restores the old file byte
+	# for byte. Inside the kit, write_sums would list the copy.
+	keep="$(mktemp)" || die "could not make a work file"
+	WORK_DIRS+=("$keep")
+	cp -- "$kit/SHA256SUMS" "$keep" || die "could not keep the old SHA256SUMS"
 	ssh-keygen -Y sign -f "$key" -n "$CVE_NAMESPACE" "$kit/cve/cve.jsonl.gz" || die "signing the CVE bundle failed"
 	write_sums "$kit"
 	if [ "$(grep -v ' cve/cve.jsonl.gz.sig$' "$kit/SHA256SUMS")" != "$old" ] ||
 		[ "$(grep -c ' cve/cve.jsonl.gz.sig$' "$kit/SHA256SUMS")" -ne 1 ]; then
 		rm -f -- "$kit/cve/cve.jsonl.gz.sig"
+		cp -- "$keep" "$kit/SHA256SUMS" || echo "release: could not restore the old SHA256SUMS" >&2
 		die "the new SHA256SUMS differs from the old one by more than the bundle signature"
 	fi
+	rm -f -- "$keep"
 	ssh-keygen -Y sign -f "$key" -n "$RELEASE_NAMESPACE" "$kit/SHA256SUMS" || die "signing SHA256SUMS failed"
 }
 

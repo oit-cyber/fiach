@@ -228,7 +228,7 @@ want_date="2026-12-01T10:20:30Z"
 copy_checkout() { cp -r "$T/cve-scratch/clean" "$1"; }
 refuse_cve() { # NAME DIR WORDS: build_cve must refuse with WORDS in the error
 	local name="$1" dir="$2" words="$3"
-	rm -rf "$T/cve-kit-refused"
+	rm -rf "$T/cve-kit-refused"; mkdir -p "$T/cve-kit-refused"
 	if (CVELIST_DIR="$dir" build_cve "$T/cve-kit-refused") 2>"$T/err"; then fail "build_cve: $name was not refused"
 	elif grep -qF "$words" "$T/err"; then pass "build_cve: $name refused with the clear error"
 	else fail "build_cve: $name refused with another error: $(cat "$T/err")"; fi
@@ -264,6 +264,43 @@ copy_checkout "$T/cve-scratch/noshow"
 git -C "$T/cve-scratch/noshow" config status.showUntrackedFiles no
 echo extra >"$T/cve-scratch/noshow/extra.txt"
 refuse_cve "an untracked file with status.showUntrackedFiles=no" "$T/cve-scratch/noshow" "local changes or untracked"
+# git fails for "ls-files" only. The stub is first on PATH. The check must refuse:
+# a failed git is no proof of "no hidden files". The clean checkout is the control.
+mkdir -p "$T/gitstub"
+real_git="$(command -v git)"
+cat >"$T/gitstub/git" <<STUB
+#!/usr/bin/env bash
+for a in "\$@"; do [ "\$a" = ls-files ] && { echo "stub: ls-files failed" >&2; exit 128; }; done
+exec "$real_git" "\$@"
+STUB
+chmod +x "$T/gitstub/git"
+rm -rf "$T/cve-kit-refused"; mkdir -p "$T/cve-kit-refused"
+if (PATH="$T/gitstub:$PATH" CVELIST_DIR="$T/cve-scratch/clean" build_cve "$T/cve-kit-refused") 2>"$T/err"; then fail "build_cve: a failed git ls-files was not refused"
+elif grep -q 'git ls-files failed' "$T/err"; then pass "build_cve: a failed git ls-files refused with the clear error"
+else fail "build_cve: a failed git ls-files refused with another error: $(cat "$T/err")"; fi
+
+# A submodule change and a mode change are hidden by submodule.<name>.ignore=all
+# and core.fileMode=false. Both must be refused. The unchanged copy is the control.
+mkdir -p "$T/subrepo"
+git -C "$T/subrepo" init -q
+echo s >"$T/subrepo/f"
+git -C "$T/subrepo" add f
+git -C "$T/subrepo" commit -q -m sub
+copy_checkout "$T/cve-scratch/sub-clean"
+git -C "$T/cve-scratch/sub-clean" -c protocol.file.allow=always submodule add -q "$T/subrepo" sub 2>/dev/null
+git -C "$T/cve-scratch/sub-clean" commit -q -m addsub
+git -C "$T/cve-scratch/sub-clean" config submodule.sub.ignore all
+cp -r "$T/cve-scratch/sub-clean" "$T/cve-scratch/sub-dirty"
+echo changed >>"$T/cve-scratch/sub-dirty/sub/f"
+refuse_cve "a changed submodule with submodule.sub.ignore=all" "$T/cve-scratch/sub-dirty" "local changes or untracked"
+copy_checkout "$T/cve-scratch/mode"
+git -C "$T/cve-scratch/mode" config core.fileMode false
+chmod +x "$T/cve-scratch/mode/cves/delta.json"
+refuse_cve "a mode change with core.fileMode=false" "$T/cve-scratch/mode" "local changes or untracked"
+rm -rf "$T/cve-kit-sub"; mkdir -p "$T/cve-kit-sub"
+if (CVELIST_DIR="$T/cve-scratch/sub-clean" build_cve "$T/cve-kit-sub") 2>"$T/err"; then pass "build_cve: control: an unchanged submodule with ignore=all builds"
+else fail "build_cve: control: an unchanged submodule was refused: $(cat "$T/err")"; fi
+
 copy_checkout "$T/cve-scratch/noshow-clean"
 git -C "$T/cve-scratch/noshow-clean" config status.showUntrackedFiles no
 echo '*.skipme' >>"$T/cve-scratch/noshow-clean/.git/info/exclude"
@@ -351,6 +388,25 @@ cp -r "$T/cve-kit" "$T/kit-noalias"
 rm "$T/kit-noalias/cve/aliases.csv"
 write_sums "$T/kit-noalias"
 refuse_sign "a kit without cve/aliases.csv" "$T/kit-noalias" "aliases.csv"
+
+# The compare after the bundle signature fails: an ssh-keygen stub signs, then
+# changes a kit file, so the new SHA256SUMS differs by more than the .sig line.
+# SHA256SUMS must stay byte-identical, and no signature file may remain.
+mkdir -p "$T/sshstub"
+real_ssh="$(command -v ssh-keygen)"
+cat >"$T/sshstub/ssh-keygen" <<STUB
+#!/usr/bin/env bash
+"$real_ssh" "\$@" || exit \$?
+case "\$*" in *fiach-cve@oit-cyber*) echo late >>"\$STUB_TOUCH" ;; esac
+STUB
+chmod +x "$T/sshstub/ssh-keygen"
+cp -r "$T/cve-kit" "$T/kit-late"
+cp "$T/kit-late/SHA256SUMS" "$T/sums-before"
+if (export PATH="$T/sshstub:$PATH" STUB_TOUCH="$T/kit-late/bin/fiach"; RELEASE_PUB="$T/pub-good"; sign_kit "$T/kit-late" "$T/keya.pub") 2>"$T/err"; then fail "sign_kit: a late change to the kit was not refused"
+elif ! grep -q 'differs from the old one' "$T/err"; then fail "sign_kit: a late change refused with another error: $(cat "$T/err")"
+elif ! cmp -s "$T/sums-before" "$T/kit-late/SHA256SUMS"; then fail "sign_kit: a refused sign changed SHA256SUMS"
+elif ! no_sigs "$T/kit-late"; then fail "sign_kit: a refused sign left a signature file"
+else pass "sign_kit: a late change refused, SHA256SUMS restored, no signature file"; fi
 
 # A signing key that is not the release key is refused before any signature.
 if (RELEASE_PUB="$T/pub-good"; sign_kit "$T/cve-kit" "$T/keyb.pub") 2>"$T/err"; then fail "sign_kit: a different key was not refused"
