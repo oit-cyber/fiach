@@ -140,11 +140,15 @@ conduit covers, and the known vulnerabilities on those paths. Fiach takes
 no action from a graph report.
 
 The store folder lives between cases in the same encrypted per-customer
-store as the action log. Each customer has one store folder and one store
-key (made with "fiach keygen -store"). The store key stays with the
-custodian between cases, by the same rule as the action log key: it is not
-on the kit stick and not on the laptop. Get it for the case, and delete
-the copy from the laptop at the end. Never put it in a ticket or in the
+store as the action log. The folder holds ciphertext, so the team store
+may keep it. Each customer has one store folder and one store key (made
+with "fiach keygen -store").
+
+The customer's custodian holds the store key between cases, because the
+store is the customer's data. This is not the rule for the log key, which
+comes from your team vault. The store key is not on the kit stick and not
+on the laptop between cases. Fetch it from the custodian for the case, and
+delete the laptop copy at the end. Never put it in a ticket or in the
 evidence store. The key file must have mode 0600. Copy the store folder
 from the store at the start of a case, and copy it back at the end.
 
