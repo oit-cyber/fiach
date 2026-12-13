@@ -1,0 +1,4 @@
+asset_id,client_id,fqdn,zone_class,critical,in_scope,host_id,ips,zone,vendor,product,firmware
+PLC-01,,plc-01.plant.example,OT,yes,yes,,10.20.30.11 fd00:20::11,z-ot-1,Example Controls,exampleplc,4.2.1
+WS-ENG-02,C.0a1b2c3d4e5f6072,ws-eng-02.plant.example,OT,no,yes,5d0c8e3a-7f21-4b6e-9a43-1c2d3e4f5a7c,10.20.30.20,z-ot-1,,,
+WS-OFF-18,C.aabbccddeeff0012,ws-off-18.corp.example,IT,no,yes,9e8d7c6b-5a49-4382-8170-6f5e4d3c2b1b,10.40.1.18,z-it-1,,,

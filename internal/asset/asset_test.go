@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"slices"
 	"strings"
@@ -425,4 +426,250 @@ func TestInventory_ByID(t *testing.T) {
 			t.Errorf("%s: ByID = %+v, want unknown OT out of scope with ID NOPE", name, got)
 		}
 	}
+}
+
+const headerV3 = "asset_id,client_id,fqdn,zone_class,critical,in_scope,host_id,ips,zone,vendor,product,firmware\n"
+
+func TestLoad_Version3Columns(t *testing.T) {
+	inv, rej := load(t, headerV3+"PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3 fd00::5,z-ot-1,Example Controls,exampleplc,4.2.1\n")
+	if len(rej) != 0 {
+		t.Fatalf("rejections = %+v", rej)
+	}
+	a := inv.ByID("PLC-01")
+	if !a.Known || len(a.IPs) != 2 || a.IPs[0] != netip.MustParseAddr("10.1.2.3") || a.IPs[1] != netip.MustParseAddr("fd00::5") {
+		t.Fatalf("IPs = %v, want 10.1.2.3 and fd00::5", a.IPs)
+	}
+	if a.Zone != "z-ot-1" || a.Vendor != "Example Controls" || a.Product != "exampleplc" || a.Firmware != "4.2.1" {
+		t.Fatalf("asset = %+v", a)
+	}
+}
+
+func TestLoad_Version2StillLoads(t *testing.T) {
+	data, err := os.ReadFile("testdata/inventory_v2.csv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv, rej, err := Load(bytes.NewReader(data))
+	if err != nil || len(rej) != 0 {
+		t.Fatalf("rej=%+v err=%v", rej, err)
+	}
+	a := inv.ByID("WS-ENG-01")
+	if !a.Known || len(a.IPs) != 0 || a.Zone != "" || a.Vendor != "" || a.Product != "" || a.Firmware != "" {
+		t.Fatalf("version 2 asset = %+v, want no version 3 fields", a)
+	}
+}
+
+func TestLoad_Version3Fixture(t *testing.T) {
+	data, err := os.ReadFile("testdata/inventory_v3.csv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv, rej, err := Load(bytes.NewReader(data))
+	if err != nil || len(rej) != 0 {
+		t.Fatalf("rej=%+v err=%v", rej, err)
+	}
+	if n := len(inv.All()); n != 3 {
+		t.Fatalf("All() has %d assets, want 3", n)
+	}
+}
+
+func TestLoad_DuplicateIPRejectsFile(t *testing.T) {
+	for name, second := range map[string]string{
+		"same address":          "10.1.2.3",
+		"IPv4-mapped IPv6 form": "::ffff:10.1.2.3",
+	} {
+		t.Run(name, func(t *testing.T) {
+			inv, rej, err := Load(strings.NewReader(headerV3 +
+				"PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z-ot-1,,,\n" +
+				"PLC-02,,plc-02.plant.example,OT,no,yes,," + second + ",z-ot-1,,,\n"))
+			if err == nil || !strings.Contains(err.Error(), "ips") || !strings.Contains(err.Error(), "lines 2 and 3") {
+				t.Fatalf("err = %v, want a duplicate ips error naming lines 2 and 3", err)
+			}
+			if inv != nil || rej != nil {
+				t.Fatalf("inv=%v rej=%+v, want none", inv, rej)
+			}
+		})
+	}
+}
+
+func TestLoad_BadIPRejectsRow(t *testing.T) {
+	for name, ips := range map[string]string{
+		"incomplete address": "10.1.2",
+		"empty element":      "10.1.2.3  fd00::5",
+		"trailing space":     "10.1.2.3 ",
+		"zoned address":      "fe80::1%eth0",
+		"repeated address":   "10.1.2.3 10.1.2.3",
+	} {
+		t.Run(name, func(t *testing.T) {
+			inv, rej := load(t, headerV3+"PLC-01,,plc-01.plant.example,OT,yes,yes,,"+ips+",z-ot-1,,,\n")
+			if len(rej) != 1 || rej[0].Line != 2 || !strings.Contains(rej[0].Err.Error(), "ips") {
+				t.Fatalf("rejections = %+v, want line 2, column ips", rej)
+			}
+			if inv.ByID("PLC-01").Known {
+				t.Error("a rejected row still produced a known asset")
+			}
+		})
+	}
+}
+
+// The zone, vendor, product and firmware columns take up to 256 bytes each.
+func TestLoad_V3TextColumnLimit(t *testing.T) {
+	fields := []string{"PLC-01", "", "plc-01.plant.example", "OT", "yes", "yes", "", "10.1.2.3", "z", "v", "p", "f"}
+	columnAt := map[string]int{"zone": 8, "vendor": 9, "product": 10, "firmware": 11}
+	for column, i := range columnAt {
+		t.Run(column, func(t *testing.T) {
+			atLimit := slices.Clone(fields)
+			atLimit[i] = strings.Repeat("x", 256)
+			if _, rej := load(t, headerV3+strings.Join(atLimit, ",")+"\n"); len(rej) != 0 {
+				t.Fatalf("256 bytes rejected: %+v", rej)
+			}
+			over := slices.Clone(fields)
+			over[i] = strings.Repeat("x", 257)
+			inv, rej := load(t, headerV3+strings.Join(over, ",")+"\n")
+			if len(rej) != 1 || rej[0].Line != 2 || !strings.Contains(rej[0].Err.Error(), column) {
+				t.Fatalf("rejections = %+v, want line 2, column %s", rej, column)
+			}
+			if inv.ByID("PLC-01").Known {
+				t.Error("a rejected row still produced a known asset")
+			}
+		})
+	}
+}
+
+func TestLoad_HeaderErrorNamesVersions(t *testing.T) {
+	_, _, err := Load(strings.NewReader("id,client,fqdn,zone,critical,scope\nA1,C.aabbccddeeff0011,a.example,IT,no,yes,\n"))
+	if err == nil || !strings.Contains(err.Error(), "version 2") || !strings.Contains(err.Error(), "version 3") {
+		t.Fatalf("err = %v, want one naming version 2 and version 3", err)
+	}
+}
+
+func TestLookup_CarriesVersion3Fields(t *testing.T) {
+	inv, rej := load(t, headerV3+"PLC-01,C.0123456789abcdef,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z-ot-1,Example Controls,exampleplc,4.2.1\n")
+	if len(rej) != 0 {
+		t.Fatalf("rejections = %+v", rej)
+	}
+	a := inv.Lookup("C.0123456789abcdef")
+	if !a.Known || len(a.IPs) != 1 || a.Zone != "z-ot-1" || a.Vendor != "Example Controls" || a.Product != "exampleplc" || a.Firmware != "4.2.1" {
+		t.Fatalf("Lookup = %+v", a)
+	}
+}
+
+func TestLookup_UnknownCarriesNoVersion3Fields(t *testing.T) {
+	inv, _ := load(t, headerV3+"PLC-01,C.0123456789abcdef,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z-ot-1,Example Controls,exampleplc,4.2.1\n")
+	a := inv.Lookup("C.9999999999999999")
+	if a.Known || a.IPs != nil || a.Zone != "" || a.Vendor != "" || a.Product != "" || a.Firmware != "" {
+		t.Fatalf("unknown Lookup = %+v, want no version 3 fields", a)
+	}
+}
+
+func TestVerifyCollection_CarriesVersion3Fields(t *testing.T) {
+	inv, rej := load(t, headerV3+"PLC-01,,plc-01.plant.example,OT,yes,yes,"+hostIDA+",10.1.2.3 fd00::5,z-ot-1,Example Controls,exampleplc,4.2.1\n")
+	if len(rej) != 0 {
+		t.Fatalf("rejections = %+v", rej)
+	}
+	a := inv.VerifyCollection(zipKey, "PLC-01", Observed{Hostname: "plc-01", Fqdn: "plc-01.plant.example", HostID: hostIDA})
+	if !a.Verified || len(a.IPs) != 2 || a.Zone != "z-ot-1" || a.Vendor != "Example Controls" || a.Product != "exampleplc" || a.Firmware != "4.2.1" {
+		t.Fatalf("verified asset = %+v", a)
+	}
+}
+
+// An unverified host is a separate record, so it carries no version 3 field
+// from the asset its responder claimed.
+func TestVerifyCollection_UnverifiedCarriesNoVersion3Fields(t *testing.T) {
+	inv, rej := load(t, headerV3+"PLC-01,,plc-01.plant.example,OT,yes,yes,"+hostIDA+",10.1.2.3 fd00::5,z-ot-1,Example Controls,exampleplc,4.2.1\n")
+	if len(rej) != 0 {
+		t.Fatalf("rejections = %+v", rej)
+	}
+	for name, seen := range map[string]Observed{
+		"hostname differs": {Hostname: "plc-02", Fqdn: "plc-01.plant.example", HostID: hostIDA},
+		"host id differs":  {Hostname: "plc-01", Fqdn: "plc-01.plant.example", HostID: hostIDB},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := inv.VerifyCollection(zipKey, "PLC-01", seen)
+			if a.Known || !a.Unverified || a.IPs != nil || a.Zone != "" || a.Vendor != "" || a.Product != "" || a.Firmware != "" {
+				t.Fatalf("unverified asset = %+v, want no version 3 fields", a)
+			}
+		})
+	}
+	a := inv.VerifyCollection(zipKey, "NOPE", Observed{})
+	if a.IPs != nil || a.Zone != "" || a.Vendor != "" || a.Product != "" || a.Firmware != "" {
+		t.Fatalf("unknown asset = %+v, want no version 3 fields", a)
+	}
+}
+
+func TestInventory_ByIP(t *testing.T) {
+	inv, rej := load(t, headerV3+
+		"PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3 fd00::5,z-ot-1,,,\n"+
+		"WS-02,,ws-02.corp.example,IT,no,yes,,10.9.9.9,z-it-1,,,\n")
+	if len(rej) != 0 {
+		t.Fatalf("rejections = %+v", rej)
+	}
+	a, ok := inv.ByIP(netip.MustParseAddr("fd00::5"))
+	if !ok || a.ID != "PLC-01" || a.Zone != "z-ot-1" {
+		t.Fatalf("ByIP(fd00::5) = %+v, %v", a, ok)
+	}
+	// The IPv4-mapped form names the same host as the IPv4 address.
+	if a, ok := inv.ByIP(netip.MustParseAddr("::ffff:10.9.9.9")); !ok || a.ID != "WS-02" || a.Class != ClassIT {
+		t.Fatalf("ByIP(mapped) = %+v, %v", a, ok)
+	}
+	if _, ok := inv.ByIP(netip.MustParseAddr("10.1.2.4")); ok {
+		t.Error("ByIP found an address no row gives")
+	}
+	if _, ok := (*Inventory)(nil).ByIP(netip.MustParseAddr("10.1.2.3")); ok {
+		t.Error("nil Inventory found an address")
+	}
+	// ByIP returns a copy: changing the returned addresses leaves the inventory alone.
+	a.IPs[0] = netip.Addr{}
+	if again, _ := inv.ByIP(netip.MustParseAddr("fd00::5")); again.IPs[0] != netip.MustParseAddr("10.1.2.3") {
+		t.Errorf("ByIP shares its address slice: second call = %v", again.IPs)
+	}
+}
+
+func TestInventory_AllSortedByID(t *testing.T) {
+	inv, rej := load(t, headerV3+
+		"WS-02,,ws-02.corp.example,IT,no,yes,,10.9.9.9,z-it-1,,,\n"+
+		"PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z-ot-1,,,\n")
+	if len(rej) != 0 {
+		t.Fatalf("rejections = %+v", rej)
+	}
+	all := inv.All()
+	if len(all) != 2 || all[0].ID != "PLC-01" || all[1].ID != "WS-02" {
+		t.Fatalf("All() = %+v, want PLC-01 then WS-02", all)
+	}
+	if n := len((*Inventory)(nil).All()); n != 0 {
+		t.Errorf("nil Inventory All() has %d assets", n)
+	}
+}
+
+func FuzzLoad(f *testing.F) {
+	v2, err := os.ReadFile("testdata/inventory_v2.csv")
+	if err != nil {
+		f.Fatal(err)
+	}
+	v3, err := os.ReadFile("testdata/inventory_v3.csv")
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(v2)
+	f.Add(v3)
+	f.Add([]byte(headerV3 + "PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3 10.1.2.3,z,,,\n"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		inv, _, err := Load(bytes.NewReader(data))
+		if err != nil {
+			return
+		}
+		// A file that loads gives each address to at most one asset.
+		owner := map[netip.Addr]string{}
+		for _, a := range inv.All() {
+			for _, ip := range a.IPs {
+				if prev, dup := owner[ip]; dup {
+					t.Fatalf("%v is on assets %q and %q", ip, prev, a.ID)
+				}
+				owner[ip] = a.ID
+				if got, ok := inv.ByIP(ip); !ok || got.ID != a.ID {
+					t.Fatalf("ByIP(%v) = %q, %v, want %q", ip, got.ID, ok, a.ID)
+				}
+			}
+		}
+	})
 }

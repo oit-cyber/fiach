@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"regexp"
 	"slices"
 	"strings"
@@ -29,6 +30,8 @@ const (
 	MaxInventoryBytes = 16 << 20
 	MaxRows           = 200_000
 	maxFQDNLen        = 253
+	// maxTextLen bounds the zone, vendor, product and firmware cells.
+	maxTextLen = 256
 )
 
 // ErrTooLarge means the inventory is above MaxInventoryBytes or MaxRows.
@@ -36,6 +39,10 @@ var ErrTooLarge = errors.New("asset: inventory exceeds the size limit")
 
 // columns is the version 2 header, in order.
 var columns = []string{"asset_id", "client_id", "fqdn", "zone_class", "critical", "in_scope", "host_id"}
+
+// columnsV3 is the version 3 header: version 2 plus the address, zone and
+// device columns.
+var columnsV3 = []string{"asset_id", "client_id", "fqdn", "zone_class", "critical", "in_scope", "host_id", "ips", "zone", "vendor", "product", "firmware"}
 
 var (
 	assetIDPattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
@@ -71,6 +78,13 @@ type Asset struct {
 	// HostID is the operating system's host ID that Velociraptor reports,
 	// from the inventory. Empty means the host is not enrolled.
 	HostID string
+	// IPs are the addresses the inventory gives for the host. Each one is
+	// unmapped and has no zone.
+	IPs []netip.Addr
+	// Zone is the network zone name from the inventory.
+	Zone string
+	// Vendor, Product and Firmware name the device, from the inventory.
+	Vendor, Product, Firmware string
 
 	// Unverified marks an offline collection whose host did not match the
 	// asset the responder named. It is a separate record: it copies nothing
@@ -141,7 +155,7 @@ func (inv *Inventory) VerifyCollection(hostKey, claimedID string, seen Observed)
 	}
 	a.HostKey = hostKey
 	a.Verified = true
-	return a
+	return a.clone()
 }
 
 // Rejection records one inventory row that Load refused. Err names the rule
@@ -154,16 +168,18 @@ type Rejection struct {
 // ClientHostKey is the host key of a Velociraptor client.
 func ClientHostKey(clientID string) string { return "client:" + clientID }
 
-// Inventory maps Velociraptor client IDs to assets.
+// Inventory maps Velociraptor client IDs, asset IDs and addresses to assets.
 type Inventory struct {
 	byClient map[string]Asset
 	byID     map[string]Asset
+	byIP     map[netip.Addr]Asset
 }
 
-// Load reads an inventory CSV (version 2 header). A file that is not valid
-// CSV, has the wrong header, or is too large fails whole. A row with a bad
-// value, or an asset ID, client ID, host ID or FQDN that another row also
-// claims, is rejected; its asset stays unknown.
+// Load reads an inventory CSV with the version 2 or version 3 header. A file
+// that is not valid CSV, has the wrong header, is too large, or gives one
+// address to two rows fails whole. A row with a bad value, or an asset ID,
+// client ID, host ID or FQDN that another row also claims, is rejected; its
+// asset stays unknown.
 func Load(r io.Reader) (*Inventory, []Rejection, error) {
 	data, err := io.ReadAll(io.LimitReader(r, MaxInventoryBytes+1))
 	if err != nil {
@@ -179,14 +195,16 @@ func Load(r io.Reader) (*Inventory, []Rejection, error) {
 	data = bytes.TrimPrefix(data, []byte("\ufeff"))
 
 	cr := csv.NewReader(bytes.NewReader(data))
-	cr.FieldsPerRecord = len(columns)
+	// The field count is set from the header, so a header of either version
+	// is read before its width is known.
 	head, err := cr.Read()
 	if err != nil {
 		return nil, nil, csvError(err)
 	}
-	if !slices.Equal(head, columns) {
-		return nil, nil, fmt.Errorf("asset: header is not the version 1 header %v", columns)
+	if !slices.Equal(head, columns) && !slices.Equal(head, columnsV3) {
+		return nil, nil, fmt.Errorf("asset: header is not the version 2 header %v or the version 3 header %v", columns, columnsV3)
 	}
+	cr.FieldsPerRecord = len(head)
 
 	type candidate struct {
 		line  int
@@ -202,6 +220,9 @@ func Load(r io.Reader) (*Inventory, []Rejection, error) {
 		idClaims     = map[string]int{}
 		hostIDClaims = map[string]int{}
 		fqdnClaims   = map[string]int{}
+		// An address claimed by two rows fails the whole file, because a
+		// zone placed by address would be a guess. Each claim names its line.
+		ipLines = map[netip.Addr]int{}
 	)
 	for {
 		rec, err := cr.Read()
@@ -215,6 +236,19 @@ func Load(r io.Reader) (*Inventory, []Rejection, error) {
 			return nil, nil, fmt.Errorf("%w: more than %d rows", ErrTooLarge, MaxRows)
 		}
 		line, _ := cr.FieldPos(0)
+		// A version 2 row has no version 3 cells. Pad it so parseRow sees one
+		// layout for both versions.
+		if len(rec) < len(columnsV3) {
+			rec = append(rec, make([]string, len(columnsV3)-len(rec))...)
+		}
+		if ips, err := parseIPs(rec[7]); err == nil {
+			for _, ip := range ips {
+				if first, dup := ipLines[ip]; dup {
+					return nil, nil, fmt.Errorf("asset: ips appears on more than one row, lines %d and %d", first, line)
+				}
+				ipLines[ip] = line
+			}
+		}
 		idClaims[rec[0]]++
 		clientClaims[rec[1]]++
 		fqdnClaims[asciiLower(trimDot(rec[2]))]++
@@ -230,7 +264,11 @@ func Load(r io.Reader) (*Inventory, []Rejection, error) {
 	// An asset ID, client ID, host ID or FQDN claimed by two rows is
 	// ambiguous: reject every claimant, so the asset stays unknown rather than
 	// taking either row. Empty client and host IDs claim nothing.
-	inv := &Inventory{byClient: make(map[string]Asset, len(candidates)), byID: make(map[string]Asset, len(candidates))}
+	inv := &Inventory{
+		byClient: make(map[string]Asset, len(candidates)),
+		byID:     make(map[string]Asset, len(candidates)),
+		byIP:     make(map[netip.Addr]Asset, len(ipLines)),
+	}
 	for _, c := range candidates {
 		switch {
 		case c.asset.ClientID != "" && clientClaims[c.asset.ClientID] > 1:
@@ -246,6 +284,9 @@ func Load(r io.Reader) (*Inventory, []Rejection, error) {
 				inv.byClient[c.asset.ClientID] = c.asset
 			}
 			inv.byID[c.asset.ID] = c.asset
+			for _, ip := range c.asset.IPs {
+				inv.byIP[ip] = c.asset
+			}
 		}
 	}
 	slices.SortFunc(rejected, func(a, b Rejection) int { return a.Line - b.Line })
@@ -260,7 +301,7 @@ func (inv *Inventory) Lookup(clientID string) Asset {
 	}
 	if a, ok := inv.byClient[clientID]; ok {
 		a.HostKey = ClientHostKey(clientID)
-		return a
+		return a.clone()
 	}
 	return Asset{HostKey: ClientHostKey(clientID), ClientID: clientID}
 }
@@ -273,13 +314,70 @@ func (inv *Inventory) ByID(id string) Asset {
 		return Asset{ID: id}
 	}
 	if a, ok := inv.byID[id]; ok {
-		return a
+		return a.clone()
 	}
 	return Asset{ID: id}
 }
 
+// ByIP returns a copy of the asset that the inventory gives the address. An
+// IPv4-mapped IPv6 address finds the IPv4 asset. The bool is false for an
+// address no row gives, or for a nil Inventory. The asset has no HostKey.
+func (inv *Inventory) ByIP(ip netip.Addr) (Asset, bool) {
+	if inv == nil {
+		return Asset{}, false
+	}
+	a, ok := inv.byIP[ip.Unmap()]
+	if !ok {
+		return Asset{}, false
+	}
+	return a.clone(), true
+}
+
+// All returns a copy of every accepted asset, sorted by ID. A nil Inventory
+// gives no assets. The assets have no HostKey.
+func (inv *Inventory) All() []Asset {
+	if inv == nil {
+		return nil
+	}
+	out := make([]Asset, 0, len(inv.byID))
+	for _, a := range inv.byID {
+		out = append(out, a.clone())
+	}
+	slices.SortFunc(out, func(a, b Asset) int { return strings.Compare(a.ID, b.ID) })
+	return out
+}
+
+// clone copies the address slice, so a caller cannot change the inventory
+// through a returned Asset.
+func (a Asset) clone() Asset {
+	a.IPs = slices.Clone(a.IPs)
+	return a
+}
+
+// parseIPs reads the ips cell: addresses separated by single spaces. An empty
+// cell gives no addresses. Each address is unmapped and has no zone, so one
+// host has one spelling for each address.
+func parseIPs(cell string) ([]netip.Addr, error) {
+	if cell == "" {
+		return nil, nil
+	}
+	var ips []netip.Addr
+	for field := range strings.SplitSeq(cell, " ") {
+		ip, err := netip.ParseAddr(field)
+		if err != nil || ip.Zone() != "" {
+			return nil, errors.New("asset: ips invalid")
+		}
+		ip = ip.Unmap()
+		if slices.Contains(ips, ip) {
+			return nil, errors.New("asset: ips repeats an address")
+		}
+		ips = append(ips, ip)
+	}
+	return ips, nil
+}
+
 func parseRow(rec []string) (Asset, error) {
-	id, client, fqdn, zone, critical, inScope, hostID := rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6]
+	id, client, fqdn, zoneClass, critical, inScope, hostID := rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6]
 	if !assetIDPattern.MatchString(id) {
 		return Asset{}, errors.New("asset: asset_id invalid")
 	}
@@ -292,11 +390,25 @@ func parseRow(rec []string) (Asset, error) {
 	if !validFQDN(fqdn) {
 		return Asset{}, errors.New("asset: fqdn invalid")
 	}
-	a := Asset{ID: id, ClientID: client, FQDN: fqdn, HostID: hostID, Known: true}
+	ips, err := parseIPs(rec[7])
+	if err != nil {
+		return Asset{}, err
+	}
+	zone, vendor, product, firmware := rec[8], rec[9], rec[10], rec[11]
+	textCells := []struct{ column, value string }{{"zone", zone}, {"vendor", vendor}, {"product", product}, {"firmware", firmware}}
+	for _, cell := range textCells {
+		if len(cell.value) > maxTextLen {
+			return Asset{}, fmt.Errorf("asset: %s longer than %d bytes", cell.column, maxTextLen)
+		}
+	}
+	a := Asset{
+		ID: id, ClientID: client, FQDN: fqdn, HostID: hostID, Known: true,
+		IPs: ips, Zone: zone, Vendor: vendor, Product: product, Firmware: firmware,
+	}
 
 	// Exact tokens only. A near miss ("it", " IT") is a typo, and a typo
 	// must not make an OT asset eligible for automatic action.
-	switch zone {
+	switch zoneClass {
 	case "IT":
 		a.Class = ClassIT
 	case "OT":
@@ -304,7 +416,6 @@ func parseRow(rec []string) (Asset, error) {
 	default:
 		return Asset{}, errors.New("asset: zone_class not IT or OT")
 	}
-	var err error
 	if a.Critical, err = yesNo(critical, "critical"); err != nil {
 		return Asset{}, err
 	}
