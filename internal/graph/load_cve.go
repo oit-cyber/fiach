@@ -111,7 +111,7 @@ func (l *loader) addMatches(s *Store) error {
 		return errors.New("graph: the CVE bundle gave no end record or no commit")
 	}
 	commit := storage.StringValue(end.Commit)
-	basisText := cveBasis(end.Commit, l.in.AliasesSHA256)
+	basisText := cveBasis(l.in.Bundle.SHA256(), l.in.Aliases.SHA256())
 	basis := storage.StringValue(basisText)
 
 	// The remediation text and the match are stored under the basis. A load
@@ -151,6 +151,7 @@ func (l *loader) addMatches(s *Store) error {
 	l.p.meta = map[string]storage.Value{
 		"basis":    basis,
 		"commit":   commit,
+		"sha256":   storage.StringValue(l.in.Bundle.SHA256()),
 		"date":     storage.StringValue(end.Date),
 		"records":  storage.IntValue(int64(end.Records)),
 		"unparsed": storage.IntValue(int64(end.Unparsed)),
@@ -186,11 +187,12 @@ type cveHit struct {
 }
 
 // cveBasis is the key that a stored CVE result is trusted by: the hex SHA-256
-// of the bundle commit, the SHA-256 of the alias file and the matcher version,
-// each followed by 0x1f except the last. A new bundle, a new alias table or a
-// new matcher gives a new basis, so an older match is never read as current.
-func cveBasis(commit, aliasesSHA string) string {
-	sum := sha256.Sum256([]byte(commit + "\x1f" + aliasesSHA + "\x1f" + cve.MatcherVersion))
+// of the SHA-256 of the bundle file, the SHA-256 of the alias file ("" for
+// none) and the matcher version, each followed by 0x1f except the last. A new
+// bundle (even one of the same commit), a new alias table or a new matcher
+// gives a new basis, so an older match is never read as current.
+func cveBasis(bundleSHA, aliasesSHA string) string {
+	sum := sha256.Sum256([]byte(bundleSHA + "\x1f" + aliasesSHA + "\x1f" + cve.MatcherVersion))
 	return hex.EncodeToString(sum[:])
 }
 

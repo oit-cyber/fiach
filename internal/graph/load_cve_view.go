@@ -37,8 +37,8 @@ type CVEResult struct {
 // CVEResultOf returns the CVE result of a Software node that Task 11 may
 // report. A Software node is trusted as checked only when its cve_basis
 // equals the basis of the Meta node, and an AFFECTED_BY edge is trusted only
-// when it holds a match for that basis. The basis covers the bundle commit,
-// the alias file and the matcher version. Anything else is stale: an older
+// when it holds a match for that basis. The basis covers the bundle file bytes,
+// the alias file bytes and the matcher version. Anything else is stale: an older
 // basis wrote it, or a load stopped before it wrote Meta. Stale edges stay
 // in the store and are never read.
 func (v *View) CVEResultOf(software uint64) (CVEResult, error) {

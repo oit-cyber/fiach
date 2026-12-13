@@ -5,6 +5,8 @@ import (
 	"compress/gzip"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -446,4 +448,28 @@ func FuzzEach(f *testing.F) {
 			t.Fatalf("accepted bundle with %d records and End %+v", n, end)
 		}
 	})
+}
+
+// SHA256 names the exact bytes that Open verified, so two bundles from one
+// commit with other records have other digests.
+func TestBundle_SHA256NamesTheVerifiedBytes(t *testing.T) {
+	path, sig, pub := signedBundle(t, goodPlain())
+	b, err := Open(path, sig, pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { b.Close() }) //nolint:errcheck,gosec // test cleanup
+	raw, err := os.ReadFile(path)   //nolint:gosec // test path
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := sha256.Sum256(raw)
+	if got := b.SHA256(); got != hex.EncodeToString(want[:]) {
+		t.Errorf("SHA256 = %q, want the SHA-256 of the file bytes", got)
+	}
+	// Positive control: the same commit with one record fewer gives another digest.
+	other := openGood(t, recA+"\n"+endLine(1)+"\n")
+	if other.SHA256() == b.SHA256() {
+		t.Error("control: two different bundles of one commit report the same SHA256")
+	}
 }

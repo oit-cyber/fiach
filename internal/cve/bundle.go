@@ -11,7 +11,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/sha512"
+	"encoding/hex"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -102,6 +104,8 @@ var endPrefix = []byte(`{"end":`)
 type Bundle struct {
 	f      *os.File
 	digest [sha512.Size]byte
+	// sha256 is the hex SHA-256 of the same bytes that the signature check read.
+	sha256 string
 }
 
 // Open opens path once, streams it through sshsig.VerifyReader under
@@ -126,12 +130,21 @@ func Open(path string, sig []byte, release ed25519.PublicKey) (*Bundle, error) {
 	if st.Size() > maxBundleBytes {
 		return fail(fmt.Errorf("%w: bundle file is larger than %d bytes", ErrLimit, maxBundleBytes))
 	}
-	b.digest, err = sshsig.VerifyReader(sig, release, Namespace, &capReader{r: f, left: maxBundleBytes, what: "bundle file"})
+	// The SHA-256 comes from the bytes that the verifier reads, so it names the
+	// verified bytes and not a second read of the file.
+	h := sha256.New()
+	b.digest, err = sshsig.VerifyReader(sig, release, Namespace, io.TeeReader(&capReader{r: f, left: maxBundleBytes, what: "bundle file"}, h))
 	if err != nil {
 		return fail(err)
 	}
+	b.sha256 = hex.EncodeToString(h.Sum(nil))
 	return b, nil
 }
+
+// SHA256 returns the lowercase hex SHA-256 of the bundle file bytes that Open
+// verified. Two bundles of one commit can differ, so a consumer that stores a
+// result of this bundle names the bundle by this digest and not by its commit.
+func (b *Bundle) SHA256() string { return b.sha256 }
 
 // Close closes the bundle file.
 func (b *Bundle) Close() error { return b.f.Close() }

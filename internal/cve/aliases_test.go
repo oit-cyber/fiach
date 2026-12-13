@@ -1,6 +1,8 @@
 package cve
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"strings"
@@ -108,4 +110,30 @@ func FuzzLoadAliases(f *testing.F) {
 			t.Fatal("nil table without error")
 		}
 	})
+}
+
+// SHA256 is the digest of the exact bytes that LoadAliases read.
+func TestLoadAliases_SHA256NamesTheInputBytes(t *testing.T) {
+	in := aliasHeader + "software,Acme,Studio,Example Controls,exampleplc\n"
+	a, err := LoadAliases(stringsReader(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := sha256.Sum256([]byte(in))
+	if got := a.SHA256(); got != hex.EncodeToString(want[:]) {
+		t.Errorf("SHA256 = %q, want the SHA-256 of the input", got)
+	}
+	// Positive control: one changed byte gives another digest.
+	b, err := LoadAliases(stringsReader(strings.Replace(in, "Studio", "Studiq", 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.SHA256() == a.SHA256() {
+		t.Error("control: a changed byte gives the same SHA256")
+	}
+	// No table gives the empty string, which the basis reads as "no alias file".
+	var none *Aliases
+	if got := none.SHA256(); got != "" {
+		t.Errorf("nil table SHA256 = %q, want empty", got)
+	}
 }

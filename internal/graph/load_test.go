@@ -16,6 +16,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/dd0wney/graphdb/pkg/storage"
@@ -599,15 +600,34 @@ func bundleFile(t testing.TB, records ...string) (*cve.Bundle, string, []byte) {
 	return bundleAt(t, commitOne, records...)
 }
 
-// basisOf spells out the trust key of a bundle commit and an alias file
-// hash: the hex SHA-256 of the three parts joined by 0x1f. It does not call
-// the code under test.
-func basisOf(commit string, aliasesSHA ...string) string {
+// bundleBytes holds the file bytes of each bundle that bundleAt made, so that
+// basisOf can spell out the trust key without the code under test.
+var bundleBytes sync.Map // *cve.Bundle to []byte
+
+// fileSHA256 is the hex SHA-256 of the file bytes of a bundle that bundleAt made.
+func fileSHA256(b *cve.Bundle) string {
+	raw, ok := bundleBytes.Load(b)
+	if !ok {
+		panic("fileSHA256: a bundle that bundleAt did not make")
+	}
+	data, isBytes := raw.([]byte)
+	if !isBytes {
+		panic("fileSHA256: the bundle bytes are not a byte slice")
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// basisOf spells out the trust key of a bundle and an alias file hash: the
+// hex SHA-256 of the SHA-256 of the bundle file, the SHA-256 of the alias
+// file (empty for none) and the matcher version, joined by 0x1f. It does not
+// call the code under test.
+func basisOf(b *cve.Bundle, aliasesSHA ...string) string {
 	sha := ""
 	if len(aliasesSHA) > 0 {
 		sha = aliasesSHA[0]
 	}
-	sum := sha256.Sum256([]byte(commit + "\x1f" + sha + "\x1f" + cve.MatcherVersion))
+	sum := sha256.Sum256([]byte(fileSHA256(b) + "\x1f" + sha + "\x1f" + cve.MatcherVersion))
 	return hex.EncodeToString(sum[:])
 }
 
@@ -646,6 +666,7 @@ func bundleAt(t testing.TB, commit string, records ...string) (*cve.Bundle, stri
 			t.Errorf("close bundle: %v", err)
 		}
 	})
+	bundleBytes.Store(b, gz.Bytes())
 	return b, path, gz.Bytes()
 }
 
@@ -680,8 +701,8 @@ func TestLoad_SoftwareMatchesBundle(t *testing.T) {
 			Match string `json:"match"`
 			Rule  string `json:"rule"`
 		}
-		if err := json.Unmarshal(ed.Properties["match_"+basisOf(commitOne)].Data, &h); err != nil {
-			t.Errorf("AFFECTED_BY edge has no match for the basis of commit one: %v", err)
+		if err := json.Unmarshal(ed.Properties["match_"+basisOf(bundle)].Data, &h); err != nil {
+			t.Errorf("AFFECTED_BY edge has no match for the basis of the bundle: %v", err)
 		}
 		got[str(from.Properties, "name")+" -> "+str(to.Properties, "id")] = hit{h.Match, h.Rule}
 		if str(ed.Properties, "cve_id") != str(to.Properties, "id") {
@@ -691,7 +712,7 @@ func TestLoad_SoftwareMatchesBundle(t *testing.T) {
 			var h struct {
 				FixedIn []string `json:"fixed_in"`
 			}
-			if err := json.Unmarshal(ed.Properties["match_"+basisOf(commitOne)].Data, &h); err != nil || !slices.Equal(h.FixedIn, []string{"2.0.0"}) {
+			if err := json.Unmarshal(ed.Properties["match_"+basisOf(bundle)].Data, &h); err != nil || !slices.Equal(h.FixedIn, []string{"2.0.0"}) {
 				t.Errorf("fixed_in = %v (err %v)", h.FixedIn, err)
 			}
 		}
@@ -720,7 +741,7 @@ func TestLoad_SoftwareMatchesBundle(t *testing.T) {
 		Workarounds []string `json:"workarounds"`
 		References  []string `json:"references"`
 	}
-	if err := json.Unmarshal(v.Properties["text_"+basisOf(commitOne)].Data, &text); err != nil {
+	if err := json.Unmarshal(v.Properties["text_"+basisOf(bundle)].Data, &text); err != nil {
 		t.Fatalf("the text of the basis: %v", err)
 	}
 	if !slices.Equal(text.Solutions, []string{"Upgrade Example Editor."}) {
@@ -740,6 +761,9 @@ func TestLoad_SoftwareMatchesBundle(t *testing.T) {
 	if str(meta.Properties, "commit") != "0123456789abcdef0123456789abcdef01234567" || str(meta.Properties, "date") != "2099-04-05T00:00:00Z" ||
 		intProp(t, meta.Properties, "records") != 4 || intProp(t, meta.Properties, "unparsed") != 0 {
 		t.Errorf("Meta = %v", meta.Properties)
+	}
+	if want := fileSHA256(bundle); str(meta.Properties, "sha256") != want {
+		t.Errorf("Meta sha256 = %q, want the SHA-256 of the bundle file", str(meta.Properties, "sha256"))
 	}
 }
 
@@ -893,7 +917,7 @@ func TestLoad_CVEResultIsTiedToItsBundle(t *testing.T) {
 		if !v.Checked || len(v.Matches) != 0 {
 			t.Errorf("viewer = %+v, want checked at the new commit with no match", v)
 		}
-		if e.staleEdges(basisOf(commitTwo)) == 0 {
+		if e.staleEdges(basisOf(fresh)) == 0 {
 			t.Error("control: no stale AFFECTED_BY edge is left, so the test does not show that stale edges are ignored")
 		}
 	})
@@ -917,7 +941,7 @@ func TestLoad_CVEResultIsTiedToItsBundle(t *testing.T) {
 		}
 		stamped := 0
 		for _, sw := range e.nodes(LabelSoftware) {
-			if str(sw.Properties, "cve_basis") == basisOf(commitTwo) {
+			if str(sw.Properties, "cve_basis") == basisOf(b2) {
 				stamped++
 			}
 			if r, err := e.view().CVEResultOf(sw.ID); err != nil || (r.Checked && r.Commit == commitTwo) {
@@ -1008,6 +1032,36 @@ func TestLoad_CVEResultIsTiedToItsBundle(t *testing.T) {
 	})
 }
 
+// Two bundles of one commit can hold other records (a change in cve.Build).
+// The basis names the bundle bytes, so the match that only the older bundle
+// listed is not trusted.
+func TestLoad_CVEBasisNamesTheBundleBytes(t *testing.T) {
+	e := newLoadEnv(t)
+	older, _, _ := bundleAt(t, commitOne, recEditor, recViewer)
+	newer, _, _ := bundleAt(t, commitOne, recEditor)
+	if basisOf(older) == basisOf(newer) {
+		t.Fatal("control: two bundles of one commit have one basis")
+	}
+	in := e.input(e.ref(buildZip(t, wsEng1, baseRows(t)), "WS-ENG-1"))
+	in.Bundle = older
+	if _, err := e.s.Load(in); err != nil {
+		t.Fatal(err)
+	}
+	if r := e.cveOf("Example Viewer", "2019 R2"); !slices.Equal(cveIDs(r), []string{"CVE-2099-0101"}) {
+		t.Fatalf("control: viewer = %+v, want CVE-2099-0101 from the older bundle", r)
+	}
+	in.Bundle = newer
+	if _, err := e.s.Load(in); err != nil {
+		t.Fatal(err)
+	}
+	if r := e.cveOf("Example Viewer", "2019 R2"); !r.Checked || len(r.Matches) != 0 {
+		t.Errorf("viewer = %+v, want checked with no match: the newer bundle of the same commit does not list it", r)
+	}
+	if e.staleEdges(basisOf(newer)) == 0 {
+		t.Error("control: the older edge is gone, so the test does not show that a stale edge is ignored")
+	}
+}
+
 func TestLoad_CVEBasisFollowsTheAliasTable(t *testing.T) {
 	// The record names a product that only the alias table links to the
 	// collected editor.
@@ -1023,9 +1077,9 @@ func TestLoad_CVEBasisFollowsTheAliasTable(t *testing.T) {
 	sum := func(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
 	e := newLoadEnv(t)
 	bundle, _, _ := bundleAt(t, commitOne, recAliased)
-	rawOne, aliasOne := aliasFile("Aliased Vendor")
+	_, aliasOne := aliasFile("Aliased Vendor")
 	in := e.input(e.ref(buildZip(t, wsEng1, baseRows(t)), "WS-ENG-1"))
-	in.Bundle, in.Aliases, in.AliasesSHA256 = bundle, aliasOne, sum(rawOne)
+	in.Bundle, in.Aliases = bundle, aliasOne
 	if _, err := e.s.Load(in); err != nil {
 		t.Fatal(err)
 	}
@@ -1034,24 +1088,15 @@ func TestLoad_CVEBasisFollowsTheAliasTable(t *testing.T) {
 	}
 	// The same commit, and an alias table that no longer links the editor.
 	rawTwo, aliasTwo := aliasFile("Other Vendor")
-	in.Aliases, in.AliasesSHA256 = aliasTwo, sum(rawTwo)
+	in.Aliases = aliasTwo
 	if _, err := e.s.Load(in); err != nil {
 		t.Fatal(err)
 	}
 	if r := e.cveOf("Example Editor", "1.5.0"); !r.Checked || len(r.Matches) != 0 {
 		t.Errorf("editor = %+v, want checked with no match: the old alias edge is stale", r)
 	}
-	if e.staleEdges(basisOf(commitOne, sum(rawTwo))) == 0 {
+	if e.staleEdges(basisOf(bundle, sum(rawTwo))) == 0 {
 		t.Error("control: the old edge is gone, so the test does not show that a stale edge is ignored")
-	}
-	// A load with aliases and no hash, or a hash and no aliases, is refused.
-	in.AliasesSHA256 = ""
-	if _, err := e.s.Load(in); err == nil {
-		t.Error("aliases with no hash were accepted")
-	}
-	in.Aliases, in.AliasesSHA256 = nil, sum(rawTwo)
-	if _, err := e.s.Load(in); err == nil {
-		t.Error("a hash with no aliases was accepted")
 	}
 }
 
@@ -1083,7 +1128,7 @@ func TestLoad_StoppedLoadKeepsTheTrustedCVEText(t *testing.T) {
 	}
 	// Positive control: the new text is in the store, so the check can fail.
 	vuln := e.node(LabelVulnerability, "CVE-2099-0100")
-	if _, ok := vuln.Properties["text_"+basisOf(commitTwo)]; !ok {
+	if _, ok := vuln.Properties["text_"+basisOf(b2)]; !ok {
 		t.Error("control: the stopped load wrote no text for the new basis")
 	}
 	// The rerun moves Meta, shows the new text and drops the old basis.
@@ -1096,11 +1141,11 @@ func TestLoad_StoppedLoadKeepsTheTrustedCVEText(t *testing.T) {
 		t.Errorf("after the rerun = %+v, want the new text", got)
 	}
 	vuln = e.node(LabelVulnerability, "CVE-2099-0100")
-	if _, ok := vuln.Properties["text_"+basisOf(commitOne)]; ok {
+	if _, ok := vuln.Properties["text_"+basisOf(b1)]; ok {
 		t.Error("the old basis text is still on the Vulnerability node after Meta moved")
 	}
 	for _, ed := range e.edges(EdgeAffectedBy) {
-		if _, ok := ed.Properties["match_"+basisOf(commitOne)]; ok {
+		if _, ok := ed.Properties["match_"+basisOf(b1)]; ok {
 			t.Error("the old basis match is still on the edge after Meta moved")
 		}
 	}

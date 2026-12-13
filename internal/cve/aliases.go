@@ -2,7 +2,9 @@ package cve
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/csv"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -28,7 +30,18 @@ type aliasValue struct{ vendor, product string }
 // Aliases maps a collected product name to the vendor and product names that
 // the CVE data uses. The zero value and a nil pointer hold no entry.
 type Aliases struct {
-	m map[aliasKey]aliasValue
+	m      map[aliasKey]aliasValue
+	sha256 string
+}
+
+// SHA256 returns the lowercase hex SHA-256 of the exact bytes that LoadAliases
+// read, or "" for a nil table. A consumer that stores a result of this table
+// names the table by this digest.
+func (a *Aliases) SHA256() string {
+	if a == nil {
+		return ""
+	}
+	return a.sha256
 }
 
 func aliasErr(line int, rule string) error {
@@ -56,7 +69,8 @@ func LoadAliases(r io.Reader) (*Aliases, error) {
 	cr := csv.NewReader(bytes.NewReader(data))
 	cr.FieldsPerRecord = len(requiredAliasHeader)
 	cr.ReuseRecord = true
-	a := &Aliases{m: map[aliasKey]aliasValue{}}
+	sum := sha256.Sum256(data)
+	a := &Aliases{m: map[aliasKey]aliasValue{}, sha256: hex.EncodeToString(sum[:])}
 	for n := 0; ; n++ {
 		rec, err := cr.Read()
 		if errors.Is(err, io.EOF) {
