@@ -883,3 +883,41 @@ func TestInventory_Version(t *testing.T) {
 		t.Errorf("nil Inventory Version = %d, want 0", n)
 	}
 }
+
+// The hash covers every byte Load read, byte-order mark included, so it
+// equals the SHA-256 of the file on disk.
+func TestLoad_SHA256(t *testing.T) {
+	data, err := os.ReadFile("testdata/inventory_v2.csv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := func(b []byte) string { s := sha256.Sum256(b); return hex.EncodeToString(s[:]) }
+	inv, _, err := Load(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := inv.SHA256(); got != sum(data) {
+		t.Errorf("SHA256 = %s, want %s", got, sum(data))
+	}
+	withBOM := append([]byte("\ufeff"), data...)
+	invBOM, _, err := Load(bytes.NewReader(withBOM))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := invBOM.SHA256(); got != sum(withBOM) {
+		t.Errorf("BOM SHA256 = %s, want %s", got, sum(withBOM))
+	}
+	// Control: the hash can differ, for a one-byte change and for the mark.
+	other := append([]byte(nil), data...)
+	other[len(other)-1] ^= 0x01
+	if o, _, err := Load(bytes.NewReader(append(other, '\n'))); err == nil && o.SHA256() == inv.SHA256() {
+		t.Error("a changed file gives the same hash")
+	}
+	if invBOM.SHA256() == inv.SHA256() {
+		t.Error("the byte-order mark does not change the hash")
+	}
+	var nilInv *Inventory
+	if nilInv.SHA256() != "" {
+		t.Error("nil Inventory gives a hash")
+	}
+}

@@ -41,10 +41,40 @@ const (
 	// for a dirty tree. The old limit of 64 refused every such build.
 	MaxToolVersion = 128
 	maxReasonBytes = 64
+
+	// MaxFilePathBytes is the limit on a target file path. The largest real
+	// OS path is 32767 UTF-16 units on Windows, 3 bytes each in UTF-8.
+	// A smaller cap would let an attacker pick a long path so that a size
+	// rule drops the item.
+	MaxFilePathBytes = 98301
 )
+
+// ErrTooLarge means the plan is over MaxPlanBytes.
+var ErrTooLarge = errors.New("plan: the plan is larger than MaxPlanBytes")
 
 // ErrNotOperator means the signing key does not hold the operator role.
 var ErrNotOperator = errors.New("plan: signer does not hold the operator role")
+
+// Class is the asset class that a plan records. Its JSON form is "it" or "ot".
+type Class string
+
+// The two asset classes.
+const (
+	ClassIT Class = "it"
+	ClassOT Class = "ot"
+)
+
+// The wire names of the actions. Every package takes them from here.
+const (
+	ActionKill       = "kill-process"
+	ActionQuarantine = "quarantine-file"
+	ActionIsolate    = "isolate-host"
+)
+
+// KnownAction reports whether a is one of the three action names, byte-exact.
+func KnownAction(a string) bool {
+	return a == ActionKill || a == ActionQuarantine || a == ActionIsolate
+}
 
 // Item is one decision. The plan holds no display text: a diff is rendered
 // from these fields only.
@@ -53,7 +83,7 @@ type Item struct {
 	FindingID  string `json:"finding_id"`
 	AssetID    string `json:"asset_id"` // inventory ID, or the claimed ID of an unverified host
 	HostKey    string `json:"host_key"`
-	AssetClass string `json:"asset_class"` // "it" or "ot"
+	AssetClass Class  `json:"asset_class"`
 	Verdict    string `json:"verdict"`
 	Reason     string `json:"reason"`
 	// Concerns lists every check that policy.Concerns reports, in check
@@ -114,11 +144,11 @@ type Input struct {
 func ActionName(k detect.ActionKind) string {
 	switch k {
 	case detect.ActionKillProcess:
-		return "kill-process"
+		return ActionKill
 	case detect.ActionQuarantineFile:
-		return "quarantine-file"
+		return ActionQuarantine
 	case detect.ActionIsolateHost:
-		return "isolate-host"
+		return ActionIsolate
 	}
 	return ""
 }
@@ -194,6 +224,10 @@ func Build(in Input, operatorKey ed25519.PrivateKey) ([]byte, Signed, error) {
 	if err != nil {
 		return nil, Signed{}, err
 	}
+	// Name the size here: Read would refuse the same bytes with a generic error.
+	if len(raw) > MaxPlanBytes {
+		return nil, Signed{}, fmt.Errorf("%w: %d findings; split them by host", ErrTooLarge, len(in.Findings))
+	}
 	s, err := Read(raw, in.People)
 	if err != nil {
 		return nil, Signed{}, fmt.Errorf("plan: built plan fails its own check: %w", err)
@@ -212,12 +246,12 @@ func decide(in Input, f detect.Finding, rnd io.Reader) (Item, error) {
 		return Item{}, err
 	}
 	d := policy.Decide(f, in.Host, in.Policy, policy.WindowState{}, in.Now)
-	assetID, class := in.Host.ID, "ot"
+	assetID, class := in.Host.ID, ClassOT
 	if in.Host.Unverified {
 		assetID = in.Host.ClaimedID
 	}
 	if in.Host.Class == asset.ClassIT {
-		class = "it"
+		class = ClassIT
 	}
 	var concerns []string
 	if d.Verdict == policy.NeedsApproval {
@@ -249,6 +283,9 @@ func randomID(r io.Reader) (string, error) {
 // frame and signature, operator role, strict decode, canonical form, then
 // each field. It never repairs: any difference is an error.
 func Read(raw []byte, people *approval.People) (Signed, error) {
+	if len(raw) > MaxPlanBytes {
+		return Signed{}, fmt.Errorf("%w: %w", envelope.ErrMalformed, ErrTooLarge)
+	}
 	keyOf := func(id string) (ed25519.PublicKey, bool) {
 		p, ok := people.Key(id)
 		return p.Public, ok
@@ -328,20 +365,22 @@ func checkItem(it Item) string {
 		return "finding_id is not 64 lowercase hex"
 	case it.AssetID == "" || it.HostKey == "":
 		return "asset_id or host_key is empty"
-	case it.AssetClass != "it" && it.AssetClass != "ot":
+	case it.AssetClass != ClassIT && it.AssetClass != ClassOT:
 		return "asset_class is not it or ot"
 	case !validVerdict(it.Verdict):
 		return "verdict is unknown"
-	case it.AssetClass == "ot" && it.Verdict != policy.Refuse.String():
+	case it.AssetClass == ClassOT && it.Verdict != policy.Refuse.String():
 		// Defence in depth. CheckAsset and the token are the real gates.
 		// Policy refuses every OT asset today. If a later policy change
 		// makes this rule fail, the alarm is intended: review the change.
 		return "an ot item must be refused"
 	case !printableLower(it.Reason, maxReasonBytes):
 		return "reason is not 1 to 64 lowercase letters and hyphens"
+	case !reasonMatchesVerdict(it.Reason, it.Verdict):
+		return "reason does not match verdict"
 	case !concernsValid(it.Concerns, it.Verdict):
 		return "concerns are not a subset of the five concern reasons in check order, on a needs-approval item"
-	case it.Action != "kill-process" && it.Action != "quarantine-file" && it.Action != "isolate-host":
+	case !KnownAction(it.Action):
 		return "action is unknown"
 	case it.Target.Kind != "process" && it.Target.Kind != "file":
 		return "target kind is not process or file"
@@ -349,6 +388,8 @@ func checkItem(it Item) string {
 		// A refused item may keep an inexact target as a record (policy
 		// reason target-not-exact), so only the other verdicts need one.
 		return it.Action + " needs an exact target"
+	case len(it.Target.FilePath) > MaxFilePathBytes:
+		return "target file_path is too long"
 	case it.Target.FileSHA256 != "" && !isHex(it.Target.FileSHA256, 64):
 		return "target file_sha256 is not 64 lowercase hex"
 	case !isHex(it.EvidenceHash, 64):
@@ -357,6 +398,13 @@ func checkItem(it Item) string {
 		return "observed_at is missing"
 	}
 	return ""
+}
+
+// reasonMatchesVerdict reports whether policy gives this verdict with this
+// reason. The table lives in policy, so it cannot drift from Decide.
+func reasonMatchesVerdict(reason, verdict string) bool {
+	want, ok := policy.VerdictFor(policy.Reason(reason))
+	return ok && want.String() == verdict
 }
 
 // concernOrder is the order of the checks that policy.Concerns reports.
@@ -391,9 +439,9 @@ func targetFits(action string, t approval.Target) bool {
 	process := t.Kind == "process" && t.PID > 0 && !t.ProcessStart.IsZero()
 	file := t.Kind == "file" && t.FilePath != "" && isHex(t.FileSHA256, 64)
 	switch action {
-	case "kill-process":
+	case ActionKill:
 		return process
-	case "quarantine-file":
+	case ActionQuarantine:
 		return file
 	}
 	return process || file // isolate-host
@@ -465,7 +513,7 @@ func CheckAsset(it Item, inv *asset.Inventory) error {
 	// The plan's own decision comes first. An unverified host that claims a
 	// real inventory ID has that ID here, and ByID would find an IT asset.
 	switch {
-	case it.AssetClass != "it":
+	case it.AssetClass != ClassIT:
 		return errors.New("plan: item is not class it")
 	case it.Verdict != policy.NeedsApproval.String():
 		return errors.New("plan: item verdict is not needs-approval")

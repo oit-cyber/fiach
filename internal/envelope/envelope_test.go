@@ -106,6 +106,10 @@ func TestOpen_Rejects(t *testing.T) {
 		{"key id uppercase", []byte(`{"body":{"name":"a","n":1},"key_id":"` + strings.ToUpper(id) + `","sig":"` + sig + `"}` + "\n"), 1 << 16, ErrMalformed},
 		{"key id short", []byte(`{"body":{"name":"a","n":1},"key_id":"ab","sig":"` + sig + `"}` + "\n"), 1 << 16, ErrMalformed},
 		{"empty", nil, 1 << 16, ErrMalformed},
+		{"CRLF line end", append(bytes.Clone(bytes.TrimSuffix(good, []byte("\n"))), "\r\n"...), 1 << 16, ErrMalformed},
+		// The signature covers the real body, so the null body fails the
+		// signature check. The null body itself is not the reason.
+		{"body null, signature of other body", []byte(`{"body":null,"key_id":"` + id + `","sig":"` + sig + `"}` + "\n"), 1 << 16, ErrBadSignature},
 	}
 	// Positive control: the unmodified value must open under the same setup.
 	if _, _, err := Open(testDomain, good, 1<<16, keyring(pub)); err != nil {

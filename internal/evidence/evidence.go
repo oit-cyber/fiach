@@ -102,7 +102,7 @@ func Open(root string, maxSize int64) (*Store, error) {
 // input, and changes nothing when the set already holds it.
 func (s *Store) Put(r io.Reader, collectorSHA256 string) (in Input, err error) {
 	if !IsSHA256Hex(collectorSHA256) {
-		return Input{}, fmt.Errorf("%w: collector %q", ErrInvalidHash, collectorSHA256)
+		return Input{}, fmt.Errorf("%w: collector hash", ErrInvalidHash)
 	}
 
 	tmp, err := os.CreateTemp(filepath.Join(s.root, "tmp"), "put-*")
@@ -297,13 +297,6 @@ func (s *Store) Collector(inputSHA string) (string, error) {
 	return set[0], nil
 }
 
-func checkCollector(inputSHA string, set []string, want string) error {
-	if !slices.Contains(set, want) {
-		return fmt.Errorf("%w: input %s, collector %q", ErrCollectorMismatch, inputSHA, want)
-	}
-	return nil
-}
-
 // Read returns the record bytes that ref points at, after checking them
 // against ref.RecordSHA256 and the recorded collector.
 func (s *Store) Read(ref Ref) (_ []byte, err error) {
@@ -315,8 +308,8 @@ func (s *Store) Read(ref Ref) (_ []byte, err error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := checkCollector(ref.InputSHA256, recorded, ref.CollectorSHA256); err != nil {
-		return nil, err
+	if !slices.Contains(recorded, ref.CollectorSHA256) {
+		return nil, fmt.Errorf("%w: the stored collector record does not match", ErrCollectorMismatch)
 	}
 
 	f, err := os.Open(s.inputPath(ref.InputSHA256)) //nolint:gosec // G304: hash validated above, as for ReadFile.
@@ -351,7 +344,7 @@ func (s *Store) Read(ref Ref) (_ []byte, err error) {
 func (r Ref) validate() error {
 	for _, h := range []string{r.InputSHA256, r.CollectorSHA256, r.RecordSHA256} {
 		if !IsSHA256Hex(h) {
-			return fmt.Errorf("%w: %w: %q", ErrInvalidRef, ErrInvalidHash, h)
+			return fmt.Errorf("%w: %w: hash", ErrInvalidRef, ErrInvalidHash)
 		}
 	}
 	switch {
@@ -405,7 +398,7 @@ func syncDir(dir string) error {
 // the bytes that sha names. The caller closes the file.
 func (s *Store) OpenInput(sha string) (_ *os.File, err error) {
 	if !IsSHA256Hex(sha) {
-		return nil, fmt.Errorf("%w: input %q", ErrInvalidHash, sha)
+		return nil, fmt.Errorf("%w: input hash", ErrInvalidHash)
 	}
 	f, err := os.Open(s.inputPath(sha)) //nolint:gosec // G304: hash validated above, as for Read.
 	if errors.Is(err, os.ErrNotExist) {

@@ -80,27 +80,47 @@ func runRespond(args []string, stdout, stderr io.Writer, now func() time.Time) (
 	}
 
 	out, err := respond.Execute(context.Background(), respond.Config{
-		Plan: rawPlan, Token: rawToken, People: chain.People, Inventory: inv, InventorySHA256: sha256Hex(invBytes),
+		Plan: rawPlan, Token: rawToken, People: chain.People, Inventory: inv,
 		CustomerID: chain.Customer.CustomerID, CustomerSHA256: chain.RecordSHA256,
-		LogPath: f.actionLog, LogKey: logKey, Sink: respondSink, Now: now().UTC(),
+		LogPath: f.actionLog, LogKey: logKey, Sink: respondSink, Now: func() time.Time { return now().UTC() },
 	})
 	if err != nil {
 		// A failed run may have changed the log. Print the head first, so the
 		// operator can record it.
+		if errors.Is(err, respond.ErrSinkFailed) && out.Delivery == respond.DeliveryUnknown {
+			err = errors.Join(err, writef(stdout, "The action may have reached the host: check the host before any retry.\n"))
+		}
 		if out.Head.Seq != 0 {
 			err = errors.Join(err, printHead(stdout, out.Head))
 		}
 		return exitError, err
 	}
+	// The same three lines that approve prints, so that the operator sees
+	// the checked hashes before anything is shown for the sink.
+	if err := writef(stdout, "People list SHA-256: %s\nInventory SHA-256: %s\nRequest: %s\n", chain.People.SHA256(), inv.SHA256(), out.RequestID); err != nil {
+		return exitError, err
+	}
 	for _, line := range out.Lines {
-		if err := printf(stdout, "%s\n", line); err != nil {
+		if err := writef(stdout, "%s\n", line); err != nil {
 			return exitError, err
 		}
 	}
-	if !out.Sent {
-		if err := printf(stdout, "Dry run: nothing was sent to any host.\n"); err != nil {
+	return finishRespond(stdout, out)
+}
+
+// finishRespond prints the delivery line and the log head of a run that the
+// sink did not fail. A delivery state that is not valid after success is a
+// fault, but the log has changed by then, so the head is still printed.
+func finishRespond(stdout io.Writer, out respond.Outcome) (int, error) {
+	switch out.Delivery {
+	case respond.DeliverySent:
+	case respond.DeliveryNotSent:
+		if err := writef(stdout, "Dry run: nothing was sent to any host.\n"); err != nil {
 			return exitError, err
 		}
+	default:
+		err := fmt.Errorf("respond: delivery state %q is not valid after success", out.Delivery)
+		return exitError, errors.Join(err, printHead(stdout, out.Head))
 	}
 	return exitClean, printHead(stdout, out.Head)
 }

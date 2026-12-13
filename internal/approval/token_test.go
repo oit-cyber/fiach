@@ -448,8 +448,99 @@ func FuzzVerifyBody(f *testing.F) {
 		if err != nil {
 			return
 		}
-		if tok.Request != want || tok.ApproverKeyID != envelope.KeyID(pubOf(kSam)) {
-			t.Fatalf("accepted token differs: %+v", tok)
+		if field := requestDifference(want, tok.Request); field != "" || tok.ApproverKeyID != envelope.KeyID(pubOf(kSam)) {
+			t.Fatalf("accepted token differs at %q: %+v", field, tok)
 		}
 	})
+}
+
+// TestRequestDifference_TimesByInstant pins the comparison. Two times that name
+// the same instant can differ in location or in the monotonic reading, so ==
+// says they differ when Equal says they match.
+func TestRequestDifference_TimesByInstant(t *testing.T) {
+	fixed := time.Date(2026, 12, 12, 23, 0, 0, 0, time.UTC)
+	now := time.Now()
+	cases := map[string]struct{ ref, same time.Time }{
+		"other location":    {fixed, fixed.In(time.FixedZone("UTC+10", 10*60*60))},
+		"monotonic reading": {now, now.Round(0)},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			want := goodRequest()
+			want.Target.ProcessStart = c.ref
+			got := want
+			got.Target.ProcessStart = c.same
+			if !c.same.Equal(c.ref) {
+				t.Fatal("control: the two times do not name one instant")
+			}
+			if c.ref == c.same { //nolint:staticcheck // the control must show that == differs, so == stays
+				t.Fatal("control: == does not see a difference, so the case proves nothing")
+			}
+			if field := requestDifference(want, got); field != "" {
+				t.Errorf("same instant reported as a difference at %q", field)
+			}
+		})
+	}
+	// Positive control: a different instant is still a difference.
+	other := goodRequest()
+	other.Target.ProcessStart = fixed.Add(time.Nanosecond)
+	base := goodRequest()
+	base.Target.ProcessStart = fixed
+	if field := requestDifference(base, other); field != "target.process_start" {
+		t.Errorf("different instant reported as %q", field)
+	}
+}
+
+// requestDifference is an independent oracle for the fuzz test. It returns the
+// JSON name of the first field that differs, or "". Times compare by instant.
+func requestDifference(want, got Request) string {
+	checks := []struct {
+		name string
+		same bool
+	}{
+		{"request_id", want.RequestID == got.RequestID},
+		{"plan_hash", want.PlanHash == got.PlanHash},
+		{"action", want.Action == got.Action},
+		{"asset_id", want.AssetID == got.AssetID},
+		{"target.kind", want.Target.Kind == got.Target.Kind},
+		{"target.pid", want.Target.PID == got.Target.PID},
+		{"target.process_start", want.Target.ProcessStart.Equal(got.Target.ProcessStart)},
+		{"target.file_path", want.Target.FilePath == got.Target.FilePath},
+		{"target.file_sha256", want.Target.FileSHA256 == got.Target.FileSHA256},
+		{"evidence_hash", want.EvidenceHash == got.EvidenceHash},
+		{"policy_hash", want.PolicyHash == got.PolicyHash},
+		{"people_sha256", want.PeopleSHA256 == got.PeopleSHA256},
+		{"inventory_sha256", want.InventorySHA256 == got.InventorySHA256},
+		{"customer_id", want.CustomerID == got.CustomerID},
+		{"customer_sha256", want.CustomerSHA256 == got.CustomerSHA256},
+	}
+	for _, c := range checks {
+		if !c.same {
+			return c.name
+		}
+	}
+	return ""
+}
+
+// verify keeps the person that the lookup returns and takes that person as
+// the signer. A lookup that returns Kim's record with Sam's public key lets
+// Open verify Sam's signature, but the kept person is not the signer. verify
+// must check that the kept person holds the key ID that Open verified.
+func TestVerify_RefusesLookupThatSwapsSigner(t *testing.T) {
+	p := tokenPeople(t)
+	raw := signGood(t, kSam)
+	sam := personOf(t, p, kSam)
+	swapped := personOf(t, p, kKim)
+	swapped.Public = sam.Public
+
+	lookup := func(string) (Person, bool) { return swapped, true }
+	_, err := verify(raw, lookup, goodRequest(), personOf(t, p, kAlex), t0.Add(time.Minute))
+	if !errors.Is(err, ErrSignerMismatch) {
+		t.Fatalf("err = %v, want ErrSignerMismatch", err)
+	}
+
+	// Positive control: a lookup that answers the same way is accepted.
+	if _, err := verify(raw, p.Key, goodRequest(), personOf(t, p, kAlex), t0.Add(time.Minute)); err != nil {
+		t.Fatalf("control: %v", err)
+	}
 }

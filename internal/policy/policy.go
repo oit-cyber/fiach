@@ -164,6 +164,23 @@ func decideVerdict(f detect.Finding, a asset.Asset, p Policy, s WindowState, now
 	return Auto, ReasonAllChecksPassed
 }
 
+// VerdictFor returns the verdict that decideVerdict gives with reason r, and
+// false for a reason that it never gives. A reader of a stored plan uses it
+// to refuse a verdict and reason that do not belong together. The table must
+// follow decideVerdict: TestDecide checks each row against it.
+func VerdictFor(r Reason) (Verdict, bool) {
+	switch r {
+	case ReasonStopSwitch, ReasonAssetMismatch, ReasonOutOfScope, ReasonOTOrUnknown, ReasonTargetNotExact:
+		return Refuse, true
+	case ReasonCriticalAsset, ReasonLowConfidence, ReasonSingleSource, ReasonEvidenceInFuture,
+		ReasonStaleEvidence, ReasonWindowLimit, ReasonAutoNotBuilt:
+		return NeedsApproval, true
+	case ReasonAllChecksPassed:
+		return Auto, true
+	}
+	return 0, false
+}
+
 // exactTarget reports whether f names one process (PID and start time) or one
 // file (path and SHA-256), and proposes an action that fits it: kill needs a
 // process, quarantine needs a file, isolate takes either. Any other action is

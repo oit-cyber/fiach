@@ -205,14 +205,23 @@ func runPlan(args []string, stdout, stderr io.Writer, now func() time.Time) (int
 func publishPlan(out string, raw []byte, logPath string, key ed25519.PrivateKey, chain trust.Chain, s plan.Signed, at time.Time) (_ actionlog.Head, err error) {
 	// Before any write, so a refused lock leaves no tmp file. The lock stops
 	// respond or another plan from appending between the counts.
-	unlock, err := actionlog.Lock(logPath)
+	unlock, err := lockLog(logPath)
 	if err != nil {
 		return actionlog.Head{}, err
 	}
+	published := false
 	defer func() {
-		if uerr := unlock(); uerr != nil {
-			err = errors.Join(err, fmt.Errorf("remove log lock: %w", uerr))
+		uerr := unlock()
+		if uerr == nil {
+			return
 		}
+		lock := logPath + ".lock"
+		if published {
+			err = errors.Join(err, fmt.Errorf("plan is published at %q %s, but the log lock was not removed: remove %q before the next plan or respond: %w",
+				out, loggedState(len(s.Body.Items)), lock, uerr))
+			return
+		}
+		err = errors.Join(err, fmt.Errorf("the log lock was not removed: remove %q before the next plan or respond: %w", lock, uerr))
 	}()
 	// The existence check sits under the lock and before Open, because Open
 	// creates a missing log.
@@ -238,22 +247,60 @@ func publishPlan(out string, raw []byte, logPath string, key ed25519.PrivateKey,
 	}
 	head, err := logHead(logPath, key, chain.Customer.CustomerID)
 	if err != nil {
-		return actionlog.Head{}, errors.Join(fmt.Errorf("proposals are logged but the log does not verify afterwards; no plan written: %w", err), os.Remove(tmp))
+		return actionlog.Head{}, errors.Join(fmt.Errorf("%s but the log does not verify afterwards; no plan written: %w", loggedClause(len(s.Body.Items)), err), os.Remove(tmp))
 	}
 	// Link fails when out exists, so a plan is never replaced. Rename would
 	// replace it without notice.
 	if err := os.Link(tmp, out); err != nil {
-		return head, errors.Join(fmt.Errorf("proposals are logged but the plan is not published: %q was not written (%w); the request IDs in the log have no plan file; the tmp file is removed", out, err), os.Remove(tmp))
+		return head, errors.Join(fmt.Errorf("%s but the plan is not published: %q was not written (%w); %s; the tmp file is removed", loggedClause(len(s.Body.Items)), out, err, noPlanFileText(len(s.Body.Items))), os.Remove(tmp))
 	}
+	published = true
+	state := loggedState(len(s.Body.Items))
 	if err := os.Remove(tmp); err != nil {
-		return head, fmt.Errorf("plan is published at %q but removing the tmp file failed: %w", out, err)
+		return head, fmt.Errorf("plan is published at %q %s, but removing the tmp file failed: %w", out, state, err)
 	}
-	d, err := os.Open(filepath.Dir(out)) //nolint:gosec // G304: the directory of the operator's -out.
-	if err != nil {
-		return head, fmt.Errorf("sync plan directory: %w", err)
+	if err := syncDir(filepath.Dir(out)); err != nil {
+		return head, fmt.Errorf("plan is published at %q %s, but the folder sync failed: %w", out, state, err)
 	}
-	return head, errors.Join(d.Sync(), d.Close())
+	return head, nil
 }
+
+// loggedState says what the log holds, for a message after the plan exists.
+// A plan with no items logs no proposal, so the text must not claim one.
+func loggedState(items int) string {
+	if items == 0 {
+		return "and the plan has no items, so no proposal was logged"
+	}
+	return "and the proposals are logged"
+}
+
+// loggedClause starts a message about a plan that is not published.
+func loggedClause(items int) string {
+	if items == 0 {
+		return "no proposals were logged (the plan has no items)"
+	}
+	return "proposals are logged"
+}
+
+func noPlanFileText(items int) string {
+	if items == 0 {
+		return "this plan was not written and the log holds no request ID for it"
+	}
+	return "this plan was not written and the request IDs in the log have no plan file from this run"
+}
+
+// syncDir flushes a folder, so the new plan name survives a crash. Only tests
+// replace it.
+var syncDir = func(dir string) error {
+	d, err := os.Open(dir) //nolint:gosec // G304: the directory of the operator's -out.
+	if err != nil {
+		return fmt.Errorf("sync plan directory: %w", err)
+	}
+	return errors.Join(d.Sync(), d.Close())
+}
+
+// lockLog takes the log lock. Only tests replace it.
+var lockLog = actionlog.Lock
 
 // logHead verifies the log that plan appends to and returns its head. The
 // log must exist and start with the init entry for the customer: plan never

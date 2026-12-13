@@ -59,23 +59,64 @@ func TestRender_QuarantineEscapesPath(t *testing.T) {
 
 func TestRender_EscapesAssetID(t *testing.T) {
 	const id = "H\u202e\n"
-	want := fmt.Sprintf("%q", id)
-	for name, mod := range map[string]func(*Item){
-		"diff":    func(*Item) {},
-		"refusal": func(it *Item) { it.Verdict, it.Reason = "refuse", "out-of-scope" },
-		"unknown": func(it *Item) { it.Action = "nope" },
-		"auto":    func(it *Item) { it.Verdict = "auto" },
+	quoted := fmt.Sprintf("%q", id)
+	for name, c := range map[string]struct {
+		mod  func(*Item)
+		head string
+	}{
+		"diff":    {func(*Item) {}, "host " + quoted + " (IT)"},
+		"refusal": {func(it *Item) { it.Verdict, it.Reason = "refuse", "out-of-scope" }, "host " + quoted + `: refused ("out-of-scope")`},
+		"unknown": {func(it *Item) { it.Action = "nope" }, "host " + quoted + " (IT)"},
+		"auto":    {func(it *Item) { it.Verdict = "auto" }, "host " + quoted + ": no action"},
 	} {
 		it := renderItem("isolate-host")
 		it.AssetID = id
-		mod(&it)
+		c.mod(&it)
 		lines := Render(it)
-		if !strings.Contains(joined(lines), want) {
-			t.Errorf("%s: %s missing in %q", name, want, lines)
+		if lines[0] != c.head {
+			t.Errorf("%s: head line = %q, want %q", name, lines[0], c.head)
 		}
 		for _, l := range lines {
 			if strings.ContainsAny(l, "\u202e\n") {
 				t.Errorf("%s: raw hostile byte in %q", name, l)
+			}
+		}
+	}
+}
+
+func isBidi(r rune) bool {
+	return (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069)
+}
+
+// Each hostile field holds U+202E and U+2067. The control scan on the raw
+// item proves the scan can see the rune, so a clean output line means the
+// rune was escaped or dropped.
+func TestRender_NoRawBidi(t *testing.T) {
+	const hostile = "\u202e\u2067"
+	for _, a := range actions {
+		for _, c := range []struct{ verdict, reason string }{
+			{"needs-approval", "critical-asset"},
+			{"refuse", "ot-or-unknown-asset"},
+			{"refuse", "out-of-scope"},
+			{"auto", "all-checks-passed"},
+		} {
+			name := a + "/" + c.verdict + "/" + c.reason
+			it := renderItem(a)
+			it.AssetID = "H" + hostile
+			it.HostKey = "K" + hostile
+			it.Target.FilePath = `C:\x` + hostile + `.exe`
+			it.Verdict, it.Reason = c.verdict, c.reason
+			if c.reason == "ot-or-unknown-asset" {
+				it.AssetClass = ClassOT
+			}
+			raw := []string{it.AssetID, it.HostKey, it.Target.FilePath}
+			if !slices.ContainsFunc(raw, func(s string) bool { return strings.IndexFunc(s, isBidi) >= 0 }) {
+				t.Fatalf("%s: control scan does not find the rune in the raw item", name)
+			}
+			for _, l := range Render(it) {
+				if strings.IndexFunc(l, isBidi) >= 0 {
+					t.Errorf("%s: raw bidi rune in %q", name, l)
+				}
 			}
 		}
 	}
@@ -249,7 +290,7 @@ func TestRender_DiffShowsApprovalConcernsAndEvidenceTime(t *testing.T) {
 		for _, want := range []string{
 			wantApprovalLine,
 			"concern: critical-asset (the asset is marked critical)",
-			"concern: stale-evidence (the evidence is older than 24 hours)",
+			"concern: stale-evidence (the evidence is older than the policy age limit)",
 			"evidence observed: 2026-12-12T09:02:11Z",
 		} {
 			if !strings.Contains(text, want) {
@@ -277,7 +318,7 @@ func TestRender_ConcernText(t *testing.T) {
 		"low-confidence":            "the finding confidence is below the policy minimum",
 		"isolate-needs-two-sources": "only one source supports isolation",
 		"evidence-in-future":        "the evidence time is after the plan time",
-		"stale-evidence":            "the evidence is older than 24 hours",
+		"stale-evidence":            "the evidence is older than the policy age limit",
 	}
 	for reason, text := range want {
 		it := renderItem("isolate-host")

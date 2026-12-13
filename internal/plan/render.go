@@ -12,7 +12,7 @@ func Render(it Item) []string {
 	switch it.Verdict {
 	case "needs-approval":
 		// The diff says IT, so it needs a verified IT class.
-		if it.AssetClass != "it" {
+		if it.AssetClass != ClassIT {
 			break
 		}
 		return renderDiff(it)
@@ -37,7 +37,7 @@ func renderDiff(it Item) []string {
 	lead := append([]string{head}, why...)
 	lead = append(lead, seen)
 	switch it.Action {
-	case "kill-process":
+	case ActionKill:
 		return append(lead,
 			"action: kill process",
 			fmt.Sprintf("before: process %d started %s is running", it.Target.PID, it.Target.ProcessStart.UTC().Format(time.RFC3339)),
@@ -45,7 +45,7 @@ func renderDiff(it Item) []string {
 			"guard:  the host stops the process only if both the PID and the start time match",
 			"never:  no reboot, no other process, no file change",
 		)
-	case "quarantine-file":
+	case ActionQuarantine:
 		return append(lead,
 			"action: quarantine file",
 			fmt.Sprintf("before: file %q with SHA-256 %s is in place", it.Target.FilePath, it.Target.FileSHA256),
@@ -53,7 +53,7 @@ func renderDiff(it Item) []string {
 			"guard:  the file hash must match the SHA-256 above at move time",
 			"never:  no reboot, no process stop, no other file change",
 		)
-	case "isolate-host":
+	case ActionIsolate:
 		return append(lead,
 			"action: isolate host",
 			"before: the host has its normal network traffic",
@@ -73,7 +73,9 @@ var concernText = map[string]string{
 	"low-confidence":            "the finding confidence is below the policy minimum",
 	"isolate-needs-two-sources": "only one source supports isolation",
 	"evidence-in-future":        "the evidence time is after the plan time",
-	"stale-evidence":            "the evidence is older than 24 hours",
+	// The plan does not carry the policy age limit, so the text names it
+	// without a number. A number here would be a guess about the policy.
+	"stale-evidence": "the evidence is older than the policy age limit",
 }
 
 // concernLines renders the concerns. Read refuses an unknown name, but Render

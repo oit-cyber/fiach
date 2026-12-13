@@ -151,6 +151,8 @@ func FuzzLoadPeople(f *testing.F) {
 		f.Fatal(err)
 	}
 	f.Add(seed)
+	// A log_key line and an unterminated quote in the first data row.
+	f.Add([]byte(head + "34750f98bd59fcfc946da45aaabe933be154a4b5094e1c4abf42866505f3c97e,\"Alex Operator,operator,8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\n"))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		p, err := LoadPeople(bytes.NewReader(data))
 		if err != nil {
@@ -184,4 +186,41 @@ func FuzzLoadPeople(f *testing.F) {
 			folded[f] = person.Name
 		}
 	})
+}
+
+// The doc comment of LoadPeople names CRLF line ends and blank lines as
+// accepted. These tests pin that. A change needs a ruling, because the people
+// list is a signed trust file.
+func TestLoadPeople_AcceptsCRLFLineEnds(t *testing.T) {
+	in := strings.ReplaceAll(head+row("Alex Operator", "operator", seedKey(1))+row("Sam Approver", "approver", seedKey(2)), "\n", "\r\n")
+	p, err := LoadPeople(strings.NewReader(in))
+	if err != nil {
+		t.Fatalf("refused CRLF list: %v", err)
+	}
+	if got, ok := p.Key(envelope.KeyID(seedKey(1))); !ok || got.Name != "Alex Operator" {
+		t.Errorf("CRLF row read as %+v ok=%v", got, ok)
+	}
+	if _, ok := p.Key(envelope.KeyID(seedKey(2))); !ok {
+		t.Error("second CRLF row missing")
+	}
+}
+
+func TestLoadPeople_BlankLines(t *testing.T) {
+	alex := row("Alex Operator", "operator", seedKey(1))
+	sam := row("Sam Approver", "approver", seedKey(2))
+	cases := map[string]string{
+		"blank line between rows": head + alex + "\n" + sam,
+		"blank last line":         head + alex + sam + "\n",
+	}
+	for name, in := range cases {
+		t.Run(name, func(t *testing.T) {
+			p, err := LoadPeople(strings.NewReader(in))
+			if err != nil {
+				t.Fatalf("refused blank line: %v", err)
+			}
+			if _, ok := p.Key(envelope.KeyID(seedKey(2))); !ok {
+				t.Error("row after the blank line is missing")
+			}
+		})
+	}
 }

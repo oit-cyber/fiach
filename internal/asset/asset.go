@@ -189,7 +189,9 @@ func ClientHostKey(clientID string) string { return "client:" + clientID }
 // Inventory maps Velociraptor client IDs, asset IDs and addresses to assets.
 type Inventory struct {
 	// version is 2 or 3, from the header.
-	version  int
+	version int
+	// sha256 is the hash of every byte Load read, byte-order mark included.
+	sha256   string
 	byClient map[string]Asset
 	byID     map[string]Asset
 	byIP     map[netip.Addr]Asset
@@ -213,6 +215,7 @@ func Load(r io.Reader) (*Inventory, []Rejection, error) {
 	}
 	// Spreadsheet programs often save CSV with a UTF-8 byte-order mark.
 	// The span offsets count from the start of the file, mark included.
+	fileSHA256 := sha256Hex(data)
 	body := bytes.TrimPrefix(data, []byte("\ufeff"))
 	bom := int64(len(data) - len(body))
 	data = body
@@ -301,6 +304,7 @@ func Load(r io.Reader) (*Inventory, []Rejection, error) {
 	// taking either row. Empty client and host IDs claim nothing.
 	inv := &Inventory{
 		version:  2,
+		sha256:   fileSHA256,
 		byClient: make(map[string]Asset, len(candidates)),
 		byID:     make(map[string]Asset, len(candidates)),
 		byIP:     make(map[netip.Addr]Asset, len(ipLines)),
@@ -379,6 +383,15 @@ func trimTerminator(data []byte, start, end int64) int64 {
 func sha256Hex(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
+}
+
+// SHA256 returns the lowercase hex SHA-256 of every byte Load read, so it
+// equals the hash of the file on disk. A nil Inventory gives "".
+func (inv *Inventory) SHA256() string {
+	if inv == nil {
+		return ""
+	}
+	return inv.sha256
 }
 
 // Lookup returns the asset for a client ID. An unknown client, or a nil

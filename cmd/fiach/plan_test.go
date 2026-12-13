@@ -753,3 +753,193 @@ func TestPlan_PartialLogPrintsHead(t *testing.T) {
 		t.Fatalf("plan head %q, verify head %q", headOf(t, stdout), headOf(t, verifyOut))
 	}
 }
+
+// stubSyncDir replaces syncDir for one test. It fails every call.
+func stubSyncDir(t *testing.T) {
+	t.Helper()
+	orig := syncDir
+	syncDir = func(string) error { return errors.New("stub: sync failed") }
+	t.Cleanup(func() { syncDir = orig })
+}
+
+// stubLockRemoval makes the lock return an unlock that fails and leaves the
+// lock file, as a real removal failure does.
+func stubLockRemoval(t *testing.T) {
+	t.Helper()
+	orig := lockLog
+	lockLog = func(path string) (func() error, error) {
+		unlock, err := orig(path)
+		if err != nil {
+			return nil, err
+		}
+		return func() error {
+			return errors.Join(errors.New("stub: unlock failed"), unlock())
+		}, nil
+	}
+	t.Cleanup(func() { lockLog = orig })
+}
+
+const loggedText = "and the proposals are logged"
+const zeroText = "and the plan has no items, so no proposal was logged"
+
+func TestPlan_FolderSyncFailureNamesTheState(t *testing.T) {
+	e := newPlanEnv(t)
+	stubSyncDir(t)
+	code, stdout, stderr := runCLI(e.args())
+	want := fmt.Sprintf("plan is published at %q %s, but the folder sync failed", e.out, loggedText)
+	if code != exitError || !strings.Contains(stderr, want) {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	if !headLine.MatchString(stdout) {
+		t.Fatalf("stdout holds no head line: %q", stdout)
+	}
+	if _, err := os.Stat(e.out); err != nil {
+		t.Fatalf("the plan must exist: %v", err)
+	}
+}
+
+// With no items no proposal is logged, so the message must not say it is.
+func TestPlan_FolderSyncFailureWithNoItems(t *testing.T) {
+	e := newPlanEnvFor(t, cleanZip(t), exitClean)
+	stubSyncDir(t)
+	code, stdout, stderr := runCLI(e.args())
+	want := fmt.Sprintf("plan is published at %q %s, but the folder sync failed", e.out, zeroText)
+	if code != exitError || !strings.Contains(stderr, want) {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	if strings.Contains(stderr, "proposals are logged") {
+		t.Fatalf("stderr claims logged proposals: %s", stderr)
+	}
+	if !headLine.MatchString(stdout) {
+		t.Fatalf("stdout holds no head line: %q", stdout)
+	}
+}
+
+func TestPlan_LockRemovalFailureNamesTheLock(t *testing.T) {
+	e := newPlanEnv(t)
+	stubLockRemoval(t)
+	code, stdout, stderr := runCLI(e.args())
+	want := fmt.Sprintf("plan is published at %q %s, but the log lock was not removed: remove %q before the next plan or respond",
+		e.out, loggedText, e.actionLog+".lock")
+	if code != exitError || !strings.Contains(stderr, want) {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	if !headLine.MatchString(stdout) {
+		t.Fatalf("stdout holds no head line: %q", stdout)
+	}
+}
+
+func TestPlan_LockRemovalFailureWithNoItems(t *testing.T) {
+	e := newPlanEnvFor(t, cleanZip(t), exitClean)
+	stubLockRemoval(t)
+	code, _, stderr := runCLI(e.args())
+	want := fmt.Sprintf("plan is published at %q %s, but the log lock was not removed", e.out, zeroText)
+	if code != exitError || !strings.Contains(stderr, want) || strings.Contains(stderr, "proposals are logged") {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+}
+
+// A link failure with zero items must not say that proposals are logged.
+func TestPublishPlan_LinkFailureWithNoItems(t *testing.T) {
+	e := newPlanEnv(t)
+	raw, logKey, chain, signed := publishInputs(t, e)
+	withItems := signed
+	signed.Body.Items = nil
+	if err := os.WriteFile(e.out, []byte("existing"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
+	if err == nil || !strings.Contains(err.Error(), "no proposals were logged (the plan has no items)") ||
+		!strings.Contains(err.Error(), "this plan was not written and the log holds no request ID for it") ||
+		strings.Contains(err.Error(), "no plan file exists") ||
+		strings.Contains(err.Error(), "proposals are logged") {
+		t.Fatalf("err = %v", err)
+	}
+	// Control: with items, the same failure says that proposals are logged.
+	_, err = publishPlan(e.out, raw, e.actionLog, logKey, chain, withItems, withItems.Body.CreatedAt)
+	if err == nil || !strings.Contains(err.Error(), "proposals are logged") ||
+		!strings.Contains(err.Error(), "this plan was not written and the request IDs in the log have no plan file from this run") {
+		t.Fatalf("control: err = %v", err)
+	}
+}
+
+func TestPlan_CorruptLogRefuses(t *testing.T) {
+	e := newPlanEnv(t)
+	// Control: the fixture log passes.
+	control := e.args()
+	control[len(control)-1] = filepath.Join(e.dir, "control.json")
+	if code, _, stderr := runCLI(control); code != exitAttention {
+		t.Fatalf("control: exit %d, %s", code, stderr)
+	}
+	b := readFile(t, e.actionLog)
+	b[len(b)/2] ^= 0x01
+	if err := os.WriteFile(e.actionLog, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr := runCLI(e.args())
+	if code != exitError || !strings.Contains(stderr, "action log does not verify") {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	if _, err := os.Lstat(e.out); err == nil {
+		t.Fatal("a plan was written")
+	}
+}
+
+func TestPlan_EmptyLogRefuses(t *testing.T) {
+	e := newPlanEnv(t)
+	if err := os.WriteFile(e.actionLog, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr := runCLI(e.args())
+	if code != exitError || !strings.Contains(stderr, "action log does not verify") || !strings.Contains(stderr, "trust: log init refused") {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+}
+
+func TestPlan_RejectedInventoryRowWarns(t *testing.T) {
+	e := newPlanEnv(t)
+	inv := string(readFile(t, fixtureInv)) + "BAD-1,,bad.example,NOT-A-ZONE,no,yes,\n"
+	invPath := filepath.Join(e.dir, "inv.csv")
+	if err := os.WriteFile(invPath, []byte(inv), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args := e.args()
+	for i, a := range args {
+		if a == fixtureInv {
+			args[i] = invPath
+		}
+	}
+	code, _, stderr := runCLI(args)
+	if code != exitAttention || !strings.Contains(stderr, "fiach plan: inventory line ") || !strings.Contains(stderr, " rejected: ") {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	// Control: the fixture inventory gives no warning.
+	e2 := newPlanEnv(t)
+	if _, _, stderr := runCLI(e2.args()); strings.Contains(stderr, "rejected") {
+		t.Fatalf("control warned: %s", stderr)
+	}
+}
+
+// runPlan verifies the log first, so this guards the window in which the log
+// is emptied after that check and before publishPlan takes the lock.
+func TestPublishPlan_RefusesAnEmptyLog(t *testing.T) {
+	e := newPlanEnv(t)
+	raw, logKey, chain, signed := publishInputs(t, e)
+	if err := os.WriteFile(e.actionLog, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
+	if err == nil || !strings.Contains(err.Error(), "action log does not verify") || !strings.Contains(err.Error(), "trust: log init refused") {
+		t.Fatalf("err = %v", err)
+	}
+	// Without the check, publishPlan appends to the empty log and fails
+	// only afterwards, so the log must still be empty.
+	if got := readFile(t, e.actionLog); len(got) != 0 {
+		t.Fatalf("the log holds %d bytes, want 0", len(got))
+	}
+	for _, p := range []string{e.out, e.out + ".tmp"} {
+		if _, statErr := os.Lstat(p); statErr == nil {
+			t.Fatalf("%s exists", p)
+		}
+	}
+}

@@ -23,7 +23,7 @@ var countedKinds = []actionlog.Kind{actionlog.KindInit, actionlog.KindProposal, 
 // printHead prints the head line that plan, respond, log init and log verify
 // share. A person copies it to hold as a checkpoint for log verify -head.
 func printHead(w io.Writer, h actionlog.Head) error {
-	return printf(w, "Log head: %d %s\n", h.Seq, h.Hash)
+	return writef(w, "Log head: %d %s\n", h.Seq, h.Hash)
 }
 
 // runLog dispatches the log subcommands.
@@ -147,7 +147,7 @@ func runLogVerify(args []string, stdout, stderr io.Writer) (int, error) {
 		return exitError, err
 	}
 	for _, k := range countedKinds {
-		if err := printf(stdout, "%s %d\n", k, counts[k]); err != nil {
+		if err := writef(stdout, "%s %d\n", k, counts[k]); err != nil {
 			return exitError, err
 		}
 	}

@@ -119,14 +119,14 @@ func runApprove(args []string, stdout, stderr io.Writer, now func() time.Time) (
 		return exitError, fmt.Errorf("refused: %w", err)
 	}
 
-	if err := printf(stdout, "People list SHA-256: %s\nInventory SHA-256: %s\nRequest: %s\n", people.SHA256(), invSHA, item.RequestID); err != nil {
+	if err := writef(stdout, "People list SHA-256: %s\nInventory SHA-256: %s\nRequest: %s\n", people.SHA256(), invSHA, item.RequestID); err != nil {
 		return exitError, err
 	}
-	if err := printf(stdout, "Customer: %q (%s)\n", chain.Customer.CustomerName, chain.Customer.CustomerID); err != nil {
+	if err := writef(stdout, "Customer: %q (%s)\n", chain.Customer.CustomerName, chain.Customer.CustomerID); err != nil {
 		return exitError, err
 	}
 	for _, line := range plan.Render(item) {
-		if err := printf(stdout, "  %s\n", line); err != nil {
+		if err := writef(stdout, "  %s\n", line); err != nil {
 			return exitError, err
 		}
 	}
@@ -147,7 +147,7 @@ func runApprove(args []string, stdout, stderr io.Writer, now func() time.Time) (
 	if err := writeNew(f.out, token); err != nil {
 		return exitError, err
 	}
-	if err := printf(stdout, "Token: %q (valid for %s)\n", f.out, f.window); err != nil {
+	if err := writef(stdout, "Token: %q (valid for %s)\n", f.out, f.window); err != nil {
 		return exitError, err
 	}
 	return exitClean, nil
@@ -158,7 +158,7 @@ func sha256Hex(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func printf(w io.Writer, format string, a ...any) error {
+func writef(w io.Writer, format string, a ...any) error {
 	if _, err := fmt.Fprintf(w, format, a...); err != nil {
 		return fmt.Errorf("write result: %w", err)
 	}
