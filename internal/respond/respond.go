@@ -98,7 +98,7 @@ type Outcome struct {
 	// Delivery is set by Execute, not by a sink, and on a sink error too.
 	Delivery Delivery
 	// RequestID is the request ID of the plan item that Execute checked. It
-	// is set by Execute, not by a sink, on success only.
+	// is set by Execute, not by a sink, on every path after the intent entry.
 	RequestID string
 }
 
