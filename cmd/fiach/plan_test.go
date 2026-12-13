@@ -629,3 +629,30 @@ func TestPlan_BindsTheCustomer(t *testing.T) {
 		t.Fatalf("plan binds %q %q, want acme-water %s", s.Body.CustomerID, s.Body.CustomerSHA256, chain.RecordSHA256)
 	}
 }
+
+// The probe runs before any write, so a FAT store refuses the plan: no plan
+// file, and the log is unchanged.
+func TestPlan_RefusesNoHardLinks(t *testing.T) {
+	e := newPlanEnv(t)
+	before := logState(t, e)
+	s := stubLink(t)
+	s.fail = true
+	code, stdout, stderr := runCLI(e.args())
+	if code != exitError || !strings.Contains(stderr, "the case folder must be on a disk that supports hard links (not FAT or exFAT)") {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	if stdout != "" || s.calls == 0 {
+		t.Fatalf("stdout %q, link calls %d", stdout, s.calls)
+	}
+	if _, err := os.Lstat(e.out); err == nil {
+		t.Fatal("a plan was written")
+	}
+	if logState(t, e) != before {
+		t.Fatal("the action log changed")
+	}
+	// Positive control: the same command succeeds once links work.
+	s.fail = false
+	if code, _, stderr := runCLI(e.args()); code != exitAttention {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+}

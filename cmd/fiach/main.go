@@ -229,6 +229,11 @@ func runAssess(args []string, stdout, stderr io.Writer, now func() time.Time) (r
 	if err != nil {
 		return report.Report{}, err
 	}
+	// Probed after Open, which only makes the store's own folders, and
+	// before the report folder is made or any report is written.
+	if err := requireHardLinks(f.evidence); err != nil {
+		return report.Report{}, err
+	}
 	if err := os.MkdirAll(f.out, 0o700); err != nil {
 		return report.Report{}, fmt.Errorf("create report directory: %w", err)
 	}

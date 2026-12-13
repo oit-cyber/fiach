@@ -125,6 +125,14 @@ func runPlan(args []string, stdout, stderr io.Writer, now func() time.Time) (int
 	if err != nil {
 		return exitError, err
 	}
+	// Both folders take a hard link before the log lock and any write. The
+	// plan is linked into the folder of -out, so that folder is probed too.
+	if err := requireHardLinks(f.evidence); err != nil {
+		return exitError, err
+	}
+	if err := requireHardLinks(filepath.Dir(f.out)); err != nil {
+		return exitError, err
+	}
 	collector, err := store.Collector(f.zipSHA)
 	if err != nil {
 		return exitError, fmt.Errorf("collector record: %w", err)
