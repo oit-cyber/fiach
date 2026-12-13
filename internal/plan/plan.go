@@ -35,7 +35,10 @@ const (
 	// MaxItems is the most items in one plan.
 	MaxItems = 1000
 
-	maxToolVersion = 64
+	// MaxToolVersion is the limit on tool_version. A VCS build names itself
+	// with a pseudo-version, a 40-byte revision and a modified mark: 92 bytes
+	// for a dirty tree. The old limit of 64 refused every such build.
+	MaxToolVersion = 128
 	maxReasonBytes = 64
 )
 
@@ -280,8 +283,8 @@ func checkBody(b Body, keyID string) string {
 		return "created_at is missing"
 	case b.OperatorKeyID != keyID:
 		return "operator_key_id is not the signing key"
-	case !printable(b.ToolVersion, maxToolVersion):
-		return "tool_version is not 1 to 64 printable ASCII bytes"
+	case !printable(b.ToolVersion, MaxToolVersion):
+		return "tool_version is not 1 to 128 printable ASCII bytes"
 	case !isHex(b.ZipSHA256, 64), !isHex(b.CollectorSHA256, 64), !isHex(b.InventorySHA256, 64),
 		!isHex(b.PeopleSHA256, 64), !isHex(b.PolicyHash, 64):
 		return "a hash field is not 64 lowercase hex"

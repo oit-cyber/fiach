@@ -316,8 +316,14 @@ func writeNew(path string, body []byte) (err error) {
 // version names the build: the module version and the VCS revision, so a
 // report says which Fiach made it.
 func version() string {
-	bi, ok := debug.ReadBuildInfo()
-	if !ok {
+	bi, _ := debug.ReadBuildInfo() // nil when the binary has no build data
+	return versionOf(bi)
+}
+
+// versionOf is version for given build data. go test stamps no VCS data, so
+// tests call this with the shape that a release build has.
+func versionOf(bi *debug.BuildInfo) string {
+	if bi == nil {
 		return "unknown"
 	}
 	v := bi.Main.Version
