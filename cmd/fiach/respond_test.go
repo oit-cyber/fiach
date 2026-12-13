@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/oit-cyber/fiach/internal/actionlog"
 	"github.com/oit-cyber/fiach/internal/approval"
@@ -381,6 +382,7 @@ func TestApprove_ShowRefusesSigningFlags(t *testing.T) {
 		"key":    {"-key", e.samKey},
 		"out":    {"-out", filepath.Join(e.dir, "t.json")},
 		"ticket": {"-ticket", "CHG-1"},
+		"for":    {"-for", "1h"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if code, _, _ := runCLI(append(e.showArgs(id), extra...)); code != exitUsage {
@@ -451,6 +453,133 @@ func TestApprove_RefusesUnverifiedHost(t *testing.T) {
 	}
 	if _, err := os.Lstat(token); err == nil {
 		t.Fatal("a token was written")
+	}
+	// Positive control: the same approve against the plan that the unchanged
+	// fixture inventory makes signs. So the refusals above come from the
+	// unverified host, and not from the key, the people list or the plan.
+	goodPlan := filepath.Join(e.dir, "plan-fixture.json")
+	good := e.planWith(t, fixtureInv, goodPlan)
+	code, _, stderr := runCLI(e.approveArgs(goodPlan, fixtureInv, e.samKey, firstNeedingApproval(t, good).RequestID, token))
+	if code != exitClean {
+		t.Fatalf("control: exit %d, stderr %s", code, stderr)
+	}
+}
+
+// tokenWindow returns not_after minus not_before of the token at path, as
+// approve signed it. The token is read with the people list and the request
+// of the plan item, so that it must verify.
+func (e respondEnv) tokenWindow(t *testing.T, s plan.Signed, requestID, path string) time.Duration {
+	t.Helper()
+	people, err := approval.LoadPeople(bytes.NewReader(readFile(t, e.people)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, req, err := s.Request(requestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := approval.Verify(readFile(t, path), people, req, s.Operator, fixedNow())
+	if err != nil {
+		t.Fatalf("token at %s does not verify: %v", path, err)
+	}
+	return tok.NotAfter.Sub(tok.NotBefore)
+}
+
+// The window is one hour by default, and 4h is the longest that approve
+// accepts. The limit is inclusive: 4h passes and 4h1s is a usage error.
+func TestApprove_WindowLimitsAndDefault(t *testing.T) {
+	e := newRespondEnv(t)
+	s := e.planWith(t, fixtureInv, e.out)
+	id := firstNeedingApproval(t, s).RequestID
+
+	def := filepath.Join(e.dir, "token-default.json")
+	if code, _, stderr := runCLI(e.approveArgs(e.out, fixtureInv, e.samKey, id, def)); code != exitClean {
+		t.Fatalf("default window: exit %d, stderr %s", code, stderr)
+	}
+	if got := e.tokenWindow(t, s, id, def); got != time.Hour {
+		t.Fatalf("default window = %s, want 1h0m0s", got)
+	}
+
+	limit := filepath.Join(e.dir, "token-4h.json")
+	if code, _, stderr := runCLI(append(e.approveArgs(e.out, fixtureInv, e.samKey, id, limit), "-for", "4h")); code != exitClean {
+		t.Fatalf("-for 4h: exit %d, stderr %s", code, stderr)
+	}
+	if got := e.tokenWindow(t, s, id, limit); got != 4*time.Hour {
+		t.Fatalf("-for 4h window = %s, want 4h0m0s", got)
+	}
+
+	over := filepath.Join(e.dir, "token-4h1s.json")
+	if code, _, _ := runCLI(append(e.approveArgs(e.out, fixtureInv, e.samKey, id, over), "-for", "4h1s")); code != exitUsage {
+		t.Fatalf("-for 4h1s: exit %d, want %d", code, exitUsage)
+	}
+	if _, err := os.Lstat(over); err == nil {
+		t.Fatal("a token was written for -for 4h1s")
+	}
+}
+
+// A second approve to the same -out must not replace the first token. The
+// second run uses another window, so that a replaced file would differ.
+func TestApprove_SecondRunRefusesExistingOut(t *testing.T) {
+	e := newRespondEnv(t)
+	s := e.planWith(t, fixtureInv, e.out)
+	id := firstNeedingApproval(t, s).RequestID
+	token := filepath.Join(e.dir, "token.json")
+	if code, _, stderr := runCLI(e.approveArgs(e.out, fixtureInv, e.samKey, id, token)); code != exitClean {
+		t.Fatalf("first approve: exit %d, stderr %s", code, stderr)
+	}
+	first := readFile(t, token)
+
+	code, _, _ := runCLI(append(e.approveArgs(e.out, fixtureInv, e.samKey, id, token), "-for", "2h"))
+	if code != exitError {
+		t.Fatalf("second approve: exit %d, want %d", code, exitError)
+	}
+	if !bytes.Equal(first, readFile(t, token)) {
+		t.Fatal("the second approve changed the first token")
+	}
+}
+
+// approve must leave the action log alone, both when it signs and with -show.
+// The log is never a file that approve reads or writes.
+func TestApprove_LeavesLogUnchanged(t *testing.T) {
+	e := newRespondEnv(t)
+	s := e.planWith(t, fixtureInv, e.out)
+	id := firstNeedingApproval(t, s).RequestID
+	before := readFile(t, e.actionLog)
+	if len(before) == 0 {
+		t.Fatal("setup: the action log is empty, so the check proves nothing")
+	}
+
+	token := filepath.Join(e.dir, "token.json")
+	if code, _, stderr := runCLI(e.approveArgs(e.out, fixtureInv, e.samKey, id, token)); code != exitClean {
+		t.Fatalf("approve: exit %d, stderr %s", code, stderr)
+	}
+	if !bytes.Equal(before, readFile(t, e.actionLog)) {
+		t.Fatal("approve changed the action log")
+	}
+	if code, _, stderr := runCLI(e.showArgs(id)); code != exitClean {
+		t.Fatalf("approve -show: exit %d, stderr %s", code, stderr)
+	}
+	if !bytes.Equal(before, readFile(t, e.actionLog)) {
+		t.Fatal("approve -show changed the action log")
+	}
+}
+
+// The reason is the first check that matched, which the approver does not
+// need. -show must not print it. The control proves the item has a reason to
+// omit.
+func TestApprove_ShowOmitsReason(t *testing.T) {
+	e := newRespondEnv(t)
+	s := e.planWith(t, fixtureInv, e.out)
+	item := firstNeedingApproval(t, s)
+	if item.Reason == "" {
+		t.Fatal("control: the item has no reason, so the check proves nothing")
+	}
+	code, stdout, stderr := runCLI(e.showArgs(item.RequestID))
+	if code != exitClean {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	if strings.Contains(stdout, "reason:") {
+		t.Fatalf("-show prints a reason line:\n%s", stdout)
 	}
 }
 
