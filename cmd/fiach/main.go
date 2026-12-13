@@ -2,6 +2,7 @@
 //
 //	fiach assess -zip C -asset-id A -inventory I -evidence S -out O (-collector B | -collector-sha256 H)
 //	fiach keygen -out K (-person NAME -roles R | -log | -custodian)
+//	fiach keygen -store K
 //	fiach cve build -cvelist DIR -out FILE -commit HASH -date DATE
 //	fiach customer make -id ID -name NAME -custodian-key HEX -out R
 //	fiach people init -customer R -log-key HEX -out L
@@ -20,7 +21,9 @@
 //
 // keygen makes an Ed25519 key in file K (mode 0600, never replaced) and
 // prints the people-list line for it. With -custodian it makes the custodian
-// key and prints custodian_key,HEX,KEYID for the customer record.
+// key and prints custodian_key,HEX,KEYID for the customer record. keygen
+// -store makes the 32-byte graph store key (64 hex characters, mode 0600,
+// never replaced) and prints nothing.
 //
 // cve build runs on the release machine. It writes the gzip CVE bundle of the
 // cvelistV5 checkout DIR to FILE (never replaced, removed on any error). The
@@ -108,6 +111,7 @@ func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr, time.Now)) }
 const usageText = `usage:
   fiach assess -zip C -asset-id A -inventory I -evidence S -out O (-collector B | -collector-sha256 H)
   fiach keygen -out K (-person NAME -roles R | -log | -custodian)
+  fiach keygen -store K
   fiach cve build -cvelist DIR -out FILE -commit HASH -date DATE
   fiach customer make -id ID -name NAME -custodian-key HEX -out R
   fiach people init -customer R -log-key HEX -out L
