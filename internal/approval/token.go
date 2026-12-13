@@ -56,6 +56,10 @@ type Request struct {
 	PolicyHash      string `json:"policy_hash"`
 	PeopleSHA256    string `json:"people_sha256"`
 	InventorySHA256 string `json:"inventory_sha256"`
+	// CustomerID and CustomerSHA256 bind the token to one customer and to
+	// the exact signed customer record.
+	CustomerID     string `json:"customer_id"`
+	CustomerSHA256 string `json:"customer_sha256"`
 }
 
 // Token is a verified approval.
@@ -82,6 +86,8 @@ type tokenBody struct {
 	PolicyHash      string    `json:"policy_hash"`
 	PeopleSHA256    string    `json:"people_sha256"`
 	InventorySHA256 string    `json:"inventory_sha256"`
+	CustomerID      string    `json:"customer_id"`
+	CustomerSHA256  string    `json:"customer_sha256"`
 	ChangeTicket    string    `json:"change_ticket"`
 	ApproverKeyID   string    `json:"approver_key_id"`
 	NotBefore       time.Time `json:"not_before"`
@@ -93,7 +99,8 @@ func (b tokenBody) request() Request {
 		RequestID: b.RequestID, PlanHash: b.PlanHash, Action: b.Action,
 		AssetID: b.AssetID, Target: b.Target, EvidenceHash: b.EvidenceHash,
 		PolicyHash: b.PolicyHash, PeopleSHA256: b.PeopleSHA256,
-		InventorySHA256: b.InventorySHA256,
+		InventorySHA256: b.InventorySHA256, CustomerID: b.CustomerID,
+		CustomerSHA256: b.CustomerSHA256,
 	}
 }
 
@@ -129,6 +136,7 @@ func Sign(req Request, ticket string, key ed25519.PrivateKey, notBefore time.Tim
 		Action: req.Action, AssetID: req.AssetID, Target: req.Target,
 		EvidenceHash: req.EvidenceHash, PolicyHash: req.PolicyHash,
 		PeopleSHA256: req.PeopleSHA256, InventorySHA256: req.InventorySHA256,
+		CustomerID: req.CustomerID, CustomerSHA256: req.CustomerSHA256,
 		ChangeTicket: ticket, ApproverKeyID: envelope.KeyID(pub),
 		NotBefore: notBefore, NotAfter: notBefore.Add(d),
 	}
@@ -221,6 +229,8 @@ func firstDifference(want, got Request) string {
 		{"policy_hash", want.PolicyHash == got.PolicyHash},
 		{"people_sha256", want.PeopleSHA256 == got.PeopleSHA256},
 		{"inventory_sha256", want.InventorySHA256 == got.InventorySHA256},
+		{"customer_id", want.CustomerID == got.CustomerID},
+		{"customer_sha256", want.CustomerSHA256 == got.CustomerSHA256},
 	}
 	for _, c := range checks {
 		if !c.same {

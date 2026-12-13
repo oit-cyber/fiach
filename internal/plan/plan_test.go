@@ -97,6 +97,8 @@ func testInput(t testing.TB, host asset.Asset, fs ...detect.Finding) Input {
 		ZipSHA256:       hex64("1"),
 		CollectorSHA256: hex64("2"),
 		InventorySHA256: hex64("3"),
+		CustomerID:      "acme-water",
+		CustomerSHA256:  hex64("4"),
 		People:          testPeople(t),
 		Rand:            rand.NewChaCha8([32]byte{1}),
 	}
@@ -412,6 +414,7 @@ func TestRequest_CarriesPlanFields(t *testing.T) {
 		RequestID: item.RequestID, PlanHash: s.Hash, Action: "kill-process", AssetID: "WS-OFF-17",
 		Target: item.Target, EvidenceHash: hex64("e"), PolicyHash: in.Policy.Hash(),
 		PeopleSHA256: in.People.SHA256(), InventorySHA256: hex64("3"),
+		CustomerID: "acme-water", CustomerSHA256: hex64("4"),
 	}
 	if req != want {
 		t.Errorf("req = %+v\nwant %+v", req, want)
@@ -530,6 +533,42 @@ func FuzzRead(f *testing.F) {
 			seen[it.RequestID] = true
 		}
 	})
+}
+
+func TestRead_RefusesBadCustomerFields(t *testing.T) {
+	people := testPeople(t)
+	// Positive control: the unchanged body is accepted, so a refusal below
+	// comes from the edited field.
+	if _, err := Read(sealBody(t, kOp, goodBody(t)), people); err != nil {
+		t.Fatalf("control: %v", err)
+	}
+	cases := []struct {
+		name string
+		edit func(*Body)
+		rule string
+	}{
+		{"empty customer_id", func(b *Body) { b.CustomerID = "" }, "customer_id"},
+		{"upper-case customer_id", func(b *Body) { b.CustomerID = "Acme" }, "customer_id"},
+		{"customer_id with a space", func(b *Body) { b.CustomerID = "acme water" }, "customer_id"},
+		{"customer_id with a right-to-left mark", func(b *Body) { b.CustomerID = "acme\u202e" }, "customer_id"},
+		{"customer_id over 64 bytes", func(b *Body) { b.CustomerID = strings.Repeat("a", 65) }, "customer_id"},
+		{"empty customer_sha256", func(b *Body) { b.CustomerSHA256 = "" }, "hash field"},
+		{"upper-case customer_sha256", func(b *Body) { b.CustomerSHA256 = strings.ToUpper(hex64("a")) }, "hash field"},
+		{"short customer_sha256", func(b *Body) { b.CustomerSHA256 = "abcd" }, "hash field"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			b := goodBody(t)
+			c.edit(&b)
+			_, err := Read(sealBody(t, kOp, b), people)
+			if !errors.Is(err, envelope.ErrMalformed) || !strings.Contains(err.Error(), c.rule) {
+				t.Fatalf("err = %v", err)
+			}
+			if strings.ContainsAny(err.Error(), "\u202e") {
+				t.Fatalf("error carries input bytes: %q", err)
+			}
+		})
+	}
 }
 
 func TestRead_AcceptsPeopleHashOfAnotherList(t *testing.T) {

@@ -30,7 +30,7 @@ var (
 	// ErrAlreadyUsed means the action log already holds an intent for the request ID.
 	ErrAlreadyUsed = errors.New("respond: the request already has an intent in the action log")
 	// ErrHashMismatch means a file given to Execute differs from the plan.
-	// The message names people_sha256 or inventory_sha256.
+	// The message names people_sha256, inventory_sha256, customer_id or customer_sha256.
 	ErrHashMismatch = errors.New("respond: file does not match the plan")
 	// ErrLogLocked means another Execute holds the lock file of the log, or a
 	// crash left a stale one.
@@ -101,10 +101,12 @@ type Config struct {
 	People          *approval.People
 	Inventory       *asset.Inventory
 	InventorySHA256 string
-	LogPath         string
-	LogKey          ed25519.PrivateKey
-	Sink            Sink
-	Now             time.Time
+	// CustomerID and CustomerSHA256 come from the verified customer record.
+	CustomerID, CustomerSHA256 string
+	LogPath                    string
+	LogKey                     ed25519.PrivateKey
+	Sink                       Sink
+	Now                        time.Time
 }
 
 // Execute runs the checks in order, then writes the intent, calls the sink
@@ -132,6 +134,12 @@ func Execute(ctx context.Context, cfg Config) (_ Outcome, err error) {
 	}
 	if signed.Body.InventorySHA256 != cfg.InventorySHA256 {
 		return Outcome{}, fmt.Errorf("%w: inventory_sha256", ErrHashMismatch)
+	}
+	if signed.Body.CustomerID != cfg.CustomerID {
+		return Outcome{}, fmt.Errorf("%w: customer_id", ErrHashMismatch)
+	}
+	if signed.Body.CustomerSHA256 != cfg.CustomerSHA256 {
+		return Outcome{}, fmt.Errorf("%w: customer_sha256", ErrHashMismatch)
 	}
 
 	requestID, err := tokenRequestID(cfg)

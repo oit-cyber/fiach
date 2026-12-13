@@ -14,7 +14,7 @@ import (
 )
 
 type respondFlags struct {
-	plan, approval, people, inventory, actionLog, logKey string
+	plan, approval, people, customer, inventory, actionLog, logKey string
 }
 
 func parseRespondFlags(args []string, stderr io.Writer) (respondFlags, error) {
@@ -24,6 +24,7 @@ func parseRespondFlags(args []string, stderr io.Writer) (respondFlags, error) {
 	fs.StringVar(&f.plan, "plan", "", "plan file")
 	fs.StringVar(&f.approval, "approval", "", "approval token file")
 	fs.StringVar(&f.people, "people", "", "people list")
+	fs.StringVar(&f.customer, "customer", "", "customer record (its .sig file sits beside it)")
 	fs.StringVar(&f.inventory, "inventory", "", "inventory CSV (version 2)")
 	fs.StringVar(&f.actionLog, "actionlog", "", "action log file")
 	fs.StringVar(&f.logKey, "logkey", "", "action log key file")
@@ -33,8 +34,8 @@ func parseRespondFlags(args []string, stderr io.Writer) (respondFlags, error) {
 	switch {
 	case fs.NArg() != 0:
 		return f, fmt.Errorf("%w: unexpected argument", errUsage)
-	case f.plan == "" || f.approval == "" || f.people == "" || f.inventory == "" || f.actionLog == "" || f.logKey == "":
-		return f, fmt.Errorf("%w: -plan, -approval, -people, -inventory, -actionlog and -logkey are required", errUsage)
+	case f.plan == "" || f.approval == "" || f.people == "" || f.customer == "" || f.inventory == "" || f.actionLog == "" || f.logKey == "":
+		return f, fmt.Errorf("%w: -plan, -approval, -people, -customer, -inventory, -actionlog and -logkey are required", errUsage)
 	}
 	return f, nil
 }
@@ -47,7 +48,8 @@ func runRespond(args []string, stdout, stderr io.Writer, now func() time.Time) (
 	if err != nil {
 		return exitUsage, err
 	}
-	people, err := loadPeople(f.people)
+	// The trust chain comes first, before the log key or any file is read.
+	chain, err := loadChain(f.people, f.customer)
 	if err != nil {
 		return exitError, err
 	}
@@ -73,7 +75,8 @@ func runRespond(args []string, stdout, stderr io.Writer, now func() time.Time) (
 	}
 
 	out, err := respond.Execute(context.Background(), respond.Config{
-		Plan: rawPlan, Token: rawToken, People: people, Inventory: inv, InventorySHA256: sha256Hex(invBytes),
+		Plan: rawPlan, Token: rawToken, People: chain.People, Inventory: inv, InventorySHA256: sha256Hex(invBytes),
+		CustomerID: chain.Customer.CustomerID, CustomerSHA256: chain.RecordSHA256,
 		LogPath: f.actionLog, LogKey: logKey, Sink: respond.DryRunSink{}, Now: now().UTC(),
 	})
 	if err != nil {

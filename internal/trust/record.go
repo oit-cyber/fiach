@@ -62,6 +62,10 @@ func sha256Hex(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// ValidCustomerID reports whether s is a customer ID: 1 to 64 bytes of
+// lowercase letters, digits and hyphens. The plan reader uses this same rule.
+func ValidCustomerID(s string) bool { return validID(s) }
+
 // validID reports whether s is 1 to 64 bytes of lowercase letters, digits and hyphens.
 func validID(s string) bool {
 	if len(s) == 0 || len(s) > maxIDBytes {

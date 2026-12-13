@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/oit-cyber/fiach/internal/actionlog"
-	"github.com/oit-cyber/fiach/internal/approval"
 	"github.com/oit-cyber/fiach/internal/assess"
 	"github.com/oit-cyber/fiach/internal/evidence"
 	"github.com/oit-cyber/fiach/internal/ingest/velociraptor"
@@ -32,7 +31,8 @@ func triagePolicy() policy.Policy {
 
 type planFlags struct {
 	evidence, zipSHA, assetID, inventory string
-	people, key, actionLog, logKey, out  string
+	people, customer, key, actionLog     string
+	logKey, out                          string
 	maxZipBytes                          int64
 }
 
@@ -45,6 +45,7 @@ func parsePlanFlags(args []string, stderr io.Writer) (planFlags, error) {
 	fs.StringVar(&f.assetID, "asset-id", "", "inventory asset_id of the host the zip came from")
 	fs.StringVar(&f.inventory, "inventory", "", "inventory CSV (version 2)")
 	fs.StringVar(&f.people, "people", "", "people list")
+	fs.StringVar(&f.customer, "customer", "", "customer record (its .sig file sits beside it)")
 	fs.StringVar(&f.key, "key", "", "operator key file")
 	fs.StringVar(&f.actionLog, "actionlog", "", "action log file")
 	fs.StringVar(&f.logKey, "logkey", "", "action log key file")
@@ -56,9 +57,9 @@ func parsePlanFlags(args []string, stderr io.Writer) (planFlags, error) {
 	switch {
 	case fs.NArg() != 0:
 		return f, fmt.Errorf("%w: unexpected argument", errUsage)
-	case f.evidence == "" || f.zipSHA == "" || f.assetID == "" || f.inventory == "" || f.people == "" ||
+	case f.evidence == "" || f.zipSHA == "" || f.assetID == "" || f.inventory == "" || f.people == "" || f.customer == "" ||
 		f.key == "" || f.actionLog == "" || f.logKey == "" || f.out == "":
-		return f, fmt.Errorf("%w: -evidence, -zip-sha256, -asset-id, -inventory, -people, -key, -actionlog, -logkey and -out are required", errUsage)
+		return f, fmt.Errorf("%w: -evidence, -zip-sha256, -asset-id, -inventory, -people, -customer, -key, -actionlog, -logkey and -out are required", errUsage)
 	case !evidence.IsSHA256Hex(f.zipSHA):
 		return f, fmt.Errorf("%w: -zip-sha256 is not 64 lowercase hex characters", errUsage)
 	case f.maxZipBytes <= 0:
@@ -75,10 +76,13 @@ func runPlan(args []string, stdout, stderr io.Writer, now func() time.Time) (int
 	if err != nil {
 		return exitUsage, err
 	}
-	people, err := loadPeople(f.people)
+	// The trust chain comes first: nothing else is read or written until
+	// the release key, the customer record and the people list all verify.
+	chain, err := loadChain(f.people, f.customer)
 	if err != nil {
 		return exitError, err
 	}
+	people := chain.People
 	opKey, err := actionlog.LoadKey(f.key)
 	if err != nil {
 		return exitError, err
@@ -144,6 +148,7 @@ func runPlan(args []string, stdout, stderr io.Writer, now func() time.Time) (int
 	raw, signed, err := plan.Build(plan.Input{
 		Findings: a.Findings, Host: a.Host, Policy: triagePolicy(), Now: at, ToolVersion: version(),
 		ZipSHA256: a.ZipSHA256, CollectorSHA256: collector, InventorySHA256: hex.EncodeToString(invSum[:]),
+		CustomerID: chain.Customer.CustomerID, CustomerSHA256: chain.RecordSHA256,
 		People: people, Rand: rand.Reader,
 	}, opKey)
 	if err != nil {
@@ -251,18 +256,6 @@ func logProposals(path string, key ed25519.PrivateKey, s plan.Signed, at time.Ti
 	}
 	defer func() { err = errors.Join(err, l.Close()) }()
 	return plan.LogProposals(l, s, at)
-}
-
-func loadPeople(path string) (*approval.People, error) {
-	f, err := os.Open(path) //nolint:gosec // G304: the operator names the people list.
-	if err != nil {
-		return nil, fmt.Errorf("open people list: %w", err)
-	}
-	p, loadErr := approval.LoadPeople(f)
-	if err := errors.Join(loadErr, f.Close()); err != nil {
-		return nil, err
-	}
-	return p, nil
 }
 
 // sameZip is a guard: OpenInput already checks the stored bytes against the

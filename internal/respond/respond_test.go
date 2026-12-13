@@ -118,7 +118,8 @@ func newFixture(t *testing.T) *fixture {
 	raw, signed, err := plan.Build(plan.Input{
 		Findings: []detect.Finding{f}, Host: host, Policy: policy.Policy{Live: true}, Now: now,
 		ToolVersion: "fiach-test", ZipSHA256: hex64("1"), CollectorSHA256: hex64("2"),
-		InventorySHA256: invHash, People: people, Rand: rand.NewChaCha8([32]byte{1}),
+		InventorySHA256: invHash, CustomerID: "acme-water", CustomerSHA256: hex64("6"),
+		People: people, Rand: rand.NewChaCha8([32]byte{1}),
 	}, kOp)
 	if err != nil {
 		t.Fatal(err)
@@ -156,6 +157,7 @@ func finish(t *testing.T, people *approval.People, inv *asset.Inventory, invHash
 	return &fixture{
 		cfg: Config{
 			Plan: raw, Token: tok, People: people, Inventory: inv, InventorySHA256: invHash,
+			CustomerID: signed.Body.CustomerID, CustomerSHA256: signed.Body.CustomerSHA256,
 			LogPath: logPath, LogKey: kLog, Sink: sink, Now: now,
 		},
 		sink: sink, item: it, signed: signed, req: req,
@@ -303,6 +305,53 @@ func TestExecute_InventoryHashChanged(t *testing.T) {
 	}
 }
 
+// A plan for one customer must not run against another customer's record.
+// The positive control runs the unchanged config first. In both cases the log
+// bytes stay as they were.
+func TestExecute_CustomerMismatch(t *testing.T) {
+	cases := []struct {
+		name  string
+		edit  func(*Config)
+		field string
+	}{
+		{"customer_id", func(c *Config) { c.CustomerID = "other-customer" }, "customer_id"},
+		{"customer_sha256", func(c *Config) { c.CustomerSHA256 = hex64("7") }, "customer_sha256"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fx := newFixture(t)
+			before, err := os.ReadFile(fx.cfg.LogPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.edit(&fx.cfg)
+			_, err = Execute(context.Background(), fx.cfg)
+			if !errors.Is(err, ErrHashMismatch) || !strings.Contains(err.Error(), c.field) {
+				t.Fatalf("err = %v, want ErrHashMismatch naming %s", err, c.field)
+			}
+			after, err := os.ReadFile(fx.cfg.LogPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(before, after) {
+				t.Error("the log changed")
+			}
+			if fx.sink.calls != 0 {
+				t.Errorf("sink calls = %d, want 0", fx.sink.calls)
+			}
+		})
+	}
+	// Positive control: the unchanged config runs, so the refusal above
+	// comes from the edited field.
+	fx := newFixture(t)
+	if _, err := Execute(context.Background(), fx.cfg); err != nil {
+		t.Fatalf("control: %v", err)
+	}
+	if fx.sink.calls != 1 {
+		t.Errorf("control: sink calls = %d, want 1", fx.sink.calls)
+	}
+}
+
 func TestExecute_OTInInventoryRefused(t *testing.T) {
 	people := loadPeople(t, peopleCSV(""))
 	inv, _, err := asset.Load(strings.NewReader(inventoryCSV))
@@ -316,7 +365,8 @@ func TestExecute_OTInInventoryRefused(t *testing.T) {
 		Format: plan.Format, PlanID: strings.Repeat("c", 32), CreatedAt: now,
 		OperatorKeyID: envelope.KeyID(pubOf(kOp)), ToolVersion: "fiach-test",
 		ZipSHA256: hex64("1"), CollectorSHA256: hex64("2"), InventorySHA256: hex64("3"),
-		PeopleSHA256: people.SHA256(), PolicyHash: hex64("5"),
+		PeopleSHA256: people.SHA256(), CustomerID: "acme-water", CustomerSHA256: hex64("6"),
+		PolicyHash: hex64("5"),
 		Items: []plan.Item{{
 			RequestID: strings.Repeat("d", 32), FindingID: hex64("a"), AssetID: "WS-ENG-01", HostKey: hk,
 			AssetClass: "it", Verdict: "needs-approval", Reason: "critical-asset", Action: "kill-process",

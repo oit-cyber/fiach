@@ -63,6 +63,7 @@ func goodRequest() Request {
 		},
 		EvidenceHash: strings.Repeat("c3", 32), PolicyHash: strings.Repeat("d4", 32),
 		PeopleSHA256: strings.Repeat("e5", 32), InventorySHA256: strings.Repeat("f6", 32),
+		CustomerID: "acme-water", CustomerSHA256: strings.Repeat("a7", 32),
 	}
 }
 
@@ -138,6 +139,8 @@ func TestVerify_Refuses(t *testing.T) {
 		{"policy_hash", func(r *Request) { r.PolicyHash = "x" }},
 		{"people_sha256", func(r *Request) { r.PeopleSHA256 = "x" }},
 		{"inventory_sha256", func(r *Request) { r.InventorySHA256 = "x" }},
+		{"customer_id", func(r *Request) { r.CustomerID = "other" }},
+		{"customer_sha256", func(r *Request) { r.CustomerSHA256 = "x" }},
 	}
 	for _, m := range mutations {
 		w := goodRequest()
@@ -164,6 +167,37 @@ func TestVerify_Refuses(t *testing.T) {
 				t.Errorf("error %q does not name %q", err, c.text)
 			}
 		})
+	}
+}
+
+// A token for customer b must not pass against a plan for customer a. The
+// positive control is the same token against its own customer.
+func TestVerify_RefusesOtherCustomer(t *testing.T) {
+	p := tokenPeople(t)
+	alex := personOf(t, p, kAlex)
+	now := t0.Add(time.Minute)
+
+	forB := goodRequest()
+	forB.CustomerID = "b"
+	raw, err := Sign(forB, "CHG-1001", kSam, t0, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Verify(raw, p, forB, alex, now); err != nil {
+		t.Fatalf("control: token for its own customer refused: %v", err)
+	}
+	forA := goodRequest()
+	forA.CustomerID = "a"
+	_, err = Verify(raw, p, forA, alex, now)
+	if !errors.Is(err, ErrMismatch) || !strings.Contains(err.Error(), "customer_id") {
+		t.Fatalf("err = %v, want ErrMismatch naming customer_id", err)
+	}
+	// The same ID with another record hash is also refused.
+	other := forB
+	other.CustomerSHA256 = strings.Repeat("00", 32)
+	_, err = Verify(raw, p, other, alex, now)
+	if !errors.Is(err, ErrMismatch) || !strings.Contains(err.Error(), "customer_sha256") {
+		t.Fatalf("err = %v, want ErrMismatch naming customer_sha256", err)
 	}
 }
 
@@ -209,6 +243,7 @@ func goodBody() tokenBody {
 		Action: r.Action, AssetID: r.AssetID, Target: r.Target,
 		EvidenceHash: r.EvidenceHash, PolicyHash: r.PolicyHash,
 		PeopleSHA256: r.PeopleSHA256, InventorySHA256: r.InventorySHA256,
+		CustomerID: r.CustomerID, CustomerSHA256: r.CustomerSHA256,
 		ChangeTicket: "CHG-1", ApproverKeyID: envelope.KeyID(pubOf(kSam)),
 		NotBefore: t0, NotAfter: t0.Add(time.Hour),
 	}

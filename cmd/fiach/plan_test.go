@@ -21,6 +21,7 @@ import (
 	"github.com/oit-cyber/fiach/internal/ingest/velociraptor"
 	"github.com/oit-cyber/fiach/internal/plan"
 	"github.com/oit-cyber/fiach/internal/policy"
+	"github.com/oit-cyber/fiach/internal/release"
 	"github.com/oit-cyber/fiach/internal/report"
 )
 
@@ -92,18 +93,37 @@ func TestKeygen_UsageErrors(t *testing.T) {
 // planEnv holds a store with the fixture assessed, keys and a people list.
 type planEnv struct {
 	dir, store, zipSHA, people, opKey, logKey, actionLog, out string
+	// customer is the signed customer record. ob made it and the people
+	// list through the onboarding commands, and it holds the test release key.
+	customer     string
+	custodianHex string
+	ob           obEnv
 }
+
+// planPerson is one extra person that the people list holds.
+type planPerson struct{ file, name, roles string }
 
 func newPlanEnv(t *testing.T) planEnv { return newPlanEnvFor(t, fixtureZip, exitAttention) }
 
 // newPlanEnvFor assesses zipPath, which must give assessExit.
 func newPlanEnvFor(t *testing.T, zipPath string, assessExit int) planEnv {
 	t.Helper()
-	dir := t.TempDir()
+	return newPlanEnvPeople(t, zipPath, assessExit, nil)
+}
+
+// newPlanEnvPeople onboards through the commands: a signed customer record,
+// a people list with the operator and the extra people, and the custodian
+// signature on that list. The list is final after this call, because a signed
+// list refuses any later row.
+func newPlanEnvPeople(t *testing.T, zipPath string, assessExit int, extra []planPerson) planEnv {
+	t.Helper()
+	ob := newObEnv(t)
+	dir := ob.dir
 	e := planEnv{
 		dir: dir, store: filepath.Join(dir, "store"), people: filepath.Join(dir, "people.csv"),
 		opKey: filepath.Join(dir, "op.key"), logKey: filepath.Join(dir, "log.key"),
 		actionLog: filepath.Join(dir, "action.log"), out: filepath.Join(dir, "plan.json"),
+		customer: ob.path("customer.json"), ob: ob,
 	}
 	rep := filepath.Join(dir, "report")
 	args := []string{"assess", "-zip", zipPath, "-asset-id", "WS-OFF-17", "-inventory", fixtureInv,
@@ -117,12 +137,14 @@ func newPlanEnvFor(t *testing.T, zipPath string, assessExit int) planEnv {
 	}
 	e.zipSHA = r.Collection.ZipSHA256
 
-	_, row, _ := mustRun(t, "keygen", "-out", e.opKey, "-person", "Alex Operator", "-roles", "operator")
-	_, logLine, _ := mustRun(t, "keygen", "-out", e.logKey, "-log")
-	list := "format,fiach.people.v1\n" + logLine + "key_id,person,roles,public_key_hex\n" + row
-	if err := os.WriteFile(e.people, []byte(list), 0o600); err != nil {
-		t.Fatal(err)
+	e.custodianHex = ob.custodian(t)
+	ob.record(t, e.custodianHex)
+	ob.peopleInit(t)
+	ob.add(t, ob.person(t, "op.key", "Alex Operator", "operator"))
+	for _, p := range extra {
+		ob.add(t, ob.person(t, p.file, p.name, p.roles))
 	}
+	obRun(t, "people", "sign", "-people", e.people, "-customer", e.customer, "-key", ob.path("custodian.key"))
 	return e
 }
 
@@ -137,7 +159,7 @@ func mustRun(t *testing.T, args ...string) (int, string, string) {
 
 func (e planEnv) args() []string {
 	return []string{"plan", "-evidence", e.store, "-zip-sha256", e.zipSHA, "-asset-id", "WS-OFF-17",
-		"-inventory", fixtureInv, "-people", e.people, "-key", e.opKey,
+		"-inventory", fixtureInv, "-people", e.people, "-customer", e.customer, "-key", e.opKey,
 		"-actionlog", e.actionLog, "-logkey", e.logKey, "-out", e.out}
 }
 
@@ -465,10 +487,11 @@ func TestPublishPlan_NeverReplacesExistingOut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	people, err := loadPeople(e.people)
+	chain, err := loadChain(e.people, e.customer)
 	if err != nil {
 		t.Fatal(err)
 	}
+	people := chain.People
 	// A real plan from an earlier run, so Read gives a valid Signed.
 	other := e
 	other.out = filepath.Join(e.dir, "other.json")
@@ -522,5 +545,80 @@ func TestTriagePolicy_NeverAuto(t *testing.T) {
 	// The policy, not the build tag, holds Auto back.
 	if d.Reason == policy.ReasonAutoNotBuilt || d.Reason == policy.ReasonAllChecksPassed {
 		t.Fatalf("reason = %s: only the build tag holds Auto back", d.Reason)
+	}
+}
+
+// logState reads the log bytes, or "<absent>" when no log exists yet.
+func logState(t *testing.T, e planEnv) string { return fileState(t, e.actionLog)[e.actionLog] }
+
+func TestPlan_RefusesWithoutReleaseKey(t *testing.T) {
+	e := newPlanEnv(t)
+	// Positive control first, on a copy of the output name, so the refusal
+	// below is the only difference.
+	control := e.args()
+	control[len(control)-1] = filepath.Join(e.dir, "control.json")
+	if code, _, stderr := runCLI(control); code != exitAttention {
+		t.Fatalf("control: exit %d, %s", code, stderr)
+	}
+	before := logState(t, e)
+
+	old := releaseKey
+	releaseKey = func() (ed25519.PublicKey, error) { return nil, release.ErrNoKey }
+	t.Cleanup(func() { releaseKey = old })
+
+	code, stdout, stderr := runCLI(e.args())
+	if code != exitError {
+		t.Fatalf("exit %d, want %d", code, exitError)
+	}
+	if stderr != "fiach plan: this build has no release key\n" {
+		t.Fatalf("stderr %q", stderr)
+	}
+	if stdout != "" {
+		t.Fatalf("stdout %q", stdout)
+	}
+	if _, err := os.Lstat(e.out); err == nil {
+		t.Fatal("a plan was written")
+	}
+	if logState(t, e) != before {
+		t.Fatal("the log changed")
+	}
+}
+
+func TestPlan_RefusesMissingPeopleSig(t *testing.T) {
+	e := newPlanEnv(t)
+	if err := os.Remove(e.people + ".sig"); err != nil {
+		t.Fatal(err)
+	}
+	before := logState(t, e)
+	code, stdout, stderr := runCLI(e.args())
+	if code != exitError || !strings.Contains(stderr, "people list signature") {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	if stdout != "" {
+		t.Fatalf("stdout %q", stdout)
+	}
+	if _, err := os.Lstat(e.out); err == nil {
+		t.Fatal("a plan was written")
+	}
+	if logState(t, e) != before {
+		t.Fatal("the log changed")
+	}
+}
+
+func TestPlan_BindsTheCustomer(t *testing.T) {
+	e := newPlanEnv(t)
+	if code, _, stderr := runCLI(e.args()); code != exitAttention {
+		t.Fatalf("exit %d, %s", code, stderr)
+	}
+	chain, err := loadChain(e.people, e.customer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := plan.Read(readFile(t, e.out), chain.People)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Body.CustomerID != "acme-water" || s.Body.CustomerSHA256 != chain.RecordSHA256 {
+		t.Fatalf("plan binds %q %q, want acme-water %s", s.Body.CustomerID, s.Body.CustomerSHA256, chain.RecordSHA256)
 	}
 }
