@@ -900,3 +900,65 @@ func TestQueries_DeterministicOrder(t *testing.T) {
 		t.Error("control: the check cannot tell two different results apart")
 	}
 }
+
+func TestResult_HostsNamesEveryHostOfTheResult(t *testing.T) {
+	// WS-ENG-1 reaches an unknown peer and PLC-1 through JUMP-1. WS-FAKE is a
+	// zip that claims WS-ENG-2 and does not match the inventory.
+	s := newSite(t, invWS, invWS2, invJump, invP1)
+	s.collect("WS-ENG-1", wsEng1, map[string]string{
+		artifactConnections: conn("192.0.2.10", "203.0.113.5", 3389) + conn("192.0.2.10", "2001:db8::99", 443),
+	})
+	s.collect("JUMP-1", jump1, map[string]string{artifactConnections: conn("203.0.113.5", "198.51.100.20", 502)})
+	s.collect("WS-ENG-2", zipHost{"ws-fake", "ws-fake.corp.example", "1a2b3c4d-0000-4000-8000-0000000000ff"}, nil)
+	s.load()
+	res := s.reach(DefaultLimits)
+
+	// Every key that the result names has a HostRef.
+	var named []string
+	for _, p := range append(slices.Clone(res.Paths), res.UnknownPeers...) {
+		named = append(named, p.Source, p.Target)
+		for _, h := range p.Hops {
+			named = append(named, h.From, h.To)
+		}
+	}
+	for _, c := range res.Coverage {
+		named = append(named, c.HostKey)
+	}
+	for _, key := range named {
+		if _, ok := res.Hosts[key]; !ok {
+			t.Errorf("Hosts has no entry for %s", key)
+		}
+	}
+
+	jump := res.Hosts[hk("JUMP-1")]
+	if jump.AssetID != "JUMP-1" || !slices.Equal(jump.Addrs, []string{"203.0.113.5"}) || jump.Class != "IT" ||
+		!slices.Equal(jump.Zones, []string{"dmz"}) || !jump.Verified {
+		t.Errorf("JUMP-1 = %+v", jump)
+	}
+	plc := res.Hosts[hk("PLC-1")]
+	if plc.Class != "OT" || !slices.Equal(plc.Zones, []string{"ot-cell"}) {
+		t.Errorf("PLC-1 = %+v", plc)
+	}
+	peer := res.Hosts[Key(LabelHost, "unknown", "2001:db8::99")]
+	if peer.AssetID != "" || !slices.Equal(peer.Addrs, []string{"2001:db8::99"}) || peer.Class != "OT" ||
+		!slices.Equal(peer.Zones, []string{"unknown"}) {
+		t.Errorf("unknown peer = %+v", peer)
+	}
+	// The claimed host: its asset ID is a claim, so Verified is false. The
+	// positive control is the inventory host with the same ID, which is true.
+	var claimed []HostRef
+	for _, h := range res.Hosts {
+		if h.AssetID == "WS-ENG-2" {
+			claimed = append(claimed, h)
+		}
+	}
+	verified := 0
+	for _, h := range claimed {
+		if h.Verified {
+			verified++
+		}
+	}
+	if len(claimed) != 2 || verified != 1 {
+		t.Errorf("hosts with asset ID WS-ENG-2 = %+v, want one verified and one claimed", claimed)
+	}
+}

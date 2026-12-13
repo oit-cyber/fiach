@@ -30,6 +30,10 @@ type hostInfo struct {
 	// when any of them has class OT.
 	zones  []string
 	zoneOT bool
+	// addrs is the ips property. claimed is true for a Host of a zip that the
+	// inventory does not confirm: its asset ID is only what the responder said.
+	addrs   []string
+	claimed bool
 }
 
 // zoneSet is the sorted zones of the host for a query. A host in no zone is
@@ -118,6 +122,14 @@ func (w *walker) hostFromNode(n *storage.Node) (*hostInfo, error) {
 	_, h.listed = n.Properties["asset_id"]
 	if h.assetID == "" {
 		h.assetID = propString(n.Properties, "claimed_id")
+		h.claimed = h.assetID != ""
+	}
+	if raw, ok := n.Properties["ips"]; ok {
+		addrs, err := decodeStrings(raw)
+		if err != nil {
+			return nil, err
+		}
+		h.addrs = addrs
 	}
 	// The class rule: no positive IT tag is OT, and a contradicted host is OT.
 	contradicted := false

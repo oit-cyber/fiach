@@ -107,6 +107,22 @@ type Result struct {
 	Coverage    []HostCoverage
 	CVE         cve.End
 	Unchecked   []string
+	// Hosts describes each host that the other fields name, by Host key, so
+	// that a report can name a peer by its address.
+	Hosts map[string]HostRef
+}
+
+// HostRef is what a report needs to name one host. AssetID is the inventory
+// ID, or for a host that is not verified (Verified false) the ID that the
+// responder claimed: a report must say so. Addrs is the ips property, Class
+// is "IT" or "OT" by the class rule, and Zones is "unknown" for a host in no
+// zone.
+type HostRef struct {
+	AssetID  string
+	Addrs    []string
+	Class    string
+	Zones    []string
+	Verified bool
 }
 
 // begin checks the limits and opens the one View that a query uses.
@@ -129,6 +145,9 @@ func (w *walker) finish(res Result) (Result, error) {
 		return Result{}, err
 	}
 	res.Coverage = cov
+	if res.Hosts, err = w.hostRefs(res); err != nil {
+		return Result{}, err
+	}
 	if meta := w.v.meta; meta != nil {
 		// Meta holds no end marker: it is the bundle format name.
 		res.CVE.End = cve.Format
@@ -143,6 +162,63 @@ func (w *walker) finish(res Result) (Result, error) {
 		}
 	}
 	return res, nil
+}
+
+// namedHosts returns the Host keys that a result names.
+func namedHosts(res Result) map[string]bool {
+	keys := map[string]bool{}
+	addPath := func(p Path) {
+		keys[p.Source], keys[p.Target] = true, true
+		for _, h := range p.Hops {
+			keys[h.From], keys[h.To] = true, true
+		}
+	}
+	for _, p := range res.Paths {
+		addPath(p)
+	}
+	for _, p := range res.UnknownPeers {
+		addPath(p)
+	}
+	for _, v := range res.Vulns {
+		addPath(v.Path)
+		keys[v.Host] = true
+	}
+	for _, b := range res.Bridges {
+		for _, k := range slices.Concat(b.ITHosts, b.OTHosts) {
+			keys[k] = true
+		}
+	}
+	for _, f := range res.Flows {
+		keys[f.From], keys[f.To] = true, true
+	}
+	for _, k := range res.Unchecked {
+		keys[k] = true
+	}
+	for _, c := range res.Coverage {
+		keys[c.HostKey] = true
+	}
+	return keys
+}
+
+// hostRefs describes every host that the result names. A key that the query
+// did not read is an error: a result never names a host that it cannot describe.
+func (w *walker) hostRefs(res Result) (map[string]HostRef, error) {
+	out := map[string]HostRef{}
+	for key := range namedHosts(res) {
+		h, err := w.hostByKey(key)
+		if err != nil {
+			return nil, err
+		}
+		class := "IT"
+		if h.ot {
+			class = "OT"
+		}
+		out[key] = HostRef{
+			AssetID: h.assetID, Addrs: slices.Clone(h.addrs), Class: class,
+			Zones: slices.Clone(h.zoneSet()), Verified: !h.claimed,
+		}
+	}
+	return out, nil
 }
 
 // capList cuts a list to max and says whether it cut.
