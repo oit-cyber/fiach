@@ -321,8 +321,12 @@ func checkItem(it Item) string {
 		return "action is unknown"
 	case it.Target.Kind != "process" && it.Target.Kind != "file":
 		return "target kind is not process or file"
-	case !targetFits(it.Action, it.Target):
+	case it.Verdict != policy.Refuse.String() && !targetFits(it.Action, it.Target):
+		// A refused item may keep an inexact target as a record (policy
+		// reason target-not-exact), so only the other verdicts need one.
 		return it.Action + " needs an exact target"
+	case it.Target.FileSHA256 != "" && !isHex(it.Target.FileSHA256, 64):
+		return "target file_sha256 is not 64 lowercase hex"
 	case !isHex(it.EvidenceHash, 64):
 		return "evidence_hash is not 64 lowercase hex"
 	case it.ObservedAt.IsZero():

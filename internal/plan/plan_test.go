@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -587,5 +588,34 @@ func TestCheckAsset_RefusesItemThatPlanRefused(t *testing.T) {
 	}
 	if err := CheckAsset(s.Body.Items[0], inv); err != nil {
 		t.Errorf("verified IT item: %v", err)
+	}
+}
+
+func TestBuild_KeepsRefusedItemWithInexactTarget(t *testing.T) {
+	hk := asset.CollectionHostKey(hex64("1"))
+	bad := finding(hex64("b"), hk)
+	bad.Target.PID = 0
+	in := testInput(t, itHost(t), finding(hex64("a"), hk), bad)
+	raw, s, err := Build(in, kOp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Body.Items[0]; got.Verdict != "needs-approval" {
+		t.Errorf("exact item = %+v", got)
+	}
+	if got := s.Body.Items[1]; got.Verdict != "refuse" || got.Reason != "target-not-exact" {
+		t.Errorf("inexact item = %+v", got)
+	}
+	back, err := Read(raw, in.People)
+	if err != nil || !reflect.DeepEqual(back, s) {
+		t.Errorf("Read = %v, equal = %v", err, reflect.DeepEqual(back, s))
+	}
+
+	// A refused item still needs well-formed strings.
+	b := s.Body
+	b.Items = slices.Clone(b.Items)
+	b.Items[1].Target.FileSHA256 = "not-hex"
+	if _, err := Read(sealBody(t, kOp, b), in.People); err == nil || !strings.Contains(err.Error(), "file_sha256") {
+		t.Errorf("bad sha256 on a refused item: err = %v", err)
 	}
 }
