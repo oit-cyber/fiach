@@ -196,6 +196,15 @@ func readLoadInput(f graphLoadFlags, stderr io.Writer) (_ graph.LoadInput, _ fun
 	if err != nil {
 		return graph.LoadInput{}, noClose, err
 	}
+	// The zones are read and checked against the inventory before the
+	// inventory goes into the evidence store, so a refused load writes nothing.
+	reg, err := readZones(f.zones, f.conduits)
+	if err != nil {
+		return graph.LoadInput{}, noClose, err
+	}
+	if err := graph.CheckInventoryZones(inv, reg); err != nil {
+		return graph.LoadInput{}, noClose, err
+	}
 	store, err := evidence.Open(f.evidence, f.maxZipBytes)
 	if err != nil {
 		return graph.LoadInput{}, noClose, err
@@ -208,10 +217,6 @@ func readLoadInput(f graphLoadFlags, stderr io.Writer) (_ graph.LoadInput, _ fun
 	invSHA := sha256Hex(invBytes)
 	if _, err := store.Put(bytes.NewReader(invBytes), invSHA); err != nil {
 		return graph.LoadInput{}, noClose, fmt.Errorf("store inventory: %w", err)
-	}
-	reg, err := readZones(f.zones, f.conduits)
-	if err != nil {
-		return graph.LoadInput{}, noClose, err
 	}
 	refs, err := readCollections(f.collections)
 	if err != nil {

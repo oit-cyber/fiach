@@ -34,7 +34,8 @@ const (
 	// MaxIDLen bounds an asset ID.
 	MaxIDLen   = 64
 	maxFQDNLen = 253
-	// maxTextLen bounds the zone, vendor, product and firmware cells.
+	// maxTextLen bounds the vendor, product and firmware cells. The zone
+	// cell is a zone ID of at most 64 bytes.
 	maxTextLen = 256
 	// maxIPsPerRow bounds the addresses in one ips cell.
 	maxIPsPerRow = 64
@@ -55,6 +56,8 @@ var (
 	clientIDPattern = regexp.MustCompile(`^C\.[0-9a-f]{16}$`)
 	hostIDPattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:{}-]{0,127}$`)
 	labelPattern    = regexp.MustCompile(`^[A-Za-z0-9_-]{1,63}$`)
+	// zonePattern is the zone ID form of the zone register (internal/zone).
+	zonePattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 )
 
 // Class is an asset's zone class. The zero value is OT, so an Asset that
@@ -471,6 +474,11 @@ func parseRow(rec []string) (Asset, error) {
 		if len(cell.value) > maxTextLen {
 			return Asset{}, fmt.Errorf("asset: %s longer than %d bytes", cell.column, maxTextLen)
 		}
+	}
+	// A zone cell is empty or a zone ID. Other text could name no register
+	// zone, and the asset would lose its zone without notice.
+	if zone != "" && !zonePattern.MatchString(zone) {
+		return Asset{}, errors.New("asset: zone is not a zone ID (letters, digits, '.', '_' and '-', 1 to 64 bytes)")
 	}
 	a := Asset{
 		ID: id, ClientID: client, FQDN: fqdn, HostID: hostID, Known: true,

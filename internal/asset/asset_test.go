@@ -516,10 +516,11 @@ func TestLoad_BadIPRejectsRow(t *testing.T) {
 	}
 }
 
-// The zone, vendor, product and firmware columns take up to 256 bytes each.
+// The vendor, product and firmware columns take up to 256 bytes each. The
+// zone column holds a zone ID (see TestLoad_ZoneCellIsAZoneID).
 func TestLoad_V3TextColumnLimit(t *testing.T) {
 	fields := []string{"PLC-01", "", "plc-01.plant.example", "OT", "yes", "yes", "", "10.1.2.3", "z", "v", "p", "f"}
-	columnAt := map[string]int{"zone": 8, "vendor": 9, "product": 10, "firmware": 11}
+	columnAt := map[string]int{"vendor": 9, "product": 10, "firmware": 11}
 	for column, i := range columnAt {
 		t.Run(column, func(t *testing.T) {
 			atLimit := slices.Clone(fields)
@@ -537,6 +538,44 @@ func TestLoad_V3TextColumnLimit(t *testing.T) {
 				t.Error("a rejected row still produced a known asset")
 			}
 		})
+	}
+}
+
+// A zone cell is empty or a zone ID of the register's form. Any other text
+// cannot name a register zone, so the row is rejected: a typo must not leave
+// an asset in no zone without notice.
+func TestLoad_ZoneCellIsAZoneID(t *testing.T) {
+	row := func(zone string) string {
+		return headerV3 + "PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3," + zone + ",,,\n"
+	}
+	for name, zone := range map[string]string{
+		"space":     `"ot cell"`,
+		"slash":     "ot/cell",
+		"65 bytes":  strings.Repeat("z", 65),
+		"bidi mark": "ot\u202ecell",
+		"control":   "ot\x01cell",
+		"comma":     `"ot,cell"`,
+		"non-ASCII": "zone\u00e9",
+		"formula":   "=cmd",
+	} {
+		t.Run(name, func(t *testing.T) {
+			inv, rej := load(t, row(zone))
+			if len(rej) != 1 || rej[0].Line != 2 || !strings.Contains(rej[0].Err.Error(), "zone") {
+				t.Fatalf("rejections = %+v, want line 2, column zone", rej)
+			}
+			if strings.Contains(rej[0].Err.Error(), strings.Trim(zone, `"`)) {
+				t.Errorf("the error holds the cell: %v", rej[0].Err)
+			}
+			if inv.ByID("PLC-01").Known {
+				t.Error("a rejected row still produced a known asset")
+			}
+		})
+	}
+	// Positive control: an empty cell, a zone ID and 64 bytes load.
+	for _, zone := range []string{"", "ot-cell", "Zone_1.a-b", strings.Repeat("z", 64)} {
+		if inv, rej := load(t, row(zone)); len(rej) != 0 || inv.ByID("PLC-01").Zone != zone {
+			t.Errorf("control: zone %q: rej=%+v", zone, rej)
+		}
 	}
 }
 
@@ -648,7 +687,7 @@ func TestInventory_AllSortedByID(t *testing.T) {
 func TestLoad_RecordsRowSpan(t *testing.T) {
 	row1 := "PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z-ot-1,Example Controls,exampleplc,2.1.0"
 	// A quoted cell may hold a line break. The row ends at the record's end.
-	row2 := "PLC-02,,plc-02.plant.example,OT,no,yes,,10.1.2.4,\"z-ot\n2\",Example Controls,exampleplc,2.2.0"
+	row2 := "PLC-02,,plc-02.plant.example,OT,no,yes,,10.1.2.4,z-ot-2,\"Example\nControls\",exampleplc,2.2.0"
 	row3 := "PLC-03,,plc-03.plant.example,OT,no,yes,,10.1.2.5,z-ot-3,,,"
 	// A byte-order mark, a blank line and mixed line endings must not move the span.
 	file := "\ufeff" + headerV3 + "\n" + row1 + "\n\n\r\n" + row2 + "\r\n" + row3
@@ -724,6 +763,9 @@ func FuzzLoad(f *testing.F) {
 	f.Add([]byte(headerV3 + "PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z,,,2.1.0\r\r\n"))
 	f.Add([]byte(headerV3 + "PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z,,,2.1.0\r\r"))
 	f.Add([]byte(headerV3 + "PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z,,,2.1.0\r"))
+	// A zone cell that is no zone ID, and one at the 64-byte limit.
+	f.Add([]byte(headerV3 + "PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,\"ot cell\",,,\n"))
+	f.Add([]byte(headerV3 + "PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3," + strings.Repeat("z", 64) + ",,,\n"))
 	// Empty lines before and after a row: the span must hold the row only.
 	f.Add([]byte(headerV3 + "\n\r\nPLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z,,,2.1.0\r\n\n"))
 	f.Fuzz(func(t *testing.T, data []byte) {

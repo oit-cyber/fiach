@@ -2062,3 +2062,27 @@ func TestLoad_RefusesAHostileAssetID(t *testing.T) {
 	e := newLoadEnv(t)
 	e.load(e.ref(buildZip(t, wsEng1, baseRows(t)), "WS-ENG-1"))
 }
+
+// An inventory zone that the register does not hold is refused before any
+// write: an IT-tagged asset with a typo in its OT zone must not stay IT. The
+// error names the inventory line and the rule, never the cell.
+func TestLoad_RefusesAnInventoryZoneTheRegisterLacks(t *testing.T) {
+	typo := strings.Replace(invPLC, ",ot-cell,", ",ot-cel,", 1)
+	e := newLoadEnv(t, invWS, typo)
+	_, err := e.s.Load(e.input(e.ref(buildZip(t, wsEng1, baseRows(t)), "WS-ENG-1")))
+	if err == nil || !strings.Contains(err.Error(), "inventory line 3") || !strings.Contains(err.Error(), "names no zone of the register") {
+		t.Fatalf("Load: err = %v, want the line and the rule", err)
+	}
+	if strings.Contains(err.Error(), "ot-cel") {
+		t.Errorf("the error holds the cell: %v", err)
+	}
+	if n, m := e.totals(); n != 0 || m != 0 {
+		t.Errorf("the refused load wrote %d nodes and %d edges", n, m)
+	}
+	// Positive control: the register zone loads.
+	e.setInventory(invWS, invPLC)
+	e.loadBase(nil)
+	if n, _ := e.totals(); n == 0 {
+		t.Error("control: the load wrote nothing")
+	}
+}

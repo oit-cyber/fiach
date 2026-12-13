@@ -666,3 +666,33 @@ func TestLoadStoreKey_Refusals(t *testing.T) {
 		t.Fatalf("valid key: %x, %v", key, err)
 	}
 }
+
+// graph load refuses an inventory zone that the register lacks with exit 1,
+// before it puts the inventory in the evidence store. The error names the
+// line and the rule, never the cell.
+func TestGraphLoad_RefusesAnUnknownInventoryZone(t *testing.T) {
+	e := newGraphEnv(t)
+	typo := strings.Replace(gInventory, ",ot-cell,", ",ot-cel,", 1)
+	if err := os.WriteFile(e.inventory, []byte(typo), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr := runCLI(e.loadArgs())
+	if code != exitError || !strings.Contains(stderr, "inventory line 3") || strings.Contains(stderr, "ot-cel") {
+		t.Fatalf("exit %d, stderr %q: want exit 1 with the line and no cell", code, stderr)
+	}
+	ev, err := evidence.Open(e.evidence, 1<<30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(typo))
+	if _, err := ev.Collector(hex.EncodeToString(sum[:])); err == nil {
+		t.Error("the refused load put the inventory in the evidence store")
+	}
+	// Positive control: the register zone loads.
+	if err := os.WriteFile(e.inventory, []byte(gInventory), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := runCLI(e.loadArgs()); code != exitClean {
+		t.Fatalf("control: exit %d, %s", code, stderr)
+	}
+}

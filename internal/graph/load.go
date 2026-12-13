@@ -129,6 +129,9 @@ func (in LoadInput) check() error {
 	if _, clash := in.Zones.ByID(unknownZone); clash {
 		return fmt.Errorf("graph: the zone register uses the reserved zone ID %q", unknownZone)
 	}
+	if err := CheckInventoryZones(in.Inventory, in.Zones); err != nil {
+		return err
+	}
 	seen := map[string]int{}
 	for i, c := range in.Collections {
 		if err := CheckCollectionRef(c); err != nil {
@@ -140,6 +143,26 @@ func (in LoadInput) check() error {
 			return fmt.Errorf("graph: collection %d: the same zip as collection %d", i, first)
 		}
 		seen[c.ZipSHA256] = i
+	}
+	return nil
+}
+
+// CheckInventoryZones refuses an inventory whose zone cell names a zone that
+// the register does not hold. Without it, the asset would lose that zone
+// without notice, and an IT-tagged asset with a typo in its OT zone would
+// stay IT. The error names the first such line and the rule, never the cell.
+func CheckInventoryZones(inv *asset.Inventory, zones *zone.Register) error {
+	line := 0
+	for _, a := range inv.All() {
+		if a.Zone == "" {
+			continue
+		}
+		if _, ok := zones.ByID(a.Zone); !ok && (line == 0 || a.RowLine < line) {
+			line = a.RowLine
+		}
+	}
+	if line != 0 {
+		return fmt.Errorf("graph: inventory line %d: the zone names no zone of the register", line)
 	}
 	return nil
 }
