@@ -41,7 +41,16 @@ const (
 	// for a dirty tree. The old limit of 64 refused every such build.
 	MaxToolVersion = 128
 	maxReasonBytes = 64
+
+	// MaxFilePathBytes is the limit on a target file path. The largest real
+	// OS path is 32767 UTF-16 units on Windows, 3 bytes each in UTF-8.
+	// A smaller cap would let an attacker pick a long path so that a size
+	// rule drops the item.
+	MaxFilePathBytes = 98301
 )
+
+// ErrTooLarge means the plan is over MaxPlanBytes.
+var ErrTooLarge = errors.New("plan: the plan is larger than MaxPlanBytes")
 
 // ErrNotOperator means the signing key does not hold the operator role.
 var ErrNotOperator = errors.New("plan: signer does not hold the operator role")
@@ -215,6 +224,10 @@ func Build(in Input, operatorKey ed25519.PrivateKey) ([]byte, Signed, error) {
 	if err != nil {
 		return nil, Signed{}, err
 	}
+	// Name the size here: Read would refuse the same bytes with a generic error.
+	if len(raw) > MaxPlanBytes {
+		return nil, Signed{}, fmt.Errorf("%w: %d findings; split them by host", ErrTooLarge, len(in.Findings))
+	}
 	s, err := Read(raw, in.People)
 	if err != nil {
 		return nil, Signed{}, fmt.Errorf("plan: built plan fails its own check: %w", err)
@@ -270,6 +283,9 @@ func randomID(r io.Reader) (string, error) {
 // frame and signature, operator role, strict decode, canonical form, then
 // each field. It never repairs: any difference is an error.
 func Read(raw []byte, people *approval.People) (Signed, error) {
+	if len(raw) > MaxPlanBytes {
+		return Signed{}, fmt.Errorf("%w: %w", envelope.ErrMalformed, ErrTooLarge)
+	}
 	keyOf := func(id string) (ed25519.PublicKey, bool) {
 		p, ok := people.Key(id)
 		return p.Public, ok
@@ -360,6 +376,8 @@ func checkItem(it Item) string {
 		return "an ot item must be refused"
 	case !printableLower(it.Reason, maxReasonBytes):
 		return "reason is not 1 to 64 lowercase letters and hyphens"
+	case !reasonMatchesVerdict(it.Reason, it.Verdict):
+		return "reason does not match verdict"
 	case !concernsValid(it.Concerns, it.Verdict):
 		return "concerns are not a subset of the five concern reasons in check order, on a needs-approval item"
 	case !KnownAction(it.Action):
@@ -370,6 +388,8 @@ func checkItem(it Item) string {
 		// A refused item may keep an inexact target as a record (policy
 		// reason target-not-exact), so only the other verdicts need one.
 		return it.Action + " needs an exact target"
+	case len(it.Target.FilePath) > MaxFilePathBytes:
+		return "target file_path is too long"
 	case it.Target.FileSHA256 != "" && !isHex(it.Target.FileSHA256, 64):
 		return "target file_sha256 is not 64 lowercase hex"
 	case !isHex(it.EvidenceHash, 64):
@@ -378,6 +398,13 @@ func checkItem(it Item) string {
 		return "observed_at is missing"
 	}
 	return ""
+}
+
+// reasonMatchesVerdict reports whether policy gives this verdict with this
+// reason. The table lives in policy, so it cannot drift from Decide.
+func reasonMatchesVerdict(reason, verdict string) bool {
+	want, ok := policy.VerdictFor(policy.Reason(reason))
+	return ok && want.String() == verdict
 }
 
 // concernOrder is the order of the checks that policy.Concerns reports.

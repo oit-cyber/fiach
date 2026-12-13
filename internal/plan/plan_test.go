@@ -295,7 +295,8 @@ func TestRead_Refuses(t *testing.T) {
 		{"second item has another asset_class", func(b Body) []byte {
 			b.Items[1].AssetClass = "ot"
 			b.Items[1].Verdict = "refuse"
-			b.Items[1].Concerns = nil // a refused item has none
+			b.Items[1].Reason = "ot-or-unknown-asset" // a reason that belongs to refuse
+			b.Items[1].Concerns = nil                 // a refused item has none
 			return sealBody(t, kOp, b)
 		}, envelope.ErrMalformed, "differs from item 0"},
 		{"over MaxItems", func(b Body) []byte {
@@ -717,6 +718,7 @@ func TestRead_RefusesBadConcerns(t *testing.T) {
 			b.Items[0].Concerns = c.concerns
 			if c.verdict != "" {
 				b.Items[0].Verdict = c.verdict
+				b.Items[0].Reason = "target-not-exact" // a reason that belongs to refuse
 			}
 			_, err := Read(sealBody(t, kOp, b), people)
 			if !errors.Is(err, envelope.ErrMalformed) || !strings.Contains(err.Error(), c.rule) {
@@ -751,5 +753,205 @@ func TestRead_RefusesBadConcerns(t *testing.T) {
 		if _, err := Read(sealBody(t, kOp, b), people); err != nil {
 			t.Errorf("control %v: %v", ok, err)
 		}
+	}
+}
+
+// reasonItem is a valid item with the given verdict and reason. A needs-approval
+// item with a refusal reason or a refused item with a reason of another
+// verdict is the defect that the tests plant.
+func reasonItem(t testing.TB, verdict policy.Verdict, reason policy.Reason) Body {
+	t.Helper()
+	b := goodBody(t)
+	b.Items[0].Verdict = verdict.String()
+	b.Items[0].Reason = string(reason)
+	b.Items[0].Concerns = nil
+	return b
+}
+
+func TestRead_VerdictReasonPairs(t *testing.T) {
+	people := testPeople(t)
+	const rule = "reason does not match verdict"
+	reasons := []policy.Reason{
+		policy.ReasonStopSwitch, policy.ReasonAssetMismatch, policy.ReasonOutOfScope, policy.ReasonOTOrUnknown,
+		policy.ReasonTargetNotExact, policy.ReasonCriticalAsset, policy.ReasonLowConfidence, policy.ReasonSingleSource,
+		policy.ReasonEvidenceInFuture, policy.ReasonStaleEvidence, policy.ReasonWindowLimit, policy.ReasonAutoNotBuilt,
+		policy.ReasonAllChecksPassed,
+	}
+	verdicts := []policy.Verdict{policy.Refuse, policy.NeedsApproval, policy.Auto}
+	// Every pair: it reads exactly when VerdictFor says the reason belongs to the verdict.
+	for _, r := range reasons {
+		for _, v := range verdicts {
+			want, _ := policy.VerdictFor(r)
+			_, err := Read(sealBody(t, kOp, reasonItem(t, v, r)), people)
+			switch {
+			case v == want && err != nil:
+				t.Errorf("%s/%s: control fails: %v", v, r, err)
+			case v != want && (!errors.Is(err, envelope.ErrMalformed) || !strings.Contains(err.Error(), rule)):
+				t.Errorf("%s/%s: err = %v, want ErrMalformed with %q", v, r, err, rule)
+			}
+		}
+	}
+	// Named cases from the issue.
+	for name, c := range map[string]struct {
+		v policy.Verdict
+		r policy.Reason
+	}{
+		"refuse with all-checks-passed":     {policy.Refuse, policy.ReasonAllChecksPassed},
+		"needs-approval with ot-or-unknown": {policy.NeedsApproval, policy.ReasonOTOrUnknown},
+		"unknown reason":                    {policy.Refuse, "no-such-reason"},
+	} {
+		_, err := Read(sealBody(t, kOp, reasonItem(t, c.v, c.r)), people)
+		if err == nil || !strings.Contains(err.Error(), rule) {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+}
+
+func TestRead_FilePathLimit(t *testing.T) {
+	people := testPeople(t)
+	refusedFile := func(n int) Body {
+		b := reasonItem(t, policy.Refuse, policy.ReasonTargetNotExact)
+		b.Items[0].Target = approval.Target{Kind: "file", FilePath: strings.Repeat("a", n), FileSHA256: hex64("a")}
+		return b
+	}
+	if _, err := Read(sealBody(t, kOp, refusedFile(MaxFilePathBytes)), people); err != nil {
+		t.Fatalf("control at the limit: %v", err)
+	}
+	_, err := Read(sealBody(t, kOp, refusedFile(MaxFilePathBytes+1)), people)
+	if !errors.Is(err, envelope.ErrMalformed) || !strings.Contains(err.Error(), "file_path is too long") {
+		t.Fatalf("over the limit: err = %v", err)
+	}
+	if strings.Contains(err.Error(), "aaaa") {
+		t.Errorf("error carries input bytes: %q", err)
+	}
+}
+
+func TestBuild_TooLargeIsNamed(t *testing.T) {
+	hk := asset.CollectionHostKey(hex64("1"))
+	// Eleven refused findings with the longest real path pass 1 MiB, far
+	// below MaxItems, so Build must name the size and not the item count.
+	const n = 11
+	fs := make([]detect.Finding, n)
+	for i := range fs {
+		f := finding(fmt.Sprintf("%064x", i+1), hk)
+		f.Target = detect.Target{Kind: detect.TargetFile, FilePath: strings.Repeat("a", MaxFilePathBytes), FileSHA256: hex64("c")}
+		fs[i] = f // kill-process on a file target: refused, target-not-exact
+	}
+	_, _, err := Build(testInput(t, itHost(t), fs...), kOp)
+	if !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("err = %v, want ErrTooLarge", err)
+	}
+	if !strings.Contains(err.Error(), "11 findings") || !strings.Contains(err.Error(), "split them by host") {
+		t.Errorf("err = %q", err)
+	}
+	// Control: ten of them fit, so the failure above is the size and no other rule.
+	if _, _, err := Build(testInput(t, itHost(t), fs[:n-1]...), kOp); err != nil {
+		t.Fatalf("control: %v", err)
+	}
+	// Read names the same sentinel and still matches ErrMalformed.
+	if _, err := Read(make([]byte, MaxPlanBytes+1), testPeople(t)); !errors.Is(err, ErrTooLarge) || !errors.Is(err, envelope.ErrMalformed) {
+		t.Errorf("Read oversize: err = %v", err)
+	}
+}
+
+func TestBuild_Edges(t *testing.T) {
+	hk := asset.CollectionHostKey(hex64("1"))
+	t.Run("MaxItems+1 findings", func(t *testing.T) {
+		mk := func(n int) Input {
+			fs := make([]detect.Finding, n)
+			for i := range fs {
+				fs[i] = finding(fmt.Sprintf("%064x", i+1), hk)
+			}
+			return testInput(t, itHost(t), fs...)
+		}
+		if _, _, err := Build(mk(MaxItems+1), kOp); err == nil || !strings.Contains(err.Error(), "more than") {
+			t.Fatalf("err = %v", err)
+		}
+		if _, _, err := Build(mk(MaxItems), kOp); err != nil {
+			t.Fatalf("control at MaxItems: %v", err)
+		}
+	})
+	t.Run("zero findings", func(t *testing.T) {
+		_, s, err := Build(testInput(t, itHost(t)), kOp)
+		if err != nil || len(s.Body.Items) != 0 {
+			t.Fatalf("items = %d, err = %v", len(s.Body.Items), err)
+		}
+	})
+	t.Run("nil Rand uses crypto/rand", func(t *testing.T) {
+		in := testInput(t, itHost(t), finding(hex64("a"), hk))
+		in.Rand = nil
+		_, a, err := Build(in, kOp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, b, err := Build(in, kOp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a.Body.PlanID == b.Body.PlanID {
+			t.Errorf("two builds gave the same plan ID")
+		}
+		// Control: a fixed seed gives the same ID twice, so the test can see a repeat.
+		in.Rand = rand.NewChaCha8([32]byte{1})
+		_, c, errC := Build(in, kOp)
+		in.Rand = rand.NewChaCha8([32]byte{1})
+		_, d, errD := Build(in, kOp)
+		if errC != nil || errD != nil {
+			t.Fatalf("control builds: %v, %v", errC, errD)
+		}
+		if c.Body.PlanID != d.Body.PlanID {
+			t.Errorf("control: a fixed seed gave two IDs")
+		}
+	})
+	t.Run("63-byte key", func(t *testing.T) {
+		in := testInput(t, itHost(t), finding(hex64("a"), hk))
+		// The length rule must be the one that fires: a short key would
+		// otherwise fail later as an unknown operator.
+		if _, _, err := Build(in, kOp[:ed25519.PrivateKeySize-1]); err == nil || !strings.Contains(err.Error(), "wrong length") {
+			t.Fatalf("63-byte key: err = %v", err)
+		}
+		if _, _, err := Build(in, kOp); err != nil {
+			t.Fatalf("control: %v", err)
+		}
+	})
+}
+
+func TestRead_FieldRules(t *testing.T) {
+	people := testPeople(t)
+	cases := []struct {
+		name string
+		mut  func(*Body)
+		rule string
+	}{
+		{"bad asset_class", func(b *Body) { b.Items[0].AssetClass = "xx" }, "asset_class is not it or ot"},
+		{"bad reason", func(b *Body) { b.Items[0].Reason = "Critical Asset" }, "reason is not"},
+		{"bad evidence_hash", func(b *Body) { b.Items[0].EvidenceHash = hex64("E") }, "evidence_hash is not"},
+		{"bad file_sha256", func(b *Body) {
+			// A refused item skips the exact-target rule, so only this rule can fire.
+			b.Items[0].Verdict, b.Items[0].Reason, b.Items[0].Concerns = "refuse", "target-not-exact", nil
+			b.Items[0].Target = approval.Target{Kind: "file", FilePath: "/x", FileSHA256: hex64("A")}
+		}, "file_sha256 is not"},
+		{"zero observed_at", func(b *Body) { b.Items[0].ObservedAt = time.Time{} }, "observed_at is missing"},
+		{"zero created_at", func(b *Body) { b.CreatedAt = time.Time{} }, "created_at is missing"},
+		{"oversize tool_version", func(b *Body) { b.ToolVersion = strings.Repeat("v", MaxToolVersion+1) }, "tool_version is not"},
+	}
+	// Control: the unmodified body reads, and tool_version at the limit reads.
+	if _, err := Read(sealBody(t, kOp, goodBody(t)), people); err != nil {
+		t.Fatalf("control: %v", err)
+	}
+	b := goodBody(t)
+	b.ToolVersion = strings.Repeat("v", MaxToolVersion)
+	if _, err := Read(sealBody(t, kOp, b), people); err != nil {
+		t.Fatalf("tool_version at the limit: %v", err)
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			b := goodBody(t)
+			c.mut(&b)
+			_, err := Read(sealBody(t, kOp, b), people)
+			if !errors.Is(err, envelope.ErrMalformed) || !strings.Contains(err.Error(), c.rule) {
+				t.Fatalf("err = %v, want ErrMalformed with %q", err, c.rule)
+			}
+		})
 	}
 }
