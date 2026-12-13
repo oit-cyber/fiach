@@ -422,3 +422,31 @@ func TestLoggedCount(t *testing.T) {
 		}
 	}
 }
+
+// A held lock must stop plan before it writes anything: another writer may
+// be appending to the same log.
+func TestPlan_HeldLockRefusesAndWritesNothing(t *testing.T) {
+	e := newPlanEnv(t)
+	if err := os.WriteFile(e.actionLog, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lock := e.actionLog + ".lock"
+	if err := os.WriteFile(lock, []byte("held"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr := runCLI(e.args())
+	if code != exitError || !strings.Contains(stderr, "locked") {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	for _, p := range []string{e.out, e.out + ".tmp"} {
+		if _, err := os.Lstat(p); err == nil {
+			t.Fatalf("%s exists", p)
+		}
+	}
+	if len(readFile(t, e.actionLog)) != 0 {
+		t.Fatal("the log changed")
+	}
+	if string(readFile(t, lock)) != "held" {
+		t.Fatal("the lock file changed")
+	}
+}

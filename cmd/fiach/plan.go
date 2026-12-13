@@ -176,7 +176,18 @@ func runPlan(args []string, stdout, stderr io.Writer, now func() time.Time) (int
 // then renames the file to out. A plan file therefore exists only when the
 // log names it. On a log failure the tmp file is removed and the error says
 // how many proposals reached the log.
-func publishPlan(out string, raw []byte, logPath string, key ed25519.PrivateKey, s plan.Signed, at time.Time) error {
+func publishPlan(out string, raw []byte, logPath string, key ed25519.PrivateKey, s plan.Signed, at time.Time) (err error) {
+	// Before any write, so a refused lock leaves no tmp file. The lock stops
+	// respond or another plan from appending between the counts.
+	unlock, err := actionlog.Lock(logPath)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if uerr := unlock(); uerr != nil {
+			err = errors.Join(err, fmt.Errorf("remove log lock: %w", uerr))
+		}
+	}()
 	tmp := out + ".tmp"
 	if err := writeNew(tmp, raw); err != nil {
 		return err
