@@ -732,3 +732,29 @@ func TestRespond_PrintsCheckedHashes(t *testing.T) {
 		t.Fatalf("sink line %q at offset %d comes before the checked hashes", first, i)
 	}
 }
+
+// The log has changed by the time the delivery state is checked, so the head
+// must print even when the state is not valid. A real sink cannot give an
+// invalid state, so the test calls finishRespond directly.
+func TestFinishRespond_PrintsHeadOnInvalidDelivery(t *testing.T) {
+	head := actionlog.Head{Seq: 3, Hash: strings.Repeat("ab", 32)}
+	var out bytes.Buffer
+	code, err := finishRespond(&out, respond.Outcome{Delivery: "bogus", Head: head})
+	if code != exitError || err == nil {
+		t.Fatalf("code = %d, err = %v, want exit 1 and an error", code, err)
+	}
+	if want := "Log head: 3 " + head.Hash + "\n"; !strings.Contains(out.String(), want) {
+		t.Errorf("stdout = %q, want it to contain %q", out.String(), want)
+	}
+	// The error text carries the state with %q, never raw.
+	if !strings.Contains(err.Error(), `"bogus"`) {
+		t.Errorf("err = %v", err)
+	}
+
+	// Positive control: a valid state exits clean and prints the same head.
+	out.Reset()
+	code, err = finishRespond(&out, respond.Outcome{Delivery: respond.DeliveryNotSent, Head: head})
+	if code != exitClean || err != nil || !strings.Contains(out.String(), "Log head: 3 ") {
+		t.Errorf("control: code = %d, err = %v, stdout = %q", code, err, out.String())
+	}
+}

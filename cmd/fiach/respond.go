@@ -105,6 +105,13 @@ func runRespond(args []string, stdout, stderr io.Writer, now func() time.Time) (
 			return exitError, err
 		}
 	}
+	return finishRespond(stdout, out)
+}
+
+// finishRespond prints the delivery line and the log head of a run that the
+// sink did not fail. A delivery state that is not valid after success is a
+// fault, but the log has changed by then, so the head is still printed.
+func finishRespond(stdout io.Writer, out respond.Outcome) (int, error) {
 	switch out.Delivery {
 	case respond.DeliverySent:
 	case respond.DeliveryNotSent:
@@ -112,7 +119,8 @@ func runRespond(args []string, stdout, stderr io.Writer, now func() time.Time) (
 			return exitError, err
 		}
 	default:
-		return exitError, fmt.Errorf("respond: delivery state %q is not valid after success", out.Delivery)
+		err := fmt.Errorf("respond: delivery state %q is not valid after success", out.Delivery)
+		return exitError, errors.Join(err, printHead(stdout, out.Head))
 	}
 	return exitClean, printHead(stdout, out.Head)
 }
