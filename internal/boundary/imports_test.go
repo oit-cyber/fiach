@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -18,14 +19,31 @@ const (
 	graphdbPrefix = "github.com/dd0wney/graphdb"
 )
 
-var networkPkgs = map[string]bool{"net": true, "net/http": true, "net/url": true}
+// testSuffix marks the line of the test imports of a package. The test files
+// of one package (in-package and external) share one line.
+const testSuffix = ".test"
 
-// importLines runs go list from the repo root. Each line is a package path
-// followed by its direct imports.
+// isNetwork says whether an import gives network code: "net", every "net/..."
+// path except "net/netip" (pure address parsing, which ingest, asset and zone
+// use), and "crypto/tls".
+func isNetwork(imp string) bool {
+	switch imp {
+	case "net/netip":
+		return false
+	case "net", "crypto/tls":
+		return true
+	}
+	return strings.HasPrefix(imp, "net/")
+}
+
+// importLines runs go list from the repo root. Each package gives two lines.
+// The first is the package path and its direct imports. The second is the
+// package path with testSuffix and the imports of its test files, in-package
+// and external.
 func importLines(t *testing.T) []string {
 	t.Helper()
 	cmd := exec.Command("go", "list", "-mod=vendor", "-deps",
-		"-f", `{{.ImportPath}} {{join .Imports " "}}`, "./...")
+		"-f", `{{.ImportPath}} {{join .Imports " "}}{{"\n"}}{{.ImportPath}}`+testSuffix+` {{join .TestImports " "}} {{join .XTestImports " "}}`, "./...")
 	cmd.Dir = "../.."
 	out, err := cmd.Output()
 	if err != nil {
@@ -36,7 +54,12 @@ func importLines(t *testing.T) []string {
 		}
 		t.Fatalf("go list failed: %v: %s", err, stderr)
 	}
-	return strings.Split(strings.TrimSpace(string(out)), "\n")
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	// An empty answer would pass every check, so it fails the test.
+	if !slices.ContainsFunc(lines, func(l string) bool { return strings.HasPrefix(l, fiachPrefix) }) {
+		t.Fatalf("go list gave no Fiach package: %q", out)
+	}
+	return lines
 }
 
 // violations checks go list lines. Each line is "pkg import import ...".
@@ -58,13 +81,22 @@ func violations(lines []string, allowed func(pkg, imp string) bool) []string {
 	return bad
 }
 
+// networkAllowed lets internal/respond import network code. The one other
+// exception: the test files of internal/graph may import "net", because the
+// no-network positive control dials an address.
 func networkAllowed(pkg, imp string) bool {
-	return !networkPkgs[imp] || pkg == respondPkg
+	switch {
+	case !isNetwork(imp):
+		return true
+	case pkg == respondPkg, pkg == respondPkg+testSuffix:
+		return true
+	}
+	return pkg == graphPkg+testSuffix && imp == "net"
 }
 
 func graphdbAllowed(pkg, imp string) bool {
 	isGraphdb := imp == graphdbPrefix || strings.HasPrefix(imp, graphdbPrefix+"/")
-	return !isGraphdb || pkg == graphPkg
+	return !isGraphdb || pkg == graphPkg || pkg == graphPkg+testSuffix
 }
 
 func TestImports_NetworkOnlyInRespond(t *testing.T) {
@@ -92,5 +124,50 @@ func TestImports_GuardSeesAViolation(t *testing.T) {
 	}, func(p, i string) bool { return networkAllowed(p, i) && graphdbAllowed(p, i) })
 	if len(ok) != 0 {
 		t.Fatalf("allowed packages flagged: %v", ok)
+	}
+}
+
+// TestImports_NetworkGuardCoversTheSet is a positive control for the network
+// set: every kind of network import must be a violation, and the allowed
+// cases must not be. No real package serves as the control, because
+// internal/respond has no network import yet.
+func TestImports_NetworkGuardCoversTheSet(t *testing.T) {
+	bad := []string{
+		fiachPrefix + "internal/policy net/http",
+		fiachPrefix + "internal/policy crypto/tls",
+		fiachPrefix + "internal/policy net",
+		fiachPrefix + "internal/policy net/url",
+		graphPkg + " net",                   // non-test code of internal/graph
+		graphPkg + testSuffix + " net/http", // the graph test exception is "net" only
+		fiachPrefix + "internal/policy" + testSuffix + " net",
+	}
+	for _, line := range bad {
+		if v := violations([]string{line}, networkAllowed); len(v) != 1 {
+			t.Errorf("%q: want one violation, got %v", line, v)
+		}
+	}
+	good := []string{
+		fiachPrefix + "internal/policy net/netip",
+		graphPkg + testSuffix + " fmt net testing",
+		respondPkg + " net/http crypto/tls",
+	}
+	for _, line := range good {
+		if v := violations([]string{line}, networkAllowed); len(v) != 0 {
+			t.Errorf("%q: want no violation, got %v", line, v)
+		}
+	}
+}
+
+// TestImports_ListNamesTestImports checks that the guard reads the Fiach packages:
+// the real list names this package and its test imports.
+func TestImports_ListNamesTestImports(t *testing.T) {
+	var seen bool
+	for _, line := range importLines(t) {
+		if strings.HasPrefix(line, fiachPrefix+"internal/boundary"+testSuffix+" ") && strings.Contains(line, " testing") {
+			seen = true
+		}
+	}
+	if !seen {
+		t.Fatal("the import list has no test line for internal/boundary")
 	}
 }
