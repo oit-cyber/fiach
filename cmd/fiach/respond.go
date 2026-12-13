@@ -92,5 +92,5 @@ func runRespond(args []string, stdout, stderr io.Writer, now func() time.Time) (
 			return exitError, err
 		}
 	}
-	return exitClean, nil
+	return exitClean, printHead(stdout, out.Head)
 }

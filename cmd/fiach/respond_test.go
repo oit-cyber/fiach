@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -184,7 +185,7 @@ func TestLab_ApprovedITAndRefusedOT(t *testing.T) {
 	}
 	got := logKinds(t, e.actionLog, logKey)
 	proposals := len(itPlan.Body.Items) + len(otPlan.Body.Items)
-	var want []actionlog.Kind
+	want := []actionlog.Kind{actionlog.KindInit}
 	for range proposals {
 		want = append(want, actionlog.KindProposal)
 	}
@@ -196,6 +197,11 @@ func TestLab_ApprovedITAndRefusedOT(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("log kinds %v, want %v", got, want)
 		}
+	}
+	// The whole run verifies against the customer, with one init entry.
+	_, verifyOut, _ := mustRun(t, e.verifyArgs()...)
+	if !strings.HasPrefix(verifyOut, "init 1\nproposal "+strconv.Itoa(proposals)+"\nintent 1\nresult 1\n") {
+		t.Fatalf("log verify output %q", verifyOut)
 	}
 }
 

@@ -23,6 +23,7 @@ import (
 	"github.com/oit-cyber/fiach/internal/envelope"
 	"github.com/oit-cyber/fiach/internal/plan"
 	"github.com/oit-cyber/fiach/internal/policy"
+	"github.com/oit-cyber/fiach/internal/trust"
 )
 
 var now = time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
@@ -94,6 +95,28 @@ type fixture struct {
 	req    approval.Request
 }
 
+// openLog opens the log of cfg. A log that does not exist yet starts with a
+// valid init entry for the customer, as `fiach log init` writes it.
+func openLog(t *testing.T, cfg Config) *actionlog.Log {
+	t.Helper()
+	_, statErr := os.Stat(cfg.LogPath)
+	l, err := actionlog.Open(cfg.LogPath, kLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if errors.Is(statErr, os.ErrNotExist) {
+		appendInit(t, l, cfg.CustomerID)
+	}
+	return l
+}
+
+func appendInit(t *testing.T, l *actionlog.Log, customerID string) {
+	t.Helper()
+	if _, err := l.Append(actionlog.KindInit, now, trust.LogInit{CustomerID: customerID, PeopleSHA256: hex64("5")}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // newFixture builds people, inventory, a plan with one item, the proposals
 // in a temp log and a token from Sam.
 func newFixture(t *testing.T) *fixture {
@@ -137,6 +160,7 @@ func finish(t *testing.T, people *approval.People, inv *asset.Inventory, invHash
 		if err != nil {
 			t.Fatal(err)
 		}
+		appendInit(t, l, signed.Body.CustomerID)
 		if err := plan.LogProposals(l, signed, now); err != nil {
 			t.Fatal(err)
 		}
@@ -205,11 +229,11 @@ func TestExecute_DryRunWritesIntentThenResult(t *testing.T) {
 		t.Errorf("sink calls = %d, want 1", fx.sink.calls)
 	}
 	es := readLog(t, fx.cfg.LogPath)
-	if want := []actionlog.Kind{actionlog.KindProposal, actionlog.KindIntent, actionlog.KindResult}; !reflect.DeepEqual(kinds(es), want) {
+	if want := []actionlog.Kind{actionlog.KindInit, actionlog.KindProposal, actionlog.KindIntent, actionlog.KindResult}; !reflect.DeepEqual(kinds(es), want) {
 		t.Fatalf("log kinds = %v, want %v", kinds(es), want)
 	}
 	var in Intent
-	if err := json.Unmarshal(es[1].Payload, &in); err != nil {
+	if err := json.Unmarshal(es[2].Payload, &in); err != nil {
 		t.Fatal(err)
 	}
 	tok, err := approval.Verify(fx.cfg.Token, fx.cfg.People, fx.req, fx.signed.Operator, now)
@@ -224,7 +248,7 @@ func TestExecute_DryRunWritesIntentThenResult(t *testing.T) {
 		t.Errorf("intent = %+v, want %+v", in, wantIn)
 	}
 	var res Result
-	if err := json.Unmarshal(es[2].Payload, &res); err != nil {
+	if err := json.Unmarshal(es[3].Payload, &res); err != nil {
 		t.Fatal(err)
 	}
 	if res != (Result{RequestID: fx.item.RequestID}) {
@@ -259,14 +283,11 @@ func TestExecute_ReplayRefused(t *testing.T) {
 func TestExecute_NoProposalRefused(t *testing.T) {
 	fx := newFixture(t)
 	other := finish(t, fx.cfg.People, fx.cfg.Inventory, fx.cfg.InventorySHA256, fx.cfg.Plan, fx.signed, false)
-	if _, err := Execute(context.Background(), other.cfg); !errors.Is(err, ErrNoProposal) {
-		t.Fatalf("missing log: err = %v, want ErrNoProposal", err)
+	if _, err := Execute(context.Background(), other.cfg); !errors.Is(err, ErrNoLogInit) {
+		t.Fatalf("missing log: err = %v, want ErrNoLogInit", err)
 	}
 	// Positive control: a log that holds a proposal for another request is also refused.
-	l, err := actionlog.Open(other.cfg.LogPath, kLog)
-	if err != nil {
-		t.Fatal(err)
-	}
+	l := openLog(t, other.cfg)
 	if _, err := l.Append(actionlog.KindProposal, now, map[string]string{"request_id": hex64("9")[:32]}); err != nil {
 		t.Fatal(err)
 	}
@@ -399,8 +420,8 @@ func TestExecute_OTInInventoryRefused(t *testing.T) {
 	if fx.sink.calls != 0 {
 		t.Errorf("sink calls = %d, want 0", fx.sink.calls)
 	}
-	if k := kinds(readLog(t, fx.cfg.LogPath)); len(k) != 1 {
-		t.Errorf("log kinds = %v, want proposals only", k)
+	if k := kinds(readLog(t, fx.cfg.LogPath)); len(k) != 2 {
+		t.Errorf("log kinds = %v, want init and proposal only", k)
 	}
 }
 
@@ -441,11 +462,11 @@ func TestExecute_SinkErrorRecorded(t *testing.T) {
 		t.Errorf("error carries sink text: %v", err)
 	}
 	es := readLog(t, fx.cfg.LogPath)
-	if want := []actionlog.Kind{actionlog.KindProposal, actionlog.KindIntent, actionlog.KindResult}; !reflect.DeepEqual(kinds(es), want) {
+	if want := []actionlog.Kind{actionlog.KindInit, actionlog.KindProposal, actionlog.KindIntent, actionlog.KindResult}; !reflect.DeepEqual(kinds(es), want) {
 		t.Fatalf("log kinds = %v", kinds(es))
 	}
 	var res Result
-	if err := json.Unmarshal(es[2].Payload, &res); err != nil {
+	if err := json.Unmarshal(es[3].Payload, &res); err != nil {
 		t.Fatal(err)
 	}
 	if res != (Result{RequestID: fx.item.RequestID, Error: "sink-failed"}) {
@@ -510,7 +531,7 @@ func TestExecute_SinkWithoutDryRunMethodIsNotDryRun(t *testing.T) {
 	}
 	es := readLog(t, fx.cfg.LogPath)
 	var in Intent
-	if err := json.Unmarshal(es[1].Payload, &in); err != nil {
+	if err := json.Unmarshal(es[2].Payload, &in); err != nil {
 		t.Fatal(err)
 	}
 	if in.DryRun || ps.calls != 1 {
@@ -521,10 +542,7 @@ func TestExecute_SinkWithoutDryRunMethodIsNotDryRun(t *testing.T) {
 func TestExecute_UndecodablePayloadRefused(t *testing.T) {
 	for _, k := range []actionlog.Kind{actionlog.KindProposal, actionlog.KindIntent} {
 		fx := newFixture(t)
-		l, err := actionlog.Open(fx.cfg.LogPath, kLog)
-		if err != nil {
-			t.Fatal(err)
-		}
+		l := openLog(t, fx.cfg)
 		// A signed entry whose payload is a string, not an object.
 		if _, err := l.Append(k, now, "not an object"); err != nil {
 			t.Fatal(err)
@@ -532,7 +550,7 @@ func TestExecute_UndecodablePayloadRefused(t *testing.T) {
 		if err := l.Close(); err != nil {
 			t.Fatal(err)
 		}
-		_, err = Execute(context.Background(), fx.cfg)
+		_, err := Execute(context.Background(), fx.cfg)
 		if err == nil || errors.Is(err, ErrNoProposal) || errors.Is(err, ErrAlreadyUsed) {
 			t.Errorf("kind %s: err = %v, want a payload error", k, err)
 		}
@@ -623,10 +641,7 @@ func TestExecute_ProposalMustMatchPlanAndVerdict(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			fx := finish(t, base.cfg.People, base.cfg.Inventory, base.cfg.InventorySHA256, base.cfg.Plan, base.signed, false)
-			l, err := actionlog.Open(fx.cfg.LogPath, kLog)
-			if err != nil {
-				t.Fatal(err)
-			}
+			l := openLog(t, fx.cfg)
 			if _, err := l.Append(actionlog.KindProposal, now, p); err != nil {
 				t.Fatal(err)
 			}
@@ -656,9 +671,7 @@ func TestScanLog_SkipsInitAtSeqOne(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.Append(actionlog.KindInit, now, map[string]string{"note": "start"}); err != nil {
-		t.Fatal(err)
-	}
+	appendInit(t, l, "acme-water")
 	proposal := map[string]string{"request_id": "r1", "plan_hash": "h1", "verdict": "needs-approval"}
 	if _, err := l.Append(actionlog.KindProposal, now, proposal); err != nil {
 		t.Fatal(err)
@@ -671,10 +684,79 @@ func TestScanLog_SkipsInitAtSeqOne(t *testing.T) {
 		t.Fatal(err)
 	}
 	pub := ed25519.PublicKey(k[ed25519.SeedSize:])
-	if err := scanLog(bytes.NewReader(b), pub, "r1", "h1"); err != nil {
+	if err := scanLog(bytes.NewReader(b), pub, "acme-water", "r1", "h1"); err != nil {
 		t.Fatalf("control: scanLog after init: %v", err)
 	}
-	if err := scanLog(bytes.NewReader(b), pub, "r2", "h1"); !errors.Is(err, ErrNoProposal) {
+	if err := scanLog(bytes.NewReader(b), pub, "acme-water", "r2", "h1"); !errors.Is(err, ErrNoProposal) {
 		t.Fatalf("unknown request: err = %v, want ErrNoProposal", err)
+	}
+}
+
+// logWithout makes a fixture whose log holds the proposals but starts with
+// the entry that firstEntry appends (nil: no init at all).
+func logWithout(t *testing.T, base *fixture, first func(*actionlog.Log)) *fixture {
+	t.Helper()
+	fx := finish(t, base.cfg.People, base.cfg.Inventory, base.cfg.InventorySHA256, base.cfg.Plan, base.signed, false)
+	l, err := actionlog.Open(fx.cfg.LogPath, kLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != nil {
+		first(l)
+	}
+	if err := plan.LogProposals(l, base.signed, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return fx
+}
+
+func TestExecute_RefusesLogWithoutInit(t *testing.T) {
+	base := newFixture(t)
+	fx := logWithout(t, base, nil)
+	before, err := os.ReadFile(fx.cfg.LogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Execute(context.Background(), fx.cfg); !errors.Is(err, ErrNoLogInit) {
+		t.Fatalf("err = %v, want ErrNoLogInit", err)
+	}
+	after, err := os.ReadFile(fx.cfg.LogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) || fx.sink.calls != 0 {
+		t.Errorf("log changed = %v, sink calls = %d", !bytes.Equal(before, after), fx.sink.calls)
+	}
+	// Positive control: the same proposals behind a valid init run.
+	ok := logWithout(t, base, func(l *actionlog.Log) { appendInit(t, l, "acme-water") })
+	if _, err := Execute(context.Background(), ok.cfg); err != nil {
+		t.Fatalf("control: %v", err)
+	}
+}
+
+func TestExecute_RefusesForeignInit(t *testing.T) {
+	base := newFixture(t)
+	fx := logWithout(t, base, func(l *actionlog.Log) { appendInit(t, l, "other-water") })
+	before, err := os.ReadFile(fx.cfg.LogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Execute(context.Background(), fx.cfg); !errors.Is(err, ErrNoLogInit) {
+		t.Fatalf("err = %v, want ErrNoLogInit", err)
+	}
+	after, err := os.ReadFile(fx.cfg.LogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) || fx.sink.calls != 0 {
+		t.Errorf("log changed = %v, sink calls = %d", !bytes.Equal(before, after), fx.sink.calls)
+	}
+	// Positive control: the init for the plan's customer runs.
+	ok := logWithout(t, base, func(l *actionlog.Log) { appendInit(t, l, "acme-water") })
+	if _, err := Execute(context.Background(), ok.cfg); err != nil {
+		t.Fatalf("control: %v", err)
 	}
 }

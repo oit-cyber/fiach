@@ -145,6 +145,8 @@ func newPlanEnvPeople(t *testing.T, zipPath string, assessExit int, extra []plan
 		ob.add(t, ob.person(t, p.file, p.name, p.roles))
 	}
 	obRun(t, "people", "sign", "-people", e.people, "-customer", e.customer, "-key", ob.path("custodian.key"))
+	// Every log starts with an init entry, so plan and respond have a log to use.
+	obRun(t, e.initArgs()...)
 	return e
 }
 
@@ -189,8 +191,8 @@ func TestPlan_EndToEnd(t *testing.T) {
 		}
 	}
 	lg := readFile(t, e.actionLog)
-	if n := bytes.Count(lg, []byte("\n")); n != len(s.Body.Items) {
-		t.Fatalf("log has %d lines, want %d", n, len(s.Body.Items))
+	if n := bytes.Count(lg, []byte("\n")); n != len(s.Body.Items)+1 {
+		t.Fatalf("log has %d lines, want the init entry and %d proposals", n, len(s.Body.Items))
 	}
 	for _, it := range s.Body.Items {
 		if !bytes.Contains(lg, []byte(it.RequestID)) {
@@ -210,8 +212,8 @@ func TestPlan_RefusesExistingOut(t *testing.T) {
 	if string(readFile(t, e.out)) != "kept" {
 		t.Fatal("the plan file was replaced")
 	}
-	if _, err := os.Lstat(e.actionLog); err == nil {
-		t.Fatal("the action log was written")
+	if n := bytes.Count(readFile(t, e.actionLog), []byte("\n")); n != 1 {
+		t.Fatalf("the action log holds %d entries, want only the init entry", n)
 	}
 }
 
@@ -327,7 +329,7 @@ func TestPlan_NoItemsExitsClean(t *testing.T) {
 func TestPlan_LogFailureLeavesNoPlan(t *testing.T) {
 	skipIfRoot(t)
 	e := newPlanEnv(t)
-	if err := os.WriteFile(e.actionLog, nil, 0o400); err != nil {
+	if err := os.Chmod(e.actionLog, 0o400); err != nil {
 		t.Fatal(err)
 	}
 	code, _, stderr := runCLI(e.args())
@@ -503,7 +505,7 @@ func TestPublishPlan_NeverReplacesExistingOut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = publishPlan(e.out, raw, e.actionLog, logKey, signed, signed.Body.CreatedAt)
+	_, err = publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
 	if err == nil || !strings.Contains(err.Error(), "proposals are logged but the plan is not published") {
 		t.Fatalf("err = %v", err)
 	}

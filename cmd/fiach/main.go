@@ -6,6 +6,8 @@
 //	fiach people init -customer R -log-key HEX -out L
 //	fiach people add -people L -key-id ID -person NAME -roles R -public-key HEX
 //	fiach people sign -people L -customer R -key K
+//	fiach log init -actionlog G -logkey J -people L -customer R
+//	fiach log verify -actionlog G -people L -customer R [-head N:HASH]
 //	fiach plan -evidence S -zip-sha256 H -asset-id A -inventory I -people L -customer R -key K -actionlog G -logkey J -out P
 //	fiach approve -plan P -key K -people L -customer R -inventory I -request R -ticket T [-for D] -out O
 //	fiach approve -show -plan P -people L -customer R -inventory I -request R
@@ -27,8 +29,20 @@
 // when L.sig exists. people sign writes L.sig with the custodian key. init
 // and sign need R.sig and check it with the built-in release key.
 //
+// log init starts the action log G. It needs the trust chain, refuses a log
+// that exists, refuses a log key that is not the log_key of the people list,
+// and writes the init entry, which binds the log to the customer and the
+// people list SHA-256. log verify checks every entry of G with that log key,
+// checks that entry 1 is an init for the customer, prints the count of each
+// kind and the head line, and exits 1 if the log does not verify. With -head
+// N:HASH (a head line that a person kept), it also exits 1 unless entry N has
+// that hash, so a cut or rewritten log is caught. A bad -head is a usage error.
+// log init, log verify, plan and respond print the head as "Log head: N HASH".
+//
 // plan assesses a stored collection again, writes an operator-signed plan to
-// P (never replaced) and logs one proposal per item. It sends nothing.
+// P (never replaced) and logs one proposal per item. It sends nothing. It
+// refuses a log G that is missing or whose entry 1 is not an init for the
+// customer, and it never writes an init entry.
 // plan, approve and respond need -customer R. Each loads the whole trust
 // chain first: the release key, R and R.sig, then the people list and its
 // .sig. The plan, the token and respond bind the customer ID and the SHA-256
@@ -93,6 +107,8 @@ const usageText = `usage:
   fiach people init -customer R -log-key HEX -out L
   fiach people add -people L -key-id ID -person NAME -roles R -public-key HEX
   fiach people sign -people L -customer R -key K
+  fiach log init -actionlog G -logkey J -people L -customer R
+  fiach log verify -actionlog G -people L -customer R [-head N:HASH]
   fiach plan -evidence S -zip-sha256 H -asset-id A -inventory I -people L -customer R -key K -actionlog G -logkey J -out P
   fiach approve -plan P -key K -people L -customer R -inventory I -request R -ticket T [-for D] -out O
   fiach approve -show -plan P -people L -customer R -inventory I -request R
@@ -117,6 +133,8 @@ func run(args []string, stdout, stderr io.Writer, now func() time.Time) int {
 		code, err = runCustomer(rest, stdout, stderr, now)
 	case "people":
 		code, err = runPeople(rest, stdout, stderr, now)
+	case "log":
+		code, err = runLog(rest, stdout, stderr, now)
 	case "plan":
 		code, err = runPlan(rest, stdout, stderr, now)
 	case "approve":

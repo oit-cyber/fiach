@@ -20,6 +20,7 @@ import (
 	"github.com/oit-cyber/fiach/internal/ingest/velociraptor"
 	"github.com/oit-cyber/fiach/internal/plan"
 	"github.com/oit-cyber/fiach/internal/policy"
+	"github.com/oit-cyber/fiach/internal/trust"
 )
 
 // triagePolicy is the policy of a plan: dry-run, no stop, and no automatic
@@ -154,7 +155,8 @@ func runPlan(args []string, stdout, stderr io.Writer, now func() time.Time) (int
 	if err != nil {
 		return exitError, err
 	}
-	if err := publishPlan(f.out, raw, f.actionLog, logKey, signed, at); err != nil {
+	head, err := publishPlan(f.out, raw, f.actionLog, logKey, chain, signed, at)
+	if err != nil {
 		return exitError, err
 	}
 
@@ -171,6 +173,9 @@ func runPlan(args []string, stdout, stderr io.Writer, now func() time.Time) (int
 			}
 		}
 	}
+	if err := printHead(stdout, head); err != nil {
+		return exitError, err
+	}
 	if len(signed.Body.Items) == 0 {
 		return exitClean, nil
 	}
@@ -180,64 +185,83 @@ func runPlan(args []string, stdout, stderr io.Writer, now func() time.Time) (int
 // publishPlan writes the plan to out+".tmp", logs the proposals, and only
 // then links the file to out (a link never replaces). A plan file therefore exists only when the
 // log names it. On a log failure the tmp file is removed and the error says
-// how many proposals reached the log.
-func publishPlan(out string, raw []byte, logPath string, key ed25519.PrivateKey, s plan.Signed, at time.Time) (err error) {
+// how many proposals reached the log. It returns the log head after the last
+// proposal. It never writes an init entry: the log must exist and start with
+// the init entry for the customer.
+func publishPlan(out string, raw []byte, logPath string, key ed25519.PrivateKey, chain trust.Chain, s plan.Signed, at time.Time) (_ actionlog.Head, err error) {
 	// Before any write, so a refused lock leaves no tmp file. The lock stops
 	// respond or another plan from appending between the counts.
 	unlock, err := actionlog.Lock(logPath)
 	if err != nil {
-		return err
+		return actionlog.Head{}, err
 	}
 	defer func() {
 		if uerr := unlock(); uerr != nil {
 			err = errors.Join(err, fmt.Errorf("remove log lock: %w", uerr))
 		}
 	}()
+	// The existence check sits under the lock and before Open, because Open
+	// creates a missing log.
+	before, err := logHead(logPath, key, chain.Customer.CustomerID)
+	if err != nil {
+		return actionlog.Head{}, err
+	}
 	tmp := out + ".tmp"
 	if err := writeNew(tmp, raw); err != nil {
-		return err
+		return actionlog.Head{}, err
 	}
-	before, beforeErr := logSeq(logPath, key)
 	if err := logProposals(logPath, key, s, at); err != nil {
-		after, afterErr := logSeq(logPath, key)
-		count := loggedCount(before, after, errors.Join(beforeErr, afterErr), len(s.Body.Items))
-		return errors.Join(
+		after, afterErr := logHead(logPath, key, chain.Customer.CustomerID)
+		count := loggedCount(before.Seq, after.Seq, afterErr, len(s.Body.Items))
+		return actionlog.Head{}, errors.Join(
 			fmt.Errorf("proposals not fully logged (%s); no plan written: %w", count, err),
-			beforeErr, afterErr, os.Remove(tmp))
+			afterErr, os.Remove(tmp))
+	}
+	head, err := logHead(logPath, key, chain.Customer.CustomerID)
+	if err != nil {
+		return actionlog.Head{}, errors.Join(fmt.Errorf("proposals are logged but the log does not verify afterwards; no plan written: %w", err), os.Remove(tmp))
 	}
 	// Link fails when out exists, so a plan is never replaced. Rename would
 	// replace it without notice.
 	if err := os.Link(tmp, out); err != nil {
-		return errors.Join(fmt.Errorf("proposals are logged but the plan is not published: %q was not written (%w); the request IDs in the log have no plan file; the tmp file is removed", out, err), os.Remove(tmp))
+		return actionlog.Head{}, errors.Join(fmt.Errorf("proposals are logged but the plan is not published: %q was not written (%w); the request IDs in the log have no plan file; the tmp file is removed", out, err), os.Remove(tmp))
 	}
 	if err := os.Remove(tmp); err != nil {
-		return fmt.Errorf("plan is published at %q but removing the tmp file failed: %w", out, err)
+		return actionlog.Head{}, fmt.Errorf("plan is published at %q but removing the tmp file failed: %w", out, err)
 	}
 	d, err := os.Open(filepath.Dir(out)) //nolint:gosec // G304: the directory of the operator's -out.
 	if err != nil {
-		return fmt.Errorf("sync plan directory: %w", err)
+		return actionlog.Head{}, fmt.Errorf("sync plan directory: %w", err)
 	}
-	return errors.Join(d.Sync(), d.Close())
+	return head, errors.Join(d.Sync(), d.Close())
 }
 
-// logSeq is the number of entries that the log holds. Head.Seq is that
-// number: the sequence starts at 1 and has no gaps, and Verify checks both.
-// A log file that does not exist yet holds 0 entries. It only counts: Open is
-// the check.
-func logSeq(path string, key ed25519.PrivateKey) (_ uint64, err error) {
+// logHead verifies the log that plan appends to and returns its head. The
+// log must exist and start with the init entry for the customer: plan never
+// makes a log and never writes an init entry. Head.Seq is the number of
+// entries, because the sequence starts at 1 and has no gaps.
+func logHead(path string, key ed25519.PrivateKey, customerID string) (_ actionlog.Head, err error) {
 	f, err := os.Open(path) //nolint:gosec // G304: the operator's log path.
 	if errors.Is(err, os.ErrNotExist) {
-		return 0, nil
+		return actionlog.Head{}, fmt.Errorf("the action log %q does not exist: run fiach log init first", path)
 	}
 	if err != nil {
-		return 0, fmt.Errorf("count log entries: %w", err)
+		return actionlog.Head{}, fmt.Errorf("open action log: %w", err)
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
-	h, err := actionlog.Verify(f, ed25519.PublicKey(key[ed25519.SeedSize:]), actionlog.VerifyOptions{})
+	h, err := actionlog.Verify(f, ed25519.PublicKey(key[ed25519.SeedSize:]), actionlog.VerifyOptions{Visit: func(e actionlog.Entry) error {
+		if e.Seq != 1 {
+			return nil
+		}
+		return trust.CheckInit(e, customerID)
+	}})
 	if err != nil {
-		return 0, fmt.Errorf("count log entries: %w", err)
+		return actionlog.Head{}, fmt.Errorf("action log does not verify: %w", err)
 	}
-	return h.Seq, nil
+	if h.Seq == 0 {
+		return actionlog.Head{}, fmt.Errorf("action log does not verify: %w: the log has no entry", trust.ErrLogInit)
+	}
+	return h, nil
 }
 
 // loggedCount words how many of total proposals reached the log. It says

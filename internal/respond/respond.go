@@ -21,6 +21,7 @@ import (
 	"github.com/oit-cyber/fiach/internal/asset"
 	"github.com/oit-cyber/fiach/internal/envelope"
 	"github.com/oit-cyber/fiach/internal/plan"
+	"github.com/oit-cyber/fiach/internal/trust"
 )
 
 // Errors that Execute returns. Messages name a rule and never carry input bytes.
@@ -38,6 +39,9 @@ var (
 	// ErrBadPayload means a proposal or intent entry in the log has a payload
 	// with no readable request_id.
 	ErrBadPayload = errors.New("respond: a proposal or intent entry has an undecodable payload")
+	// ErrNoLogInit means entry 1 of the action log is not a valid init entry
+	// for the customer of the plan, or the log does not exist.
+	ErrNoLogInit = errors.New("respond: the action log has no init entry for this customer")
 	// ErrSinkFailed means the sink returned an error. The result entry records it.
 	ErrSinkFailed = errors.New("respond: the sink failed")
 )
@@ -55,6 +59,9 @@ type Action struct {
 type Outcome struct {
 	Sent  bool
 	Lines []string
+	// Head is set by Execute, not by a sink: the log head after the last
+	// entry that Execute wrote.
+	Head actionlog.Head
 }
 
 // Sink delivers one approved action.
@@ -199,7 +206,7 @@ func deliver(ctx context.Context, cfg Config, l *actionlog.Log, tok approval.Tok
 		res = Result{RequestID: item.RequestID, Error: resultSinkFailed}
 		out = Outcome{}
 	}
-	_, appendErr := l.Append(actionlog.KindResult, cfg.Now, res)
+	head, appendErr := l.Append(actionlog.KindResult, cfg.Now, res)
 	switch {
 	case sinkErr != nil && appendErr != nil:
 		return Outcome{}, errors.Join(ErrSinkFailed, fmt.Errorf("respond: write result: %w", appendErr))
@@ -208,6 +215,7 @@ func deliver(ctx context.Context, cfg Config, l *actionlog.Log, tok approval.Tok
 	case appendErr != nil:
 		return out, fmt.Errorf("respond: write result: %w", appendErr)
 	}
+	out.Head = head
 	return out, nil
 }
 
@@ -237,22 +245,31 @@ func tokenRequestID(cfg Config) (string, error) {
 func checkLog(cfg Config, requestID, planHash string) error {
 	f, err := os.Open(cfg.LogPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return ErrNoProposal
+		return ErrNoLogInit
 	}
 	if err != nil {
 		return fmt.Errorf("respond: read action log: %w", err)
 	}
 	defer f.Close() //nolint:errcheck // read-only file
-	return scanLog(f, cfg.People.LogKey(), requestID, planHash)
+	return scanLog(f, cfg.People.LogKey(), cfg.CustomerID, requestID, planHash)
 }
 
 // scanLog counts a proposal only when it names this request, this plan hash
 // and the needs-approval verdict. A proposal for another plan is no proposal
 // for this one. An intent counts as used on request_id alone, so a replay is
 // never easier than before.
-func scanLog(r io.Reader, pub ed25519.PublicKey, requestID, planHash string) error {
-	var proposed, used bool
+func scanLog(r io.Reader, pub ed25519.PublicKey, customerID, requestID, planHash string) error {
+	var proposed, used, initOK bool
 	_, err := actionlog.Verify(r, pub, actionlog.VerifyOptions{Visit: func(e actionlog.Entry) error {
+		// Entry 1 binds the log to a customer. Check it before any scan, so a
+		// log made for another customer never counts a proposal.
+		if e.Seq == 1 {
+			if err := trust.CheckInit(e, customerID); err != nil {
+				return fmt.Errorf("%w: %w", ErrNoLogInit, err)
+			}
+			initOK = true
+			return nil
+		}
 		if e.Kind != actionlog.KindProposal && e.Kind != actionlog.KindIntent {
 			return nil
 		}
@@ -279,6 +296,8 @@ func scanLog(r io.Reader, pub ed25519.PublicKey, requestID, planHash string) err
 	switch {
 	case err != nil:
 		return fmt.Errorf("respond: action log does not verify: %w", err)
+	case !initOK:
+		return ErrNoLogInit
 	case used:
 		return ErrAlreadyUsed
 	case !proposed:
