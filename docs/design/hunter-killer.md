@@ -59,6 +59,8 @@ fixture from a real test server before the parser fixes field names.
 
 ## Response decision
 
+Superseded for the triage kit by `docs/design/response-sink.md`.
+
 `Decide(f Finding, a Asset, p Policy, s WindowState, now time.Time) Decision`
 
 `Decision{Verdict Auto|NeedsApproval|Refuse, Reasons []ReasonCode, Action, EvidenceHash, PolicyHash, DryRun bool}`
@@ -81,6 +83,8 @@ Pure: the caller passes window counts and the time. First match wins:
 A CTIS feed hit alone never satisfies check 7.
 
 ## OT approval token
+
+Superseded for the triage kit by `docs/design/response-sink.md`.
 
 Offline Ed25519 signature (stdlib `crypto/ed25519`), domain prefix
 `fiach/approval/v1/`. Do not reuse geata-pam's `lugh-keychain/v1/` prefix: a

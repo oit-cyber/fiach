@@ -47,13 +47,14 @@ const (
 	ReasonAssetMismatch    Reason = "asset-mismatch"
 	ReasonEvidenceInFuture Reason = "evidence-in-future"
 	ReasonOutOfScope       Reason = "out-of-scope"
-	ReasonTargetNotExact   Reason = "target-not-exact"
 	ReasonOTOrUnknown      Reason = "ot-or-unknown-asset"
+	ReasonTargetNotExact   Reason = "target-not-exact"
 	ReasonCriticalAsset    Reason = "critical-asset"
 	ReasonLowConfidence    Reason = "low-confidence"
 	ReasonSingleSource     Reason = "isolate-needs-two-sources"
 	ReasonStaleEvidence    Reason = "stale-evidence"
 	ReasonWindowLimit      Reason = "window-limit"
+	ReasonAutoNotBuilt     Reason = "auto-not-built"
 	ReasonAllChecksPassed  Reason = "all-checks-passed"
 )
 
@@ -115,20 +116,24 @@ func Decide(f detect.Finding, a asset.Asset, p Policy, s WindowState, now time.T
 //  1. p.Stop                                  -> Refuse,        ReasonStopSwitch
 //     1b. a.HostKey != f.HostKey                 -> Refuse,        ReasonAssetMismatch
 //  2. !a.Known || !a.InScope                  -> Refuse,        ReasonOutOfScope
-//  3. !exactTarget(f)                         -> Refuse,        ReasonTargetNotExact
-//  4. a.Class != asset.ClassIT                -> NeedsApproval, ReasonOTOrUnknown
+//  3. a.Class != asset.ClassIT                -> Refuse,        ReasonOTOrUnknown
+//  4. !exactTarget(f)                         -> Refuse,        ReasonTargetNotExact
 //  5. a.Critical                              -> NeedsApproval, ReasonCriticalAsset
 //  6. f.Confidence below p's minimum          -> NeedsApproval, ReasonLowConfidence
 //  7. isolate with fewer than two sources     -> NeedsApproval, ReasonSingleSource
 //     8a. f.ObservedAt after now                 -> NeedsApproval, ReasonEvidenceInFuture
 //  8. now - f.ObservedAt > p.MaxEvidenceAge   -> NeedsApproval, ReasonStaleEvidence
 //  9. AutoActions < 0 or >= p.WindowLimit     -> NeedsApproval, ReasonWindowLimit
-//  10. otherwise                              -> Auto,          ReasonAllChecksPassed
+//  10. build without the fiach_auto tag       -> NeedsApproval, ReasonAutoNotBuilt
+//  11. otherwise                              -> Auto,          ReasonAllChecksPassed
 //
 // The Refuse checks come first: a stopped system, an asset record for another
-// client, a target outside the customer's authority, or a vague target must
-// never become a request that a tired operator approves. A mismatched asset
-// is a lookup defect, so no person may approve an action on it.
+// client, a target outside the customer's authority, an OT or unknown asset,
+// or a vague target must never become a request that a tired operator
+// approves. A mismatched asset is a lookup defect, so no person may approve an
+// action on it. Fiach gives only a recovery recommendation for OT. The build
+// check runs last so that a release build still reports which other check
+// would have stopped the action.
 func decideVerdict(f detect.Finding, a asset.Asset, p Policy, s WindowState, now time.Time) (Verdict, Reason) {
 	switch {
 	case p.Stop:
@@ -137,10 +142,10 @@ func decideVerdict(f detect.Finding, a asset.Asset, p Policy, s WindowState, now
 		return Refuse, ReasonAssetMismatch
 	case !a.Known || !a.InScope:
 		return Refuse, ReasonOutOfScope
+	case a.Class != asset.ClassIT:
+		return Refuse, ReasonOTOrUnknown
 	case !exactTarget(f):
 		return Refuse, ReasonTargetNotExact
-	case a.Class != asset.ClassIT:
-		return NeedsApproval, ReasonOTOrUnknown
 	case a.Critical:
 		return NeedsApproval, ReasonCriticalAsset
 	case !meetsConfidence(f, p):
@@ -153,6 +158,8 @@ func decideVerdict(f detect.Finding, a asset.Asset, p Policy, s WindowState, now
 		return NeedsApproval, ReasonStaleEvidence
 	case s.AutoActions < 0 || s.AutoActions >= p.WindowLimit:
 		return NeedsApproval, ReasonWindowLimit
+	case !autoBuilt:
+		return NeedsApproval, ReasonAutoNotBuilt
 	}
 	return Auto, ReasonAllChecksPassed
 }
@@ -198,8 +205,8 @@ func (p Policy) Hash() string {
 		kinds = append(kinds, k)
 	}
 	slices.Sort(kinds)
-	b := fmt.Appendf(nil, "fiach/policy/v1\nstop=%t\nlive=%t\nmaxage=%d\nwindow=%d\n",
-		p.Stop, p.Live, int64(p.MaxEvidenceAge), p.WindowLimit)
+	b := fmt.Appendf(nil, "fiach/policy/v1\nstop=%t\nlive=%t\nauto=%t\nmaxage=%d\nwindow=%d\n",
+		p.Stop, p.Live, autoBuilt, int64(p.MaxEvidenceAge), p.WindowLimit)
 	for _, k := range kinds {
 		b = fmt.Appendf(b, "min[%d]=%d\n", k, p.MinConfidence[k])
 	}

@@ -6,10 +6,12 @@ to known-good. Design: `docs/design/hunter-killer.md`. Spikes: `docs/spikes/`.
 
 ## Rules that are not negotiable
 
-- **OT safety.** Containment runs automatically only on assets with a positive
-  IT tag. Every action on an OT asset, an unknown asset, or an IT asset on the
-  critical list needs a signed operator approval through site change control.
-  An asset with no positive IT tag is OT. Dry-run is the default.
+- **OT safety.** Fiach refuses every containment action on an OT or unknown
+  asset and gives a recovery recommendation only. An asset with no positive IT
+  tag is OT. An IT action needs a signed approval from a second person
+  (`docs/design/response-sink.md`). Automatic action exists only in a build
+  with the `fiach_auto` tag, which release builds never set. Dry-run is the
+  default.
 - **Authority.** Act only on assets inside the customer's authority scope. No
   action against any system outside it.
 - **Hostile input.** Every importer treats its input as hostile: size and depth

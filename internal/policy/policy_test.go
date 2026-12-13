@@ -67,7 +67,7 @@ func TestDecide(t *testing.T) {
 		}, want: Refuse, reason: ReasonTargetNotExact},
 		{name: "3 quarantine on a process", f: func(f *detect.Finding) { f.Proposed = detect.ActionQuarantineFile }, want: Refuse, reason: ReasonTargetNotExact},
 		{name: "3 unknown action", f: func(f *detect.Finding) { f.Proposed = 99 }, p: func(p *Policy) { p.MinConfidence[99] = 1 }, want: Refuse, reason: ReasonTargetNotExact},
-		{name: "4 unknown class value", a: func(a *asset.Asset) { a.Class = 7 }, want: NeedsApproval, reason: ReasonOTOrUnknown},
+		{name: "3 unknown class value", a: func(a *asset.Asset) { a.Class = 7 }, want: Refuse, reason: ReasonOTOrUnknown},
 		{name: "6 minimum below 1 never passes", f: func(f *detect.Finding) { f.Confidence = 0 }, p: func(p *Policy) { p.MinConfidence[detect.ActionKillProcess] = 0 }, want: NeedsApproval, reason: ReasonLowConfidence},
 		{name: "6 negative minimum never passes", p: func(p *Policy) { p.MinConfidence[detect.ActionKillProcess] = -5 }, want: NeedsApproval, reason: ReasonLowConfidence},
 		{name: "7 isolate, one source listed twice", f: func(f *detect.Finding) { isolate(f); f.Sources = append(f.Sources, f.Sources[0]) }, want: NeedsApproval, reason: ReasonSingleSource},
@@ -79,14 +79,16 @@ func TestDecide(t *testing.T) {
 			f.Proposed = detect.ActionQuarantineFile
 		}, want: Refuse, reason: ReasonTargetNotExact},
 		{name: "3 no action", f: func(f *detect.Finding) { f.Proposed = detect.ActionNone }, want: Refuse, reason: ReasonTargetNotExact},
-		{name: "4 OT asset", a: func(a *asset.Asset) { a.Class = asset.ClassOT }, want: NeedsApproval, reason: ReasonOTOrUnknown},
+		{name: "3 OT asset", a: func(a *asset.Asset) { a.Class = asset.ClassOT }, want: Refuse, reason: ReasonOTOrUnknown},
+		{name: "3 OT beats vague target", a: func(a *asset.Asset) { a.Class = asset.ClassOT },
+			f: func(f *detect.Finding) { f.Target.PID = 0 }, want: Refuse, reason: ReasonOTOrUnknown},
 		{name: "5 critical IT asset", a: func(a *asset.Asset) { a.Critical = true }, want: NeedsApproval, reason: ReasonCriticalAsset},
 		{name: "6 low confidence", f: func(f *detect.Finding) { f.Confidence = 79 }, want: NeedsApproval, reason: ReasonLowConfidence},
 		{name: "6 no minimum for action", p: func(p *Policy) { delete(p.MinConfidence, detect.ActionKillProcess) }, want: NeedsApproval, reason: ReasonLowConfidence},
 		{name: "7 isolate, one source", f: isolate, want: NeedsApproval, reason: ReasonSingleSource},
 		{name: "8 stale evidence", f: func(f *detect.Finding) { f.ObservedAt = now.Add(-31 * time.Minute) }, want: NeedsApproval, reason: ReasonStaleEvidence},
 		{name: "9 window full", s: WindowState{AutoActions: 6}, want: NeedsApproval, reason: ReasonWindowLimit},
-		{name: "10 all checks pass", want: Auto, reason: ReasonAllChecksPassed},
+		{name: "10 all checks pass", want: autoWant(), reason: autoReason()},
 
 		// Order: when two checks match, the earlier one decides.
 		{name: "order: stop beats OT", p: func(p *Policy) { p.Stop = true }, a: func(a *asset.Asset) { a.Class = asset.ClassOT }, want: Refuse, reason: ReasonStopSwitch},
@@ -95,8 +97,7 @@ func TestDecide(t *testing.T) {
 		{name: "order: stop beats out of scope", p: func(p *Policy) { p.Stop = true }, a: func(a *asset.Asset) { a.InScope = false }, want: Refuse, reason: ReasonStopSwitch},
 		{name: "order: scope beats vague target", a: func(a *asset.Asset) { a.InScope = false }, f: func(f *detect.Finding) { f.Target.PID = 0 }, want: Refuse, reason: ReasonOutOfScope},
 		{name: "order: scope beats OT", a: func(a *asset.Asset) { a.Class = asset.ClassOT; a.InScope = false }, want: Refuse, reason: ReasonOutOfScope},
-		{name: "order: vague target beats OT", f: func(f *detect.Finding) { f.Target.PID = 0 }, a: func(a *asset.Asset) { a.Class = asset.ClassOT }, want: Refuse, reason: ReasonTargetNotExact},
-		{name: "order: OT beats critical", a: func(a *asset.Asset) { a.Class = asset.ClassOT; a.Critical = true }, want: NeedsApproval, reason: ReasonOTOrUnknown},
+		{name: "order: OT beats critical", a: func(a *asset.Asset) { a.Class = asset.ClassOT; a.Critical = true }, want: Refuse, reason: ReasonOTOrUnknown},
 		{name: "order: critical beats low confidence", a: func(a *asset.Asset) { a.Critical = true }, f: func(f *detect.Finding) { f.Confidence = 1 }, want: NeedsApproval, reason: ReasonCriticalAsset},
 		{name: "order: low confidence beats one source", f: func(f *detect.Finding) { isolate(f); f.Confidence = 94 }, want: NeedsApproval, reason: ReasonLowConfidence},
 		{name: "order: one source beats stale", f: func(f *detect.Finding) { isolate(f); f.ObservedAt = now.Add(-time.Hour) }, want: NeedsApproval, reason: ReasonSingleSource},
@@ -105,20 +106,20 @@ func TestDecide(t *testing.T) {
 		{name: "order: stale beats window", f: func(f *detect.Finding) { f.ObservedAt = now.Add(-time.Hour) }, s: WindowState{AutoActions: 99}, want: NeedsApproval, reason: ReasonStaleEvidence},
 
 		// Boundaries.
-		{name: "boundary: confidence at minimum passes", f: func(f *detect.Finding) { f.Confidence = 80 }, want: Auto, reason: ReasonAllChecksPassed},
-		{name: "boundary: evidence observed now passes", f: func(f *detect.Finding) { f.ObservedAt = now }, want: Auto, reason: ReasonAllChecksPassed},
+		{name: "boundary: confidence at minimum passes", f: func(f *detect.Finding) { f.Confidence = 80 }, want: autoWant(), reason: autoReason()},
+		{name: "boundary: evidence observed now passes", f: func(f *detect.Finding) { f.ObservedAt = now }, want: autoWant(), reason: autoReason()},
 		{name: "boundary: isolate of a file target passes", f: func(f *detect.Finding) {
 			isolate(f)
 			f.Target = detect.Target{Kind: detect.TargetFile, FilePath: "/x", FileSHA256: strings.Repeat("c", 64)}
 			f.Sources = append(f.Sources, "zeek.conn")
-		}, want: Auto, reason: ReasonAllChecksPassed},
-		{name: "boundary: evidence exactly max age passes", f: func(f *detect.Finding) { f.ObservedAt = now.Add(-30 * time.Minute) }, want: Auto, reason: ReasonAllChecksPassed},
-		{name: "boundary: one below window limit passes", s: WindowState{AutoActions: 4}, want: Auto, reason: ReasonAllChecksPassed},
+		}, want: autoWant(), reason: autoReason()},
+		{name: "boundary: evidence exactly max age passes", f: func(f *detect.Finding) { f.ObservedAt = now.Add(-30 * time.Minute) }, want: autoWant(), reason: autoReason()},
+		{name: "boundary: one below window limit passes", s: WindowState{AutoActions: 4}, want: autoWant(), reason: autoReason()},
 		{name: "boundary: window count at limit stops", s: WindowState{AutoActions: 5}, want: NeedsApproval, reason: ReasonWindowLimit},
 		{name: "boundary: isolate with two sources passes", f: func(f *detect.Finding) {
 			isolate(f)
 			f.Sources = append(f.Sources, "zeek.conn")
-		}, want: Auto, reason: ReasonAllChecksPassed},
+		}, want: autoWant(), reason: autoReason()},
 	}
 
 	for _, r := range rows {
