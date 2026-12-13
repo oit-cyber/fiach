@@ -240,25 +240,60 @@ func TestRead_Refuses(t *testing.T) {
 		name string
 		raw  func(Body) []byte
 		want error
+		rule string // text that the error must carry
 	}{
 		{"approver-only signer", func(b Body) []byte {
 			b.OperatorKeyID = envelope.KeyID(pubOf(kApprover))
 			return sealBody(t, kApprover, b)
-		}, ErrNotOperator},
-		{"operator_key_id is not the signer", func(b Body) []byte { b.OperatorKeyID = hex64("9"); return sealBody(t, kOp, b) }, envelope.ErrMalformed},
-		{"wrong format", func(b Body) []byte { b.Format = "fiach.plan.v2"; return sealBody(t, kOp, b) }, envelope.ErrMalformed},
-		{"people hash differs", func(b Body) []byte { b.PeopleSHA256 = hex64("9"); return sealBody(t, kOp, b) }, envelope.ErrMalformed},
-		{"unknown verdict", func(b Body) []byte { b.Items[0].Verdict = "maybe"; return sealBody(t, kOp, b) }, envelope.ErrMalformed},
-		{"bad target kind", func(b Body) []byte { b.Items[0].Target.Kind = "host"; return sealBody(t, kOp, b) }, envelope.ErrMalformed},
-		{"unknown action", func(b Body) []byte { b.Items[0].Action = "reboot"; return sealBody(t, kOp, b) }, envelope.ErrMalformed},
-		{"OT item that needs approval", func(b Body) []byte { b.Items[0].AssetClass = "ot"; return sealBody(t, kOp, b) }, envelope.ErrMalformed},
+		}, ErrNotOperator, "operator role"},
+		{"operator_key_id is not the signer", func(b Body) []byte { b.OperatorKeyID = hex64("9"); return sealBody(t, kOp, b) }, envelope.ErrMalformed, "operator_key_id is not the signing key"},
+		{"wrong format", func(b Body) []byte { b.Format = "fiach.plan.v2"; return sealBody(t, kOp, b) }, envelope.ErrMalformed, "format is wrong"},
+		{"unknown verdict", func(b Body) []byte { b.Items[0].Verdict = "maybe"; return sealBody(t, kOp, b) }, envelope.ErrMalformed, "verdict is unknown"},
+		{"bad target kind", func(b Body) []byte { b.Items[0].Target.Kind = "host"; return sealBody(t, kOp, b) }, envelope.ErrMalformed, "target kind is not process or file"},
+		{"unknown action", func(b Body) []byte { b.Items[0].Action = "reboot"; return sealBody(t, kOp, b) }, envelope.ErrMalformed, "action is unknown"},
+		{"OT item that needs approval", func(b Body) []byte { b.Items[0].AssetClass = "ot"; return sealBody(t, kOp, b) }, envelope.ErrMalformed, "an ot item must be refused"},
 		{"request id not 32 hex", func(b Body) []byte {
 			b.Items[0].RequestID = strings.ToUpper(b.Items[0].RequestID)
 			return sealBody(t, kOp, b)
-		}, envelope.ErrMalformed},
-		{"request id too short", func(b Body) []byte { b.Items[0].RequestID = "abcd"; return sealBody(t, kOp, b) }, envelope.ErrMalformed},
-		{"duplicate request id", func(b Body) []byte { b.Items[1].RequestID = b.Items[0].RequestID; return sealBody(t, kOp, b) }, envelope.ErrMalformed},
-		{"items not sorted", func(b Body) []byte { b.Items[0], b.Items[1] = b.Items[1], b.Items[0]; return sealBody(t, kOp, b) }, envelope.ErrMalformed},
+		}, envelope.ErrMalformed, "request_id is not 32 lowercase hex"},
+		{"request id too short", func(b Body) []byte { b.Items[0].RequestID = "abcd"; return sealBody(t, kOp, b) }, envelope.ErrMalformed, "request_id is not 32 lowercase hex"},
+		{"duplicate request id", func(b Body) []byte { b.Items[1].RequestID = b.Items[0].RequestID; return sealBody(t, kOp, b) }, envelope.ErrMalformed, "request_id repeats"},
+		{"items not sorted", func(b Body) []byte { b.Items[0], b.Items[1] = b.Items[1], b.Items[0]; return sealBody(t, kOp, b) }, envelope.ErrMalformed, "strict order"},
+		{"kill with file target", func(b Body) []byte {
+			b.Items[0].Target = approval.Target{Kind: "file", FilePath: "/x", FileSHA256: hex64("a")}
+			return sealBody(t, kOp, b)
+		}, envelope.ErrMalformed, "kill-process needs"},
+		{"kill with pid 0", func(b Body) []byte { b.Items[0].Target.PID = 0; return sealBody(t, kOp, b) }, envelope.ErrMalformed, "kill-process needs"},
+		{"kill with no process start", func(b Body) []byte {
+			b.Items[0].Target.ProcessStart = time.Time{}
+			return sealBody(t, kOp, b)
+		}, envelope.ErrMalformed, "kill-process needs"},
+		{"quarantine with process target", func(b Body) []byte {
+			b.Items[0].Action = "quarantine-file"
+			return sealBody(t, kOp, b)
+		}, envelope.ErrMalformed, "quarantine-file needs"},
+		{"quarantine with empty path", func(b Body) []byte {
+			b.Items[0].Action = "quarantine-file"
+			b.Items[0].Target = approval.Target{Kind: "file", FileSHA256: hex64("a")}
+			return sealBody(t, kOp, b)
+		}, envelope.ErrMalformed, "quarantine-file needs"},
+		{"quarantine with bad sha256", func(b Body) []byte {
+			b.Items[0].Action = "quarantine-file"
+			b.Items[0].Target = approval.Target{Kind: "file", FilePath: "/x", FileSHA256: strings.ToUpper(hex64("a"))}
+			return sealBody(t, kOp, b)
+		}, envelope.ErrMalformed, "quarantine-file needs"},
+		{"isolate with no exact target", func(b Body) []byte {
+			b.Items[0].Action = "isolate-host"
+			b.Items[0].Target = approval.Target{Kind: "file", FilePath: "/x"}
+			return sealBody(t, kOp, b)
+		}, envelope.ErrMalformed, "isolate-host needs"},
+		{"second item has another asset_id", func(b Body) []byte { b.Items[1].AssetID = "OTHER"; return sealBody(t, kOp, b) }, envelope.ErrMalformed, "differs from item 0"},
+		{"second item has another host_key", func(b Body) []byte { b.Items[1].HostKey = "client:C.1"; return sealBody(t, kOp, b) }, envelope.ErrMalformed, "differs from item 0"},
+		{"second item has another asset_class", func(b Body) []byte {
+			b.Items[1].AssetClass = "ot"
+			b.Items[1].Verdict = "refuse"
+			return sealBody(t, kOp, b)
+		}, envelope.ErrMalformed, "differs from item 0"},
 		{"over MaxItems", func(b Body) []byte {
 			b.Items = nil
 			for i := 0; i <= MaxItems; i++ {
@@ -268,7 +303,7 @@ func TestRead_Refuses(t *testing.T) {
 				b.Items = append(b.Items, it)
 			}
 			return sealBody(t, kOp, b)
-		}, envelope.ErrMalformed},
+		}, envelope.ErrMalformed, "too many items"},
 		{"body with extra spaces", func(b Body) []byte {
 			compact, err := json.Marshal(b, json.Deterministic(true))
 			if err != nil {
@@ -276,7 +311,7 @@ func TestRead_Refuses(t *testing.T) {
 			}
 			spaced := bytes.Replace(compact, []byte(`"format":`), []byte(`"format": `), 1)
 			return resign(kOp, spaced)
-		}, envelope.ErrMalformed},
+		}, envelope.ErrMalformed, "not in canonical form"},
 		{"unknown body member", func(b Body) []byte {
 			compact, err := json.Marshal(b, json.Deterministic(true))
 			if err != nil {
@@ -284,13 +319,16 @@ func TestRead_Refuses(t *testing.T) {
 			}
 			extra := append(bytes.TrimSuffix(compact, []byte("}")), []byte(`,"extra":1}`)...)
 			return resign(kOp, extra)
-		}, envelope.ErrMalformed},
+		}, envelope.ErrMalformed, "does not decode"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			_, err := Read(c.raw(goodBody(t)), people)
 			if !errors.Is(err, c.want) {
 				t.Fatalf("err = %v, want %v", err, c.want)
+			}
+			if !strings.Contains(err.Error(), c.rule) {
+				t.Fatalf("err = %q, want rule text %q", err, c.rule)
 			}
 		})
 	}
@@ -299,6 +337,24 @@ func TestRead_Refuses(t *testing.T) {
 	// for its own defect only.
 	if _, err := Read(sealBody(t, kOp, goodBody(t)), people); err != nil {
 		t.Fatalf("control: %v", err)
+	}
+	// Positive controls for the target rules: each exact form reads.
+	for name, mut := range map[string]func(*Item){
+		"quarantine": func(it *Item) {
+			it.Action = "quarantine-file"
+			it.Target = approval.Target{Kind: "file", FilePath: "/x", FileSHA256: hex64("a")}
+		},
+		"isolate by file": func(it *Item) {
+			it.Action = "isolate-host"
+			it.Target = approval.Target{Kind: "file", FilePath: "/x", FileSHA256: hex64("a")}
+		},
+		"isolate by process": func(it *Item) { it.Action = "isolate-host" },
+	} {
+		b := goodBody(t)
+		mut(&b.Items[0])
+		if _, err := Read(sealBody(t, kOp, b), people); err != nil {
+			t.Errorf("%s control: %v", name, err)
+		}
 	}
 	// A body at MaxItems reads (the over-limit case differs by one item).
 	b := goodBody(t)
@@ -365,7 +421,9 @@ func TestRequest_CarriesPlanFields(t *testing.T) {
 
 func TestCheckAsset(t *testing.T) {
 	inv := testInventory(t)
-	ok := func(id string) error { return CheckAsset(Item{AssetID: id}, inv) }
+	ok := func(id string) error {
+		return CheckAsset(Item{AssetID: id, AssetClass: "it", Verdict: "needs-approval"}, inv)
+	}
 	if err := ok("WS-OFF-17"); err != nil {
 		t.Fatalf("IT in scope: %v", err)
 	}
@@ -374,7 +432,7 @@ func TestCheckAsset(t *testing.T) {
 			t.Errorf("%s asset passed", name)
 		}
 	}
-	if err := CheckAsset(Item{AssetID: "WS-OFF-17"}, nil); err == nil {
+	if err := CheckAsset(Item{AssetID: "WS-OFF-17", AssetClass: "it", Verdict: "needs-approval"}, nil); err == nil {
 		t.Error("nil inventory passed")
 	}
 }
@@ -470,4 +528,64 @@ func FuzzRead(f *testing.F) {
 			seen[it.RequestID] = true
 		}
 	})
+}
+
+func TestRead_AcceptsPeopleHashOfAnotherList(t *testing.T) {
+	// The people list may change after a plan is written, so Read checks the
+	// form of people_sha256 only. The token binds the hash.
+	b := goodBody(t)
+	b.PeopleSHA256 = hex64("9")
+	if _, err := Read(sealBody(t, kOp, b), testPeople(t)); err != nil {
+		t.Fatal(err)
+	}
+	b.PeopleSHA256 = "xyz"
+	_, err := Read(sealBody(t, kOp, b), testPeople(t))
+	if err == nil || !strings.Contains(err.Error(), "hash field") {
+		t.Fatalf("bad form: err = %v", err)
+	}
+}
+
+func TestBuild_RefusesDuplicateFindingID(t *testing.T) {
+	hk := asset.CollectionHostKey(hex64("1"))
+	in := testInput(t, itHost(t), finding(hex64("a"), hk), finding(hex64("a"), hk))
+	raw, _, err := Build(in, kOp)
+	if err == nil || raw != nil || !strings.Contains(err.Error(), "finding ID") {
+		t.Fatalf("err = %v, raw = %d bytes", err, len(raw))
+	}
+}
+
+func TestCheckAsset_RefusesItemThatPlanRefused(t *testing.T) {
+	inv := testInventory(t)
+	hk := asset.CollectionHostKey(hex64("1"))
+
+	// An unverified host that claims a real IT asset ID.
+	host := inv.VerifyCollection(hk, "WS-OFF-17", asset.Observed{Hostname: "other"})
+	if !host.Unverified {
+		t.Fatal("setup: host should be unverified")
+	}
+	_, s, err := Build(testInput(t, host, finding(hex64("a"), hk)), kOp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	it := s.Body.Items[0]
+	if it.AssetID != "WS-OFF-17" || it.AssetClass != "ot" || it.Verdict != "refuse" {
+		t.Fatalf("setup: item = %+v", it)
+	}
+	if err := CheckAsset(it, inv); err == nil {
+		t.Error("an item that the plan refused passed CheckAsset")
+	}
+
+	// Positive control: the same item from a verified host passes.
+	seen := asset.Observed{Hostname: "ws-off-17", Fqdn: "ws-off-17.corp.example", HostID: "9e8d7c6b-5a49-4382-8170-6f5e4d3c2b1a"}
+	verified := inv.VerifyCollection(hk, "WS-OFF-17", seen)
+	if !verified.Verified {
+		t.Fatal("setup: host should be verified")
+	}
+	_, s, err = Build(testInput(t, verified, finding(hex64("a"), hk)), kOp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckAsset(s.Body.Items[0], inv); err != nil {
+		t.Errorf("verified IT item: %v", err)
+	}
 }

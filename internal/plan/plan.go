@@ -136,6 +136,13 @@ func Build(in Input, operatorKey ed25519.PrivateKey) ([]byte, Signed, error) {
 	if len(in.Findings) > MaxItems {
 		return nil, Signed{}, fmt.Errorf("plan: more than %d findings", MaxItems)
 	}
+	ids := make(map[string]bool, len(in.Findings))
+	for _, f := range in.Findings {
+		if ids[f.ID] {
+			return nil, Signed{}, errors.New("plan: two findings have the same finding ID")
+		}
+		ids[f.ID] = true
+	}
 	rnd := in.Rand
 	if rnd == nil {
 		rnd = rand.Reader
@@ -244,7 +251,7 @@ func Read(raw []byte, people *approval.People) (Signed, error) {
 	if err != nil || string(again) != string(bodyBytes) {
 		return Signed{}, bad("plan body is not in canonical form")
 	}
-	if rule := checkBody(b, keyID, people); rule != "" {
+	if rule := checkBody(b, keyID); rule != "" {
 		return Signed{}, bad(rule)
 	}
 	return Signed{Body: b, Hash: envelope.Hash(Domain, bodyBytes), Operator: signer}, nil
@@ -253,7 +260,7 @@ func Read(raw []byte, people *approval.People) (Signed, error) {
 func bad(rule string) error { return fmt.Errorf("%w: %s", envelope.ErrMalformed, rule) }
 
 // checkBody returns the first rule that b breaks, or "".
-func checkBody(b Body, keyID string, people *approval.People) string {
+func checkBody(b Body, keyID string) string {
 	switch {
 	case b.Format != Format:
 		return "format is wrong"
@@ -268,8 +275,6 @@ func checkBody(b Body, keyID string, people *approval.People) string {
 	case !isHex(b.ZipSHA256, 64), !isHex(b.CollectorSHA256, 64), !isHex(b.InventorySHA256, 64),
 		!isHex(b.PeopleSHA256, 64), !isHex(b.PolicyHash, 64):
 		return "a hash field is not 64 lowercase hex"
-	case b.PeopleSHA256 != people.SHA256():
-		return "people_sha256 is not the people list in use"
 	case len(b.Items) > MaxItems:
 		return "too many items"
 	}
@@ -277,6 +282,10 @@ func checkBody(b Body, keyID string, people *approval.People) string {
 	for i, it := range b.Items {
 		if rule := checkItem(it); rule != "" {
 			return fmt.Sprintf("item %d: %s", i, rule)
+		}
+		first := b.Items[0]
+		if it.AssetID != first.AssetID || it.HostKey != first.HostKey || it.AssetClass != first.AssetClass {
+			return fmt.Sprintf("item %d: asset_id, host_key or asset_class differs from item 0 (one host per plan)", i)
 		}
 		if i > 0 && b.Items[i-1].FindingID >= it.FindingID {
 			return fmt.Sprintf("item %d: finding_id is not in strict order", i)
@@ -302,8 +311,9 @@ func checkItem(it Item) string {
 	case !validVerdict(it.Verdict):
 		return "verdict is unknown"
 	case it.AssetClass == "ot" && it.Verdict != policy.Refuse.String():
-		// OT safety: policy refuses every OT asset, so a plan that says
-		// otherwise was not made by Build.
+		// Defence in depth. CheckAsset and the token are the real gates.
+		// Policy refuses every OT asset today. If a later policy change
+		// makes this rule fail, the alarm is intended: review the change.
 		return "an ot item must be refused"
 	case !printableLower(it.Reason, maxReasonBytes):
 		return "reason is not 1 to 64 lowercase letters and hyphens"
@@ -311,12 +321,28 @@ func checkItem(it Item) string {
 		return "action is unknown"
 	case it.Target.Kind != "process" && it.Target.Kind != "file":
 		return "target kind is not process or file"
+	case !targetFits(it.Action, it.Target):
+		return it.Action + " needs an exact target"
 	case !isHex(it.EvidenceHash, 64):
 		return "evidence_hash is not 64 lowercase hex"
 	case it.ObservedAt.IsZero():
 		return "observed_at is missing"
 	}
 	return ""
+}
+
+// targetFits reports whether t is an exact target for action. The action and
+// the target kind are already known values.
+func targetFits(action string, t approval.Target) bool {
+	process := t.Kind == "process" && t.PID > 0 && !t.ProcessStart.IsZero()
+	file := t.Kind == "file" && t.FilePath != "" && isHex(t.FileSHA256, 64)
+	switch action {
+	case "kill-process":
+		return process
+	case "quarantine-file":
+		return file
+	}
+	return process || file // isolate-host
 }
 
 func validVerdict(v string) bool {
@@ -377,9 +403,18 @@ func (s Signed) Request(requestID string) (Item, approval.Request, error) {
 	return Item{}, approval.Request{}, errors.New("plan: no item has this request ID")
 }
 
-// CheckAsset refuses unless the inventory knows the item's asset, holds it in
+// CheckAsset refuses an item that the plan refused or classed other than IT.
+// It also refuses unless the inventory knows the item's asset, holds it in
 // scope, and classes it as IT. The responder calls it before it acts.
 func CheckAsset(it Item, inv *asset.Inventory) error {
+	// The plan's own decision comes first. An unverified host that claims a
+	// real inventory ID has that ID here, and ByID would find an IT asset.
+	switch {
+	case it.AssetClass != "it":
+		return errors.New("plan: item is not class it")
+	case it.Verdict != policy.NeedsApproval.String():
+		return errors.New("plan: item verdict is not needs-approval")
+	}
 	a := inv.ByID(it.AssetID)
 	switch {
 	case !a.Known:
