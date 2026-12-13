@@ -332,6 +332,57 @@ func (s *Store) dropStalePartsOf(e *storage.Edge, reloaded map[string]bool, keep
 	return nil
 }
 
+// inventoryProp is the Host property that says whether the asset is in the
+// inventory of the last load. A Host from an earlier build has no such
+// property and counts as in the inventory until the next load.
+const inventoryProp = "inventory"
+
+// dropStaleInventory makes the store hold the inventory of this load and no
+// earlier one. Each Host with an asset ID loses the plain edges that came
+// from an inventory row (IN_ZONE, and INSTALLED with no parts) and that this
+// load does not write: a changed zone or firmware must not stay beside the
+// new one. A Host whose asset is not in this inventory is marked out of it,
+// so no query starts from it. The register and the inventory are not per
+// collection, so this is the whole set, as for the conduits.
+func (s *Store) dropStaleInventory(p *plan, ids map[nodeID]uint64, nw *nodeWriter) error {
+	planned := map[storedEdge]bool{}
+	for id, es := range p.edges {
+		if es.parts == nil {
+			planned[storedEdge{id.typ, ids[id.from], ids[id.to]}] = true
+		}
+	}
+	hosts, err := nw.index(LabelHost)
+	if err != nil {
+		return err
+	}
+	for _, key := range slices.Sorted(maps.Keys(hosts)) {
+		n := hosts[key]
+		if _, listed := n.Properties["asset_id"]; !listed {
+			continue
+		}
+		if _, current := p.nodes[nodeID{LabelHost, key}]; !current {
+			if _, err := nw.put(LabelHost, key, map[string]storage.Value{inventoryProp: storage.BoolValue(false)}); err != nil {
+				return err
+			}
+		}
+		out, err := s.gs.GetOutgoingEdgesForTenant(n.ID, s.tenant)
+		if err != nil {
+			return errors.New("graph: read edges")
+		}
+		for _, e := range out {
+			_, hasParts := e.Properties[partsProp]
+			fromRow := e.Type == EdgeInZone || (e.Type == EdgeInstalled && !hasParts)
+			if !fromRow || planned[storedEdge{e.Type, e.FromNodeID, e.ToNodeID}] {
+				continue
+			}
+			if err := s.gs.DeleteEdgeForTenant(e.ID, s.tenant); err != nil {
+				return fmt.Errorf("graph: delete a stale %s edge", e.Type)
+			}
+		}
+	}
+	return nil
+}
+
 // write follows the import mode of hunter-killer.md: collections open, the
 // data, then each collection complete with its coverage.
 func (s *Store) write(p *plan) error {
@@ -372,6 +423,9 @@ func (s *Store) write(p *plan) error {
 		return err
 	}
 	if err := s.dropStaleParts(p, ids); err != nil {
+		return err
+	}
+	if err := s.dropStaleInventory(p, ids, nw); err != nil {
 		return err
 	}
 

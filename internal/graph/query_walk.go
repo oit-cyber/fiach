@@ -38,6 +38,9 @@ type hostInfo struct {
 	// asset (see View.contradiction). mismatches names the failed checks.
 	contradicted bool
 	mismatches   []string
+	// former is true for a Host whose asset left the inventory. No query
+	// starts from it.
+	former bool
 }
 
 // zoneSet is the sorted zones of the host for a query. A host in no zone is
@@ -125,6 +128,15 @@ func (w *walker) hostFromNode(n *storage.Node) (*hostInfo, error) {
 	h := &hostInfo{id: n.ID, key: key, zone: propString(n.Properties, "zone"), critical: propBool(n.Properties, "critical")}
 	h.assetID = propString(n.Properties, "asset_id")
 	_, h.listed = n.Properties["asset_id"]
+	if v, ok := n.Properties[inventoryProp]; ok {
+		in, err := v.AsBool()
+		if err != nil {
+			return nil, errors.New("graph: a Host node has a bad inventory property")
+		}
+		// An asset that left the inventory is no inventory Host any more.
+		h.former = !in
+		h.listed = h.listed && in
+	}
 	if h.assetID == "" {
 		h.assetID = propString(n.Properties, "claimed_id")
 		h.claimed = h.assetID != ""
@@ -203,7 +215,9 @@ func (w *walker) hostIndex() (map[string]*hostInfo, error) {
 
 // candidates returns the hosts that a query starts from, in key order: the
 // inventory Hosts, and the Hosts that complete Collections name. A peer Host
-// is not a candidate: a walk reaches it only through a visible edge.
+// is not a candidate: a walk reaches it only through a visible edge. A Host
+// whose asset left the inventory is no candidate, even when a complete
+// Collection names it: that Collection verified it against a row that is gone.
 func (w *walker) candidates() ([]*hostInfo, error) {
 	index, err := w.hostIndex()
 	if err != nil {
@@ -220,6 +234,9 @@ func (w *walker) candidates() ([]*hostInfo, error) {
 		h, ok := index[key]
 		if !ok {
 			return nil, errors.New("graph: a complete Collection names a Host that the store does not hold")
+		}
+		if h.former {
+			continue
 		}
 		set[key] = h
 	}

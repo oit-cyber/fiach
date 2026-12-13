@@ -1,7 +1,13 @@
 package graph
 
 import (
+	"slices"
+	"strings"
 	"testing"
+
+	"github.com/dd0wney/graphdb/pkg/storage"
+
+	"github.com/oit-cyber/fiach/internal/cve"
 )
 
 // flowsFrom returns the undeclared flows whose source is the host key.
@@ -102,5 +108,91 @@ func TestRerun_KeepsTheShareOfAnotherCollection(t *testing.T) {
 	}
 	if _, ok := findPath(res.Paths, hk("WS-ENG-1"), peer); !ok {
 		t.Error("the share of the zip that did not rerun went away")
+	}
+}
+
+// loadWith loads the refs of the site with a bundle.
+func (s *site) loadWith(b *cve.Bundle) {
+	s.t.Helper()
+	in := s.input(s.refs...)
+	in.Bundle = b
+	if _, err := s.s.Load(in); err != nil {
+		s.t.Fatalf("Load: %v", err)
+	}
+}
+
+func (s *site) vulns() Result {
+	s.t.Helper()
+	res, err := s.s.VulnerableSteppingStones(DefaultLimits)
+	if err != nil {
+		s.t.Fatalf("VulnerableSteppingStones: %v", err)
+	}
+	return res
+}
+
+// The inventory firmware of PLC-1 moves from 2.1.0 to 2.2.0. The INSTALLED
+// edge to the old firmware goes, so the CVE of 2.1.0 is no longer reported,
+// and a later bundle checks the host: it is not unchecked for ever.
+func TestRerun_FirmwareChangeReplacesTheEdge(t *testing.T) {
+	s := newSite(t, invWS, invP1)
+	s.collect("WS-ENG-1", wsEng1, wsToPLC())
+	b1, _, _ := bundleFile(t, recPLC)
+	s.loadWith(b1)
+	// Positive control: 2.1.0 is affected.
+	if res := s.vulns(); len(res.Vulns) != 1 || res.Vulns[0].Status != "affected" {
+		t.Fatalf("control: load 1 vulns = %+v, want one affected", res.Vulns)
+	}
+
+	s.setInventory(invWS, strings.Replace(invP1, "2.1.0", "2.2.0", 1))
+	s.loadWith(b1)
+	res := s.vulns()
+	if len(res.Vulns) != 0 {
+		t.Errorf("load 2: vulns = %+v, want none for firmware 2.2.0", res.Vulns)
+	}
+	if slices.Contains(res.Unchecked, hk("PLC-1")) {
+		t.Errorf("load 2: PLC-1 is unchecked")
+	}
+
+	b2, _, _ := bundleAt(t, commitTwo, recPLC)
+	s.loadWith(b2)
+	if res := s.vulns(); slices.Contains(res.Unchecked, hk("PLC-1")) {
+		t.Errorf("load 3: PLC-1 is unchecked after a new bundle")
+	}
+}
+
+// An asset that left the inventory is no longer an inventory Host and no
+// longer a source of query 1.
+func TestRerun_AssetRemovedFromInventoryIsNoSource(t *testing.T) {
+	s := newSite(t, invWS, invP1)
+	s.collect("WS-ENG-1", wsEng1, wsToPLC())
+	s.load()
+	// Positive control: WS-ENG-1 is a source while it is in the inventory.
+	if _, ok := findPath(s.reach(DefaultLimits).Paths, hk("WS-ENG-1"), hk("PLC-1")); !ok {
+		t.Fatal("control: load 1 has no path from WS-ENG-1")
+	}
+	s.setInventory(invP1)
+	s.loadEnv.load()
+	res := s.reach(DefaultLimits)
+	if len(res.Paths) != 0 {
+		t.Errorf("paths = %+v, want none: WS-ENG-1 left the inventory", res.Paths)
+	}
+	ws := s.node(LabelHost, "WS-ENG-1")
+	out, err := s.s.gs.GetOutgoingEdgesForTenant(ws.ID, s.s.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range out {
+		if e.Type == EdgeInZone {
+			t.Error("the removed asset keeps its IN_ZONE edge")
+		}
+	}
+	// Control: an asset that stays in the inventory keeps its IN_ZONE edge.
+	plc := s.node(LabelHost, "PLC-1")
+	in, err := s.s.gs.GetOutgoingEdgesForTenant(plc.ID, s.s.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(in, func(e *storage.Edge) bool { return e.Type == EdgeInZone }) {
+		t.Error("control: PLC-1 lost its IN_ZONE edge")
 	}
 }

@@ -130,6 +130,9 @@ func (l *loader) assetHost(a asset.Asset) nodeID {
 		"ips":      mustList(addrTexts(a.IPs)),
 		"critical": storage.BoolValue(a.Critical),
 		"in_scope": storage.BoolValue(a.InScope),
+		// A load sets this to false on a Host whose asset left the inventory
+		// (see dropStaleInventory), so that no query starts from it.
+		inventoryProp: storage.BoolValue(true),
 	})
 	for _, z := range zs {
 		l.p.plainEdge(EdgeInZone, id, l.zoneNode(z.ID, classText(z.Class)), nil)
