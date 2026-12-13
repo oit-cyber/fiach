@@ -83,6 +83,8 @@ type HostCoverage struct {
 	// summary leaves them empty.
 	Contradicted bool
 	Mismatches   []string
+	// Former: see HostRef. A query fills it.
+	Former bool
 }
 
 // LoadSummary reports one load. Hosts is the Host nodes that the load wrote,

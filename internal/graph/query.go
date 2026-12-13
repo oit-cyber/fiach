@@ -165,6 +165,9 @@ type HostRef struct {
 	// A contradicted host is OT.
 	Contradicted bool
 	Mismatches   []string
+	// Former is true for a host whose asset left the inventory. Its data stays
+	// in the store, and it reads as OT, not as verified.
+	Former bool
 }
 
 // begin checks the limits and opens the one View that a query uses.
@@ -264,7 +267,7 @@ func (w *walker) hostRefs(res Result) (map[string]HostRef, error) {
 		out[key] = HostRef{
 			AssetID: h.assetID, Addrs: slices.Clone(h.addrs), Class: class,
 			Zones: slices.Clone(h.zoneSet()), Verified: !h.claimed,
-			Contradicted: h.contradicted, Mismatches: slices.Clone(h.mismatches),
+			Contradicted: h.contradicted, Mismatches: slices.Clone(h.mismatches), Former: h.former,
 		}
 	}
 	return out, nil

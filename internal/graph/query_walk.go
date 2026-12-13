@@ -39,7 +39,7 @@ type hostInfo struct {
 	contradicted bool
 	mismatches   []string
 	// former is true for a Host whose asset left the inventory. No query
-	// starts from it.
+	// starts from it, and it is OT.
 	former bool
 }
 
@@ -150,9 +150,11 @@ func (w *walker) hostFromNode(n *storage.Node) (*hostInfo, error) {
 		}
 		h.addrs = addrs
 	}
-	// The class rule: no positive IT tag is OT, and a contradicted host is OT.
+	// The class rule: no positive IT tag is OT. A contradicted host is OT, and
+	// so is a host whose asset left the inventory: the inventory no longer
+	// gives it the IT tag, and its old Collection stays in the store.
 	h.contradicted, h.mismatches = w.v.contradiction(key)
-	h.ot = propString(n.Properties, "class") != "IT" || h.contradicted
+	h.ot = propString(n.Properties, "class") != "IT" || h.contradicted || h.former
 	if err := w.readZones(h); err != nil {
 		return nil, err
 	}
@@ -484,7 +486,7 @@ func (w *walker) coverage() ([]HostCoverage, error) {
 		hc := HostCoverage{
 			HostKey: h.key, AssetID: h.assetID, Collected: cov.Collected, Verified: cov.Verified, Complete: cov.Complete,
 			Connections: cov.Connections, Logons: cov.Logons, Software: cov.Software,
-			Contradicted: cov.Contradicted, Mismatches: cov.Mismatches,
+			Contradicted: cov.Contradicted, Mismatches: cov.Mismatches, Former: h.former,
 		}
 		gaps := map[string]bool{}
 		for _, c := range cov.Collections {

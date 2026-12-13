@@ -635,3 +635,28 @@ func vulnResultStale() graph.Result {
 	r.CVEStale = true
 	return r
 }
+
+// A host that left the inventory reads as OT. Its coverage line says "left
+// the inventory" and never "identity verified".
+func TestPathReport_StatesAHostThatLeftTheInventory(t *testing.T) {
+	r := reachResult()
+	jump := r.Hosts[keyJump]
+	jump.Class, jump.Former = "OT", true
+	r.Hosts[keyJump] = jump
+	r.Coverage[1] = graph.HostCoverage{HostKey: keyJump, AssetID: "JUMP-1", Collected: true, Verified: true, Complete: true, Former: true, Gaps: []string{}}
+	out := md(t, r)
+	if !strings.Contains(out, "left the inventory") {
+		t.Errorf("the coverage line does not say that the host left the inventory:\n%s", out)
+	}
+	var rep Report
+	if err := json.Unmarshal(js(t, r), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Hosts[keyJump].Former || !rep.Coverage[1].Former {
+		t.Errorf("the JSON does not carry the departure: host %+v, coverage %+v", rep.Hosts[keyJump], rep.Coverage[1])
+	}
+	// Positive control: a host in the inventory is not marked.
+	if strings.Contains(md(t, reachResult()), "left the inventory") {
+		t.Error("control: a report with no departed host says one left")
+	}
+}

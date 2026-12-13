@@ -89,7 +89,12 @@ func (r Report) markdownCoverage(p printer) {
 			p("- %s: not collected.", r.label(c.Host))
 		} else {
 			id := "identity verified"
-			if !c.Verified {
+			switch {
+			case c.Former:
+				// The old collection verified it, but the inventory no longer
+				// lists the asset, so nothing confirms it as IT.
+				id = "left the inventory (the host counts as OT)"
+			case !c.Verified:
 				id = "**NOT VERIFIED**"
 			}
 			p("- %s: %s, collection %s. Connections: %s. Logons: %s. Software: %s.",
@@ -183,7 +188,7 @@ func (r Report) markdownPaths(p printer) {
 func (r Report) markdownExcluded(p printer) {
 	var keys []string
 	for key, h := range r.Hosts {
-		if h.Contradicted || h.AssetIDClaimed {
+		if h.Contradicted || h.AssetIDClaimed || h.Former {
 			keys = append(keys, key)
 		}
 	}
@@ -196,8 +201,11 @@ func (r Report) markdownExcluded(p printer) {
 	p("")
 	for _, key := range keys {
 		why := "not verified: the inventory does not confirm the collection"
-		if r.Hosts[key].Contradicted {
+		switch {
+		case r.Hosts[key].Contradicted:
 			why = "contradicted: a collection that claims the asset failed the identity check"
+		case r.Hosts[key].Former:
+			why = "left the inventory: the inventory no longer gives it the IT tag"
 		}
 		p("- %s: %s.", r.label(key), why)
 	}

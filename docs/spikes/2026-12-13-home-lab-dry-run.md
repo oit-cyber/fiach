@@ -405,7 +405,9 @@ keys. A second load follows these rules:
 - Give the full inventory, zone register and conduit list each time. The
   last load sets the inventory hosts and the conduits. A host that the new
   inventory does not list is no longer an inventory host and is not a query
-  source. Its zone and firmware edges go.
+  source. Its zone and firmware edges go. The data of an asset that you
+  remove from the inventory stays in the store and reads as OT, marked "left
+  the inventory". Use a new store folder to drop it.
 - Give the CVE flags again. Software that a load with no `-cve` adds is not
   checked.
 - A zip that you load again replaces its own data. An edge that the zip no
@@ -415,7 +417,8 @@ keys. A second load follows these rules:
   earlier load.
 - A contradiction is not kept for ever. The report shows it while a
   complete collection that claims the asset fails the identity check. A
-  second load that verifies the same zip clears it.
+  second load that verifies the same zip clears it. A load that stops before
+  it ends does not clear it.
 - Each load records the SHA-256 of the inventory, the zone register and the
   conduit list. The coverage section of each report names them.
 

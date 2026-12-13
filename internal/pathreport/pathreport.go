@@ -92,6 +92,9 @@ type Host struct {
 	// the identity check. The host then counts as OT.
 	Contradicted bool     `json:"contradicted"`
 	Mismatches   []string `json:"mismatches"`
+	// Former is true when the asset left the inventory. Its data stays in the
+	// store, and the host counts as OT.
+	Former bool `json:"left_inventory"`
 }
 
 // CoverageEntry says what the collection gave for one host.
@@ -108,6 +111,7 @@ type CoverageEntry struct {
 	// Contradicted and Mismatches: see Host.
 	Contradicted bool     `json:"contradicted"`
 	Mismatches   []string `json:"mismatches"`
+	Former       bool     `json:"left_inventory"`
 }
 
 // Evidence points at the raw record behind a fact.
@@ -226,7 +230,7 @@ func Build(r graph.Result, now time.Time, toolVersion string) Report {
 		rep.Hosts[key] = Host{
 			AssetID: h.AssetID, AssetIDClaimed: !h.Verified && h.AssetID != "",
 			Addrs: slices.Clone(h.Addrs), Class: h.Class, Zones: slices.Clone(h.Zones),
-			Contradicted: h.Contradicted, Mismatches: slices.Clone(h.Mismatches),
+			Contradicted: h.Contradicted, Mismatches: slices.Clone(h.Mismatches), Former: h.Former,
 		}
 	}
 	rep.InventoryVersion = r.InventoryVersion
@@ -238,7 +242,7 @@ func Build(r graph.Result, now time.Time, toolVersion string) Report {
 		rep.Coverage = append(rep.Coverage, CoverageEntry{
 			Host: c.HostKey, Collected: c.Collected, Verified: c.Verified, Complete: c.Complete,
 			ConnectionRows: c.Connections, LogonRows: c.Logons, SoftwareRows: c.Software, Gaps: slices.Clone(c.Gaps),
-			Contradicted: c.Contradicted, Mismatches: slices.Clone(c.Mismatches),
+			Contradicted: c.Contradicted, Mismatches: slices.Clone(c.Mismatches), Former: c.Former,
 		})
 	}
 	for _, p := range r.Paths {

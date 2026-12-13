@@ -197,3 +197,50 @@ func TestRerun_AssetRemovedFromInventoryIsNoSource(t *testing.T) {
 		t.Error("control: PLC-1 lost its IN_ZONE edge")
 	}
 }
+
+// A Host that left the inventory keeps its complete Collection, so a walk
+// still reaches it. It has no positive IT tag any more, so it is OT, and the
+// result says that it left the inventory and does not call it verified.
+func TestRerun_AssetRemovedFromInventoryReadsAsOT(t *testing.T) {
+	build := func(t *testing.T) *site {
+		s := newSite(t, invWS, invJump, invP1)
+		s.collect("WS-ENG-1", wsEng1, map[string]string{artifactConnections: conn("192.0.2.10", "203.0.113.5", 3389)})
+		s.collect("JUMP-1", jump1, map[string]string{artifactConnections: conn("203.0.113.5", "198.51.100.20", 502)})
+		s.load()
+		return s
+	}
+	t.Run("removed", func(t *testing.T) {
+		s := build(t)
+		if h := s.reach(DefaultLimits).Hosts[hk("JUMP-1")]; h.Class != "IT" || h.Former {
+			t.Fatalf("control: load 1 JUMP-1 = %+v, want IT", h)
+		}
+		// Load 2 has no JUMP-1 row and reruns no zip, so the edges and the
+		// complete Collection of JUMP-1 stay.
+		s.setInventory(invWS, invP1)
+		s.loadEnv.load()
+		res := s.reach(DefaultLimits)
+		h, ok := res.Hosts[hk("JUMP-1")]
+		if !ok {
+			t.Fatalf("JUMP-1 is not named by the result: %+v", res.Paths)
+		}
+		if h.Class != "OT" || !h.Former {
+			t.Errorf("JUMP-1 = %+v, want OT and Former", h)
+		}
+		c := coverageEntry(t, res, hk("JUMP-1"))
+		if !c.Former {
+			t.Errorf("JUMP-1 coverage = %+v, want Former", c)
+		}
+	})
+	t.Run("control: still in the inventory", func(t *testing.T) {
+		s := build(t)
+		s.loadEnv.load()
+		res := s.reach(DefaultLimits)
+		h := res.Hosts[hk("JUMP-1")]
+		if h.Class != "IT" || h.Former {
+			t.Errorf("control: JUMP-1 = %+v, want IT and not Former", h)
+		}
+		if c := coverageEntry(t, res, hk("JUMP-1")); c.Former {
+			t.Errorf("control: JUMP-1 coverage = %+v, want not Former", c)
+		}
+	})
+}

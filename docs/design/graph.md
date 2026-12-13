@@ -168,7 +168,9 @@ A Host is contradicted while a complete Collection claims its asset ID and
 that Collection names another Host, or a complete Collection of the Host
 reports identity mismatches. The View derives this from the Collection
 nodes on each read, so a second load that verifies the same zip clears it. A
-contradicted Host counts as OT.
+contradicted Host counts as OT. A Host whose asset left the inventory also
+counts as OT, and the result marks it "left the inventory" and not
+"verified". Its data stays in the store, and a new store folder drops it.
 
 An open Collection (a reload that has not completed) counts only to set a
 contradiction, never to clear one. The Collection node keeps the claim of the
