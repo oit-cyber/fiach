@@ -77,22 +77,6 @@ func TestStore_Collector(t *testing.T) {
 	}
 }
 
-// Collector is public, so it must refuse a value that is not a hash before
-// it builds a path. The error must not carry the input bytes.
-func TestStore_Collector_RefusesBadHash(t *testing.T) {
-	s := newStore(t, 1<<20)
-	for _, in := range []string{"../../etc/passwd", "a", ""} {
-		_, err := s.Collector(in)
-		if !errors.Is(err, ErrInvalidHash) {
-			t.Errorf("Collector(%q): err = %v, want ErrInvalidHash", in, err)
-			continue
-		}
-		if want := ErrInvalidHash.Error() + ": input hash"; err.Error() != want {
-			t.Errorf("Collector(%q): error text = %q, want %q", in, err.Error(), want)
-		}
-	}
-}
-
 // hostileMarker stands in for bytes an attacker picks. It is 63 characters,
 // so it is not a hash and every hash check refuses it. hostileHex is the
 // same marker padded to 64 hex characters: a valid hash that is not recorded.
@@ -101,20 +85,25 @@ const (
 	hostileHex    = "deadbeef" + "00000000000000000000000000000000000000000000000000000000"
 )
 
+// hashInputs are the values that every hash check must refuse.
+var hashInputs = []string{"a", "", hostileMarker}
+
 // Each hash error names the rule and the field. It never echoes the value.
 func TestHashErrors_OmitInputBytes(t *testing.T) {
 	s := newStore(t, 1<<20)
 	cases := []struct {
-		name string
-		call func(v string) error
-		want string
+		name   string
+		call   func(v string) error
+		want   string
+		inputs []string
 	}{
-		{"OpenInput", func(v string) error { _, err := s.OpenInput(v); return err }, ErrInvalidHash.Error() + ": input hash"},
-		{"Collector", func(v string) error { _, err := s.Collector(v); return err }, ErrInvalidHash.Error() + ": input hash"},
-		{"Put", func(v string) error { _, err := s.Put(strings.NewReader("x"), v); return err }, ErrInvalidHash.Error() + ": collector hash"},
+		{"OpenInput", func(v string) error { _, err := s.OpenInput(v); return err }, ErrInvalidHash.Error() + ": input hash", hashInputs},
+		// Collector is public, so it must refuse a path before it builds one.
+		{"Collector", func(v string) error { _, err := s.Collector(v); return err }, ErrInvalidHash.Error() + ": input hash", append([]string{"../../etc/passwd"}, hashInputs...)},
+		{"Put", func(v string) error { _, err := s.Put(strings.NewReader("x"), v); return err }, ErrInvalidHash.Error() + ": collector hash", hashInputs},
 	}
 	for _, tc := range cases {
-		for _, v := range []string{"a", "", hostileMarker} {
+		for _, v := range tc.inputs {
 			err := tc.call(v)
 			if !errors.Is(err, ErrInvalidHash) {
 				t.Errorf("%s(%q): err = %v, want ErrInvalidHash", tc.name, v, err)
