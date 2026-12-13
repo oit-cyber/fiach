@@ -135,21 +135,6 @@ func visibleView(e *storage.Edge, done map[string]bool) (*storage.Edge, bool, er
 	return &view, true, nil
 }
 
-// visibleEdges returns the visible view of every edge of one type.
-func (v *View) visibleEdges(edgeType string) ([]*storage.Edge, error) {
-	var out []*storage.Edge
-	for _, e := range v.s.gs.GetEdgesByTypeForTenant(v.s.tenant, edgeType) {
-		view, ok, err := visibleView(e, v.done)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			out = append(out, view)
-		}
-	}
-	return out, nil
-}
-
 // VisibleOutgoing returns the visible view of the outgoing edges of one node
 // that have one of the types. It is the only way to walk the data edges
 // (FLOWS_TO, REMOTE_LOGON, LOGGED_ON, INSTALLED): a raw edge from
