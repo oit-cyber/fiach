@@ -1,0 +1,473 @@
+package plan
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/oit-cyber/fiach/internal/actionlog"
+	"github.com/oit-cyber/fiach/internal/approval"
+	"github.com/oit-cyber/fiach/internal/asset"
+	"github.com/oit-cyber/fiach/internal/detect"
+	"github.com/oit-cyber/fiach/internal/envelope"
+	"github.com/oit-cyber/fiach/internal/policy"
+)
+
+var now = time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+
+func privKey(b byte) ed25519.PrivateKey {
+	return ed25519.NewKeyFromSeed(bytes.Repeat([]byte{b}, ed25519.SeedSize))
+}
+
+func pubOf(k ed25519.PrivateKey) ed25519.PublicKey { return ed25519.PublicKey(k[ed25519.SeedSize:]) }
+
+var (
+	kOp       = privKey(0x21)
+	kApprover = privKey(0x22)
+	kLog      = privKey(0x7f)
+)
+
+func row(name, roles string, k ed25519.PrivateKey) string {
+	pub := pubOf(k)
+	return fmt.Sprintf("%s,%s,%s,%s\n", envelope.KeyID(pub), name, roles, hex.EncodeToString(pub))
+}
+
+func testPeople(t testing.TB) *approval.People {
+	t.Helper()
+	csv := "format,fiach.people.v1\nlog_key," + hex.EncodeToString(pubOf(kLog)) + "\n" +
+		"key_id,person,roles,public_key_hex\n" +
+		row("Alex Operator", "operator", kOp) + row("Sam Approver", "approver", kApprover)
+	p, err := approval.LoadPeople(strings.NewReader(csv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+const inventoryCSV = `asset_id,client_id,fqdn,zone_class,critical,in_scope,host_id
+WS-OFF-17,C.aabbccddeeff0011,ws-off-17.corp.example,IT,yes,yes,9e8d7c6b-5a49-4382-8170-6f5e4d3c2b1a
+WS-ENG-01,C.0a1b2c3d4e5f6071,ws-eng-01.plant.example,OT,no,yes,5d0c8e3a-7f21-4b6e-9a43-1c2d3e4f5a6b
+LAP-02,C.1122334455667788,lap-02.corp.example,IT,no,no,
+`
+
+func testInventory(t testing.TB) *asset.Inventory {
+	t.Helper()
+	inv, rej, err := asset.Load(strings.NewReader(inventoryCSV))
+	if err != nil || len(rej) != 0 {
+		t.Fatalf("inventory: %v %v", err, rej)
+	}
+	return inv
+}
+
+func hex64(c string) string { return strings.Repeat(c, 64) }
+
+func finding(id, hostKey string) detect.Finding {
+	return detect.Finding{
+		ID:           id,
+		HostKey:      hostKey,
+		Target:       detect.Target{Kind: detect.TargetProcess, PID: 4312, ProcessStart: now.Add(-time.Hour)},
+		Rules:        []string{"R"},
+		Confidence:   90,
+		Sources:      []detect.Source{detect.SourceVelociraptorYARA},
+		EvidenceHash: hex64("e"),
+		ObservedAt:   now.Add(-10 * time.Minute),
+		Proposed:     detect.ActionKillProcess,
+	}
+}
+
+func testInput(t testing.TB, host asset.Asset, fs ...detect.Finding) Input {
+	return Input{
+		Findings:        fs,
+		Host:            host,
+		Policy:          policy.Policy{Live: true},
+		Now:             now,
+		ToolVersion:     "fiach-test",
+		ZipSHA256:       hex64("1"),
+		CollectorSHA256: hex64("2"),
+		InventorySHA256: hex64("3"),
+		People:          testPeople(t),
+		Rand:            rand.NewChaCha8([32]byte{1}),
+	}
+}
+
+func itHost(t testing.TB) asset.Asset {
+	a := testInventory(t).ByID("WS-OFF-17")
+	a.HostKey = asset.CollectionHostKey(hex64("1"))
+	return a
+}
+
+func otHost(t testing.TB) asset.Asset {
+	a := testInventory(t).ByID("WS-ENG-01")
+	a.HostKey = asset.CollectionHostKey(hex64("1"))
+	return a
+}
+
+func TestBuild_ITNeedsApprovalOTRefused(t *testing.T) {
+	hk := asset.CollectionHostKey(hex64("1"))
+
+	// IT host (critical, so the verdict is the same with or without the
+	// fiach_auto tag) with two findings given out of order.
+	in := testInput(t, itHost(t), finding(hex64("b"), hk), finding(hex64("a"), hk))
+	raw, s, err := Build(in, kOp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Body.Items) != 2 || s.Body.Items[0].FindingID != hex64("a") || s.Body.Items[1].FindingID != hex64("b") {
+		t.Fatalf("items not sorted by FindingID: %+v", s.Body.Items)
+	}
+	it := s.Body.Items[0]
+	if it.Verdict != "needs-approval" || it.Reason != "critical-asset" || it.AssetClass != "it" ||
+		it.AssetID != "WS-OFF-17" || it.Action != "kill-process" || it.HostKey != hk {
+		t.Errorf("IT item = %+v", it)
+	}
+	if s.Operator.Name != "Alex Operator" || s.Body.OperatorKeyID != envelope.KeyID(pubOf(kOp)) {
+		t.Errorf("operator = %+v", s.Operator)
+	}
+	got, err := Read(raw, in.People)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, s) {
+		t.Errorf("Read = %+v\nBuild = %+v", got, s)
+	}
+
+	// OT host with one finding.
+	rawOT, sOT, err := Build(testInput(t, otHost(t), finding(hex64("c"), hk)), kOp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ot := sOT.Body.Items[0]
+	if ot.Verdict != "refuse" || ot.Reason != "ot-or-unknown-asset" || ot.AssetClass != "ot" || ot.AssetID != "WS-ENG-01" {
+		t.Errorf("OT item = %+v", ot)
+	}
+	gotOT, err := Read(rawOT, in.People)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(gotOT, sOT) {
+		t.Errorf("OT Read = %+v\nBuild = %+v", gotOT, sOT)
+	}
+	if s.Hash == sOT.Hash || s.Hash != envelope.Hash(Domain, mustBody(t, raw)) {
+		t.Error("Hash does not bind the signed body bytes")
+	}
+}
+
+func mustBody(t testing.TB, raw []byte) []byte {
+	t.Helper()
+	body, _, err := envelope.Open(Domain, raw, MaxPlanBytes, func(id string) (ed25519.PublicKey, bool) {
+		p, ok := testPeople(t).Key(id)
+		return p.Public, ok
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+func TestBuild_UnverifiedHostIsRefusedAndEscaped(t *testing.T) {
+	claimed := "WS\u202e1"
+	hk := asset.CollectionHostKey(hex64("1"))
+	host := testInventory(t).VerifyCollection(hk, claimed, asset.Observed{})
+	if !host.Unverified {
+		t.Fatal("setup: host should be unverified")
+	}
+	in := testInput(t, host, finding(hex64("a"), hk))
+	raw, s, err := Build(in, kOp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	it := s.Body.Items[0]
+	if it.Verdict != "refuse" || it.Reason != "out-of-scope" || it.AssetClass != "ot" || it.AssetID != claimed {
+		t.Errorf("item = %+v", it)
+	}
+	got, err := Read(raw, in.People)
+	if err != nil || got.Body.Items[0].AssetID != claimed {
+		t.Errorf("Read = %v %v", got.Body.Items, err)
+	}
+}
+
+func TestBuild_RefusesNonOperator(t *testing.T) {
+	hk := asset.CollectionHostKey(hex64("1"))
+	in := testInput(t, itHost(t), finding(hex64("a"), hk))
+	for name, key := range map[string]ed25519.PrivateKey{"approver": kApprover, "unknown": privKey(0x55)} {
+		raw, _, err := Build(in, key)
+		if err == nil || raw != nil {
+			t.Errorf("%s: err=%v raw=%d bytes", name, err, len(raw))
+		}
+	}
+	// Positive control: the operator key builds from the same input.
+	if _, _, err := Build(in, kOp); err != nil {
+		t.Fatalf("control: %v", err)
+	}
+}
+
+// sealBody signs a hand-made body, so a test can plant a defect that Build
+// would never write.
+func sealBody(t testing.TB, key ed25519.PrivateKey, b Body) []byte {
+	t.Helper()
+	raw, err := envelope.Seal(Domain, key, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func goodBody(t testing.TB) Body {
+	t.Helper()
+	hk := asset.CollectionHostKey(hex64("1"))
+	in := testInput(t, itHost(t), finding(hex64("a"), hk), finding(hex64("b"), hk))
+	_, s, err := Build(in, kOp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s.Body
+}
+
+func TestRead_Refuses(t *testing.T) {
+	people := testPeople(t)
+	cases := []struct {
+		name string
+		raw  func(Body) []byte
+		want error
+	}{
+		{"approver-only signer", func(b Body) []byte {
+			b.OperatorKeyID = envelope.KeyID(pubOf(kApprover))
+			return sealBody(t, kApprover, b)
+		}, ErrNotOperator},
+		{"operator_key_id is not the signer", func(b Body) []byte { b.OperatorKeyID = hex64("9"); return sealBody(t, kOp, b) }, envelope.ErrMalformed},
+		{"wrong format", func(b Body) []byte { b.Format = "fiach.plan.v2"; return sealBody(t, kOp, b) }, envelope.ErrMalformed},
+		{"people hash differs", func(b Body) []byte { b.PeopleSHA256 = hex64("9"); return sealBody(t, kOp, b) }, envelope.ErrMalformed},
+		{"unknown verdict", func(b Body) []byte { b.Items[0].Verdict = "maybe"; return sealBody(t, kOp, b) }, envelope.ErrMalformed},
+		{"bad target kind", func(b Body) []byte { b.Items[0].Target.Kind = "host"; return sealBody(t, kOp, b) }, envelope.ErrMalformed},
+		{"unknown action", func(b Body) []byte { b.Items[0].Action = "reboot"; return sealBody(t, kOp, b) }, envelope.ErrMalformed},
+		{"OT item that needs approval", func(b Body) []byte { b.Items[0].AssetClass = "ot"; return sealBody(t, kOp, b) }, envelope.ErrMalformed},
+		{"request id not 32 hex", func(b Body) []byte {
+			b.Items[0].RequestID = strings.ToUpper(b.Items[0].RequestID)
+			return sealBody(t, kOp, b)
+		}, envelope.ErrMalformed},
+		{"request id too short", func(b Body) []byte { b.Items[0].RequestID = "abcd"; return sealBody(t, kOp, b) }, envelope.ErrMalformed},
+		{"duplicate request id", func(b Body) []byte { b.Items[1].RequestID = b.Items[0].RequestID; return sealBody(t, kOp, b) }, envelope.ErrMalformed},
+		{"items not sorted", func(b Body) []byte { b.Items[0], b.Items[1] = b.Items[1], b.Items[0]; return sealBody(t, kOp, b) }, envelope.ErrMalformed},
+		{"over MaxItems", func(b Body) []byte {
+			b.Items = nil
+			for i := 0; i <= MaxItems; i++ {
+				it := goodBody(t).Items[0]
+				it.FindingID = fmt.Sprintf("%064x", i)
+				it.RequestID = fmt.Sprintf("%032x", i)
+				b.Items = append(b.Items, it)
+			}
+			return sealBody(t, kOp, b)
+		}, envelope.ErrMalformed},
+		{"body with extra spaces", func(b Body) []byte {
+			compact, err := json.Marshal(b, json.Deterministic(true))
+			if err != nil {
+				t.Fatal(err)
+			}
+			spaced := bytes.Replace(compact, []byte(`"format":`), []byte(`"format": `), 1)
+			return resign(kOp, spaced)
+		}, envelope.ErrMalformed},
+		{"unknown body member", func(b Body) []byte {
+			compact, err := json.Marshal(b, json.Deterministic(true))
+			if err != nil {
+				t.Fatal(err)
+			}
+			extra := append(bytes.TrimSuffix(compact, []byte("}")), []byte(`,"extra":1}`)...)
+			return resign(kOp, extra)
+		}, envelope.ErrMalformed},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := Read(c.raw(goodBody(t)), people)
+			if !errors.Is(err, c.want) {
+				t.Fatalf("err = %v, want %v", err, c.want)
+			}
+		})
+	}
+
+	// Positive control: the unmodified body reads, so each case above fails
+	// for its own defect only.
+	if _, err := Read(sealBody(t, kOp, goodBody(t)), people); err != nil {
+		t.Fatalf("control: %v", err)
+	}
+	// A body at MaxItems reads (the over-limit case differs by one item).
+	b := goodBody(t)
+	b.Items = nil
+	for i := 0; i < MaxItems; i++ {
+		it := goodBody(t).Items[0]
+		it.FindingID = fmt.Sprintf("%064x", i)
+		it.RequestID = fmt.Sprintf("%032x", i)
+		b.Items = append(b.Items, it)
+	}
+	if _, err := Read(sealBody(t, kOp, b), people); err != nil {
+		t.Fatalf("MaxItems control: %v", err)
+	}
+}
+
+// resign signs body bytes as they are, without the canonical encoding.
+func resign(key ed25519.PrivateKey, body []byte) []byte {
+	sig := ed25519.Sign(key, append([]byte(Domain), body...))
+	return []byte(`{"body":` + string(body) + `,"key_id":"` + envelope.KeyID(pubOf(key)) +
+		`","sig":"` + base64.StdEncoding.EncodeToString(sig) + `"}` + "\n")
+}
+
+func TestRead_RefusesForeignDomainAndSize(t *testing.T) {
+	people := testPeople(t)
+	raw, err := envelope.Seal("fiach/approval/v1/", kOp, goodBody(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Read(raw, people); !errors.Is(err, envelope.ErrBadSignature) {
+		t.Errorf("foreign domain: err = %v", err)
+	}
+	if _, err := Read(make([]byte, MaxPlanBytes+1), people); !errors.Is(err, envelope.ErrMalformed) {
+		t.Errorf("oversize: err = %v", err)
+	}
+}
+
+func TestRequest_CarriesPlanFields(t *testing.T) {
+	hk := asset.CollectionHostKey(hex64("1"))
+	in := testInput(t, itHost(t), finding(hex64("a"), hk))
+	_, s, err := Build(in, kOp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := s.Body.Items[0]
+	gotItem, req, err := s.Request(item.RequestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(gotItem, item) {
+		t.Errorf("item = %+v", gotItem)
+	}
+	want := approval.Request{
+		RequestID: item.RequestID, PlanHash: s.Hash, Action: "kill-process", AssetID: "WS-OFF-17",
+		Target: item.Target, EvidenceHash: hex64("e"), PolicyHash: in.Policy.Hash(),
+		PeopleSHA256: in.People.SHA256(), InventorySHA256: hex64("3"),
+	}
+	if req != want {
+		t.Errorf("req = %+v\nwant %+v", req, want)
+	}
+	if _, _, err := s.Request(strings.Repeat("0", 32)); err == nil {
+		t.Error("unknown request ID accepted")
+	}
+}
+
+func TestCheckAsset(t *testing.T) {
+	inv := testInventory(t)
+	ok := func(id string) error { return CheckAsset(Item{AssetID: id}, inv) }
+	if err := ok("WS-OFF-17"); err != nil {
+		t.Fatalf("IT in scope: %v", err)
+	}
+	for name, id := range map[string]string{"OT": "WS-ENG-01", "unknown": "NOPE", "out of scope": "LAP-02"} {
+		if err := ok(id); err == nil {
+			t.Errorf("%s asset passed", name)
+		}
+	}
+	if err := CheckAsset(Item{AssetID: "WS-OFF-17"}, nil); err == nil {
+		t.Error("nil inventory passed")
+	}
+}
+
+func TestActionName(t *testing.T) {
+	for k, want := range map[detect.ActionKind]string{
+		detect.ActionKillProcess:    "kill-process",
+		detect.ActionQuarantineFile: "quarantine-file",
+		detect.ActionIsolateHost:    "isolate-host",
+		detect.ActionNone:           "",
+	} {
+		if got := ActionName(k); got != want {
+			t.Errorf("ActionName(%d) = %q, want %q", k, got, want)
+		}
+	}
+}
+
+func TestLogProposals_OnePerItem(t *testing.T) {
+	hk := asset.CollectionHostKey(hex64("1"))
+	_, s, err := Build(testInput(t, itHost(t), finding(hex64("a"), hk), finding(hex64("b"), hk)), kOp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "log")
+	l, err := actionlog.Open(path, kLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := LogProposals(l, s, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path) //nolint:gosec // a test path under t.TempDir
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := f.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	var got []Proposal
+	_, err = actionlog.Verify(f, pubOf(kLog), actionlog.VerifyOptions{Visit: func(e actionlog.Entry) error {
+		if e.Kind != actionlog.KindProposal {
+			t.Errorf("kind = %q", e.Kind)
+		}
+		var p Proposal
+		if err := json.Unmarshal(e.Payload, &p, json.RejectUnknownMembers(true)); err != nil {
+			return err
+		}
+		got = append(got, p)
+		return nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("entries = %d", len(got))
+	}
+	for i, it := range s.Body.Items {
+		want := Proposal{RequestID: it.RequestID, PlanHash: s.Hash, FindingID: it.FindingID, Verdict: it.Verdict, Reason: it.Reason, Action: it.Action}
+		if got[i] != want {
+			t.Errorf("entry %d = %+v, want %+v", i, got[i], want)
+		}
+	}
+}
+
+func FuzzRead(f *testing.F) {
+	people := testPeople(f)
+	hk := asset.CollectionHostKey(hex64("1"))
+	raw, _, err := Build(testInput(f, itHost(f), finding(hex64("a"), hk), finding(hex64("b"), hk)), kOp)
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(raw)
+	f.Add([]byte{})
+	f.Add([]byte("{}\n"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		s, err := Read(data, people)
+		if err != nil {
+			return
+		}
+		if len(s.Body.Items) > MaxItems {
+			t.Fatalf("accepted %d items", len(s.Body.Items))
+		}
+		seen := map[string]bool{}
+		for _, it := range s.Body.Items {
+			if seen[it.RequestID] {
+				t.Fatal("accepted a duplicate request ID")
+			}
+			seen[it.RequestID] = true
+		}
+	})
+}

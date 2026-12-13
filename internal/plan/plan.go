@@ -1,0 +1,417 @@
+// Package plan is the operator-signed plan file: for each finding of one
+// collection, the decision that policy.Decide made. The approver reads the
+// plan, and the responder acts only on an item that the plan lists.
+//
+// A plan covers one collection, so one host. The file is an envelope under
+// the domain "fiach/plan/v1/". Read is strict: it never repairs.
+package plan
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+	"time"
+
+	"github.com/oit-cyber/fiach/internal/actionlog"
+	"github.com/oit-cyber/fiach/internal/approval"
+	"github.com/oit-cyber/fiach/internal/asset"
+	"github.com/oit-cyber/fiach/internal/detect"
+	"github.com/oit-cyber/fiach/internal/envelope"
+	"github.com/oit-cyber/fiach/internal/policy"
+)
+
+// Wire constants and limits.
+const (
+	Format = "fiach.plan.v1"
+	// Domain is the signing domain. A token can never pass as a plan.
+	Domain = "fiach/plan/v1/"
+	// MaxPlanBytes is the size limit on a plan file.
+	MaxPlanBytes = 1 << 20
+	// MaxItems is the most items in one plan.
+	MaxItems = 1000
+
+	maxToolVersion = 64
+	maxReasonBytes = 64
+)
+
+// ErrNotOperator means the signing key does not hold the operator role.
+var ErrNotOperator = errors.New("plan: signer does not hold the operator role")
+
+// Item is one decision. The plan holds no display text: a diff is rendered
+// from these fields only.
+type Item struct {
+	RequestID  string `json:"request_id"`
+	FindingID  string `json:"finding_id"`
+	AssetID    string `json:"asset_id"` // inventory ID, or the claimed ID of an unverified host
+	HostKey    string `json:"host_key"`
+	AssetClass string `json:"asset_class"` // "it" or "ot"
+	Verdict    string `json:"verdict"`
+	Reason     string `json:"reason"`
+	Action     string `json:"action"`
+	// Target keeps the file path byte-exact.
+	Target       approval.Target `json:"target"`
+	EvidenceHash string          `json:"evidence_hash"`
+	ObservedAt   time.Time       `json:"observed_at"`
+}
+
+// Body is the signed body. Field order is the wire order.
+type Body struct {
+	Format          string    `json:"format"`
+	PlanID          string    `json:"plan_id"`
+	CreatedAt       time.Time `json:"created_at"`
+	OperatorKeyID   string    `json:"operator_key_id"`
+	ToolVersion     string    `json:"tool_version"`
+	ZipSHA256       string    `json:"zip_sha256"`
+	CollectorSHA256 string    `json:"collector_sha256"`
+	InventorySHA256 string    `json:"inventory_sha256"`
+	PeopleSHA256    string    `json:"people_sha256"`
+	PolicyHash      string    `json:"policy_hash"`
+	Items           []Item    `json:"items"`
+}
+
+// Signed is a plan that Build wrote or Read accepted.
+type Signed struct {
+	Body Body
+	// Hash is envelope.Hash of the signed body bytes. Tokens bind it.
+	Hash     string
+	Operator approval.Person
+}
+
+// Input is what Build needs. Host is the one host of the collection.
+type Input struct {
+	Findings        []detect.Finding
+	Host            asset.Asset
+	Policy          policy.Policy
+	Now             time.Time
+	ToolVersion     string
+	ZipSHA256       string
+	CollectorSHA256 string
+	InventorySHA256 string
+	People          *approval.People
+	// Rand gives the plan ID and the request IDs. Nil means crypto/rand.
+	Rand io.Reader
+}
+
+// ActionName is the wire name of an action. It is "" for no action.
+func ActionName(k detect.ActionKind) string {
+	switch k {
+	case detect.ActionKillProcess:
+		return "kill-process"
+	case detect.ActionQuarantineFile:
+		return "quarantine-file"
+	case detect.ActionIsolateHost:
+		return "isolate-host"
+	}
+	return ""
+}
+
+func targetKindName(k detect.TargetKind) string {
+	switch k {
+	case detect.TargetProcess:
+		return "process"
+	case detect.TargetFile:
+		return "file"
+	}
+	return ""
+}
+
+// Build decides every finding and signs the plan with the operator key. It
+// checks the operator role first, so a key without it yields no bytes. The
+// result is read back through Read, so Build never returns a plan that Read
+// would refuse.
+func Build(in Input, operatorKey ed25519.PrivateKey) ([]byte, Signed, error) {
+	if len(operatorKey) != ed25519.PrivateKeySize {
+		return nil, Signed{}, errors.New("plan: operator key has the wrong length")
+	}
+	keyID := envelope.KeyID(ed25519.PublicKey(operatorKey[ed25519.SeedSize:]))
+	operator, ok := in.People.Key(keyID)
+	if !ok || !operator.Roles.Has(approval.RoleOperator) {
+		return nil, Signed{}, ErrNotOperator
+	}
+	if len(in.Findings) > MaxItems {
+		return nil, Signed{}, fmt.Errorf("plan: more than %d findings", MaxItems)
+	}
+	rnd := in.Rand
+	if rnd == nil {
+		rnd = rand.Reader
+	}
+	planID, err := randomID(rnd)
+	if err != nil {
+		return nil, Signed{}, err
+	}
+
+	items := make([]Item, 0, len(in.Findings))
+	for _, f := range in.Findings {
+		it, err := decide(in, f, rnd)
+		if err != nil {
+			return nil, Signed{}, err
+		}
+		items = append(items, it)
+	}
+	slices.SortFunc(items, func(a, b Item) int {
+		switch {
+		case a.FindingID < b.FindingID:
+			return -1
+		case a.FindingID > b.FindingID:
+			return 1
+		}
+		return 0
+	})
+
+	body := Body{
+		Format: Format, PlanID: planID, CreatedAt: in.Now.UTC(), OperatorKeyID: keyID,
+		ToolVersion: in.ToolVersion, ZipSHA256: in.ZipSHA256, CollectorSHA256: in.CollectorSHA256,
+		InventorySHA256: in.InventorySHA256, PeopleSHA256: in.People.SHA256(),
+		PolicyHash: in.Policy.Hash(), Items: items,
+	}
+	raw, err := envelope.Seal(Domain, operatorKey, body)
+	if err != nil {
+		return nil, Signed{}, err
+	}
+	s, err := Read(raw, in.People)
+	if err != nil {
+		return nil, Signed{}, fmt.Errorf("plan: built plan fails its own check: %w", err)
+	}
+	return raw, s, nil
+}
+
+func decide(in Input, f detect.Finding, rnd io.Reader) (Item, error) {
+	kind := targetKindName(f.Target.Kind)
+	action := ActionName(f.Proposed)
+	if kind == "" || action == "" {
+		return Item{}, errors.New("plan: finding has no target kind or no action")
+	}
+	id, err := randomID(rnd)
+	if err != nil {
+		return Item{}, err
+	}
+	d := policy.Decide(f, in.Host, in.Policy, policy.WindowState{}, in.Now)
+	assetID, class := in.Host.ID, "ot"
+	if in.Host.Unverified {
+		assetID = in.Host.ClaimedID
+	}
+	if in.Host.Class == asset.ClassIT {
+		class = "it"
+	}
+	t := f.Target
+	return Item{
+		RequestID: id, FindingID: f.ID, AssetID: assetID, HostKey: f.HostKey, AssetClass: class,
+		Verdict: d.Verdict.String(), Reason: string(d.Reason), Action: action,
+		Target: approval.Target{
+			Kind: kind, PID: t.PID, ProcessStart: t.ProcessStart.UTC(),
+			FilePath: t.FilePath, FileSHA256: t.FileSHA256,
+		},
+		EvidenceHash: f.EvidenceHash, ObservedAt: f.ObservedAt.UTC(),
+	}, nil
+}
+
+func randomID(r io.Reader) (string, error) {
+	var b [16]byte
+	if _, err := io.ReadFull(r, b[:]); err != nil {
+		return "", fmt.Errorf("plan: random ID: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// Read checks raw against the people list and returns the plan. Order:
+// frame and signature, operator role, strict decode, canonical form, then
+// each field. It never repairs: any difference is an error.
+func Read(raw []byte, people *approval.People) (Signed, error) {
+	keyOf := func(id string) (ed25519.PublicKey, bool) {
+		p, ok := people.Key(id)
+		return p.Public, ok
+	}
+	bodyBytes, keyID, err := envelope.Open(Domain, raw, MaxPlanBytes, keyOf)
+	if err != nil {
+		return Signed{}, err
+	}
+	signer, _ := people.Key(keyID) // Open found it
+	if !signer.Roles.Has(approval.RoleOperator) {
+		return Signed{}, ErrNotOperator
+	}
+
+	var b Body
+	if err := json.Unmarshal(bodyBytes, &b, json.RejectUnknownMembers(true)); err != nil {
+		return Signed{}, bad("plan body does not decode")
+	}
+	// Open does not check the body form, so a re-marshal must equal the signed bytes.
+	again, err := json.Marshal(b, json.Deterministic(true))
+	if err != nil || string(again) != string(bodyBytes) {
+		return Signed{}, bad("plan body is not in canonical form")
+	}
+	if rule := checkBody(b, keyID, people); rule != "" {
+		return Signed{}, bad(rule)
+	}
+	return Signed{Body: b, Hash: envelope.Hash(Domain, bodyBytes), Operator: signer}, nil
+}
+
+func bad(rule string) error { return fmt.Errorf("%w: %s", envelope.ErrMalformed, rule) }
+
+// checkBody returns the first rule that b breaks, or "".
+func checkBody(b Body, keyID string, people *approval.People) string {
+	switch {
+	case b.Format != Format:
+		return "format is wrong"
+	case !isHex(b.PlanID, 32):
+		return "plan_id is not 32 lowercase hex"
+	case b.CreatedAt.IsZero():
+		return "created_at is missing"
+	case b.OperatorKeyID != keyID:
+		return "operator_key_id is not the signing key"
+	case !printable(b.ToolVersion, maxToolVersion):
+		return "tool_version is not 1 to 64 printable ASCII bytes"
+	case !isHex(b.ZipSHA256, 64), !isHex(b.CollectorSHA256, 64), !isHex(b.InventorySHA256, 64),
+		!isHex(b.PeopleSHA256, 64), !isHex(b.PolicyHash, 64):
+		return "a hash field is not 64 lowercase hex"
+	case b.PeopleSHA256 != people.SHA256():
+		return "people_sha256 is not the people list in use"
+	case len(b.Items) > MaxItems:
+		return "too many items"
+	}
+	seen := make(map[string]bool, len(b.Items))
+	for i, it := range b.Items {
+		if rule := checkItem(it); rule != "" {
+			return fmt.Sprintf("item %d: %s", i, rule)
+		}
+		if i > 0 && b.Items[i-1].FindingID >= it.FindingID {
+			return fmt.Sprintf("item %d: finding_id is not in strict order", i)
+		}
+		if seen[it.RequestID] {
+			return fmt.Sprintf("item %d: request_id repeats", i)
+		}
+		seen[it.RequestID] = true
+	}
+	return ""
+}
+
+func checkItem(it Item) string {
+	switch {
+	case !isHex(it.RequestID, 32):
+		return "request_id is not 32 lowercase hex"
+	case !isHex(it.FindingID, 64):
+		return "finding_id is not 64 lowercase hex"
+	case it.AssetID == "" || it.HostKey == "":
+		return "asset_id or host_key is empty"
+	case it.AssetClass != "it" && it.AssetClass != "ot":
+		return "asset_class is not it or ot"
+	case !validVerdict(it.Verdict):
+		return "verdict is unknown"
+	case it.AssetClass == "ot" && it.Verdict != policy.Refuse.String():
+		// OT safety: policy refuses every OT asset, so a plan that says
+		// otherwise was not made by Build.
+		return "an ot item must be refused"
+	case !printableLower(it.Reason, maxReasonBytes):
+		return "reason is not 1 to 64 lowercase letters and hyphens"
+	case it.Action != "kill-process" && it.Action != "quarantine-file" && it.Action != "isolate-host":
+		return "action is unknown"
+	case it.Target.Kind != "process" && it.Target.Kind != "file":
+		return "target kind is not process or file"
+	case !isHex(it.EvidenceHash, 64):
+		return "evidence_hash is not 64 lowercase hex"
+	case it.ObservedAt.IsZero():
+		return "observed_at is missing"
+	}
+	return ""
+}
+
+func validVerdict(v string) bool {
+	return v == policy.Refuse.String() || v == policy.NeedsApproval.String() || v == policy.Auto.String()
+}
+
+// isHex reports whether s is exactly n lowercase hex characters.
+func isHex(s string, n int) bool {
+	if len(s) != n {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func printable(s string, limit int) bool {
+	if len(s) == 0 || len(s) > limit {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+func printableLower(s string, limit int) bool {
+	if len(s) == 0 || len(s) > limit {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if (s[i] < 'a' || s[i] > 'z') && s[i] != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// Request returns the item for requestID and the approval request that binds
+// it to this plan. An unknown ID is an error.
+func (s Signed) Request(requestID string) (Item, approval.Request, error) {
+	for _, it := range s.Body.Items {
+		if it.RequestID != requestID {
+			continue
+		}
+		return it, approval.Request{
+			RequestID: it.RequestID, PlanHash: s.Hash, Action: it.Action, AssetID: it.AssetID,
+			Target: it.Target, EvidenceHash: it.EvidenceHash, PolicyHash: s.Body.PolicyHash,
+			PeopleSHA256: s.Body.PeopleSHA256, InventorySHA256: s.Body.InventorySHA256,
+		}, nil
+	}
+	return Item{}, approval.Request{}, errors.New("plan: no item has this request ID")
+}
+
+// CheckAsset refuses unless the inventory knows the item's asset, holds it in
+// scope, and classes it as IT. The responder calls it before it acts.
+func CheckAsset(it Item, inv *asset.Inventory) error {
+	a := inv.ByID(it.AssetID)
+	switch {
+	case !a.Known:
+		return errors.New("plan: asset is not in the inventory")
+	case !a.InScope:
+		return errors.New("plan: asset is out of scope")
+	case a.Class != asset.ClassIT:
+		return errors.New("plan: asset is not IT")
+	}
+	return nil
+}
+
+// Proposal is the payload of a proposal entry in the action log.
+type Proposal struct {
+	RequestID string `json:"request_id"`
+	PlanHash  string `json:"plan_hash"`
+	FindingID string `json:"finding_id"`
+	Verdict   string `json:"verdict"`
+	Reason    string `json:"reason"`
+	Action    string `json:"action"`
+}
+
+// LogProposals appends one proposal entry per item, in plan order.
+func LogProposals(l *actionlog.Log, s Signed, at time.Time) error {
+	for _, it := range s.Body.Items {
+		p := Proposal{
+			RequestID: it.RequestID, PlanHash: s.Hash, FindingID: it.FindingID,
+			Verdict: it.Verdict, Reason: it.Reason, Action: it.Action,
+		}
+		if _, err := l.Append(actionlog.KindProposal, at, p); err != nil {
+			return fmt.Errorf("plan: log proposal: %w", err)
+		}
+	}
+	return nil
+}
