@@ -1,0 +1,267 @@
+package cve
+
+import (
+	"slices"
+	"testing"
+)
+
+func affectedRange(vt, start, lt, lte string, changes ...Change) Affected {
+	return Affected{
+		Source: "cna", Vendor: "Example Controls", Product: "exampleplc",
+		Versions: []Version{{Version: start, Status: "affected", LessThan: lt, LessThanOrEqual: lte, VersionType: vt, Changes: changes}},
+	}
+}
+
+func rec(a ...Affected) Record { return Record{ID: "CVE-2099-0001", Affected: a} }
+
+func prod(version string) Product {
+	return Product{Source: "software", Vendor: "Example Controls", Name: "exampleplc", Version: version}
+}
+
+func TestMatch_CPEFirst(t *testing.T) {
+	r := rec(Affected{
+		Source: "cna", Vendor: "Other Vendor", Product: "otherthing",
+		CPEs:     []string{"cpe:2.3:a:Example_Controls:ExamplePLC:*:*:*:*:*:*:*:*"},
+		Versions: []Version{{Version: "1.0", Status: "affected", LessThan: "2.0", VersionType: "semver"}},
+	})
+	p := Product{Vendor: "Nobody", Name: "nothing", Version: "1.5", CPEs: []string{"cpe:2.3:a:example_controls:exampleplc:9.9:*:*:*:*:*:*:*"}}
+	m, ok := MatchRecord(r, p, nil)
+	if !ok || m.Rule != "cpe" || m.Status != "affected" || m.CVE != "CVE-2099-0001" {
+		t.Fatalf("got %+v ok=%v", m, ok)
+	}
+}
+
+func TestMatch_MalformedCPENeverMatches(t *testing.T) {
+	r := rec(Affected{Source: "cna", Vendor: "x", Product: "y", CPEs: []string{"cpe:2.3:a:v:p", "junk", "cpe:2.3:a:*:*:*:*:*:*:*:*:*:*"}, DefaultStatus: "affected"})
+	for _, c := range []string{"cpe:2.3:a:v:p", "junk", "", "cpe:2.3:a:*:*:*:*:*:*:*:*:*:*", "cpe:2.3:z:v:p:1:*:*:*:*:*:*:*"} {
+		if _, ok := MatchRecord(r, Product{Version: "1", CPEs: []string{c}}, nil); ok {
+			t.Fatalf("cpe %q matched", c)
+		}
+	}
+}
+
+func TestMatch_AliasTable(t *testing.T) {
+	a, err := LoadAliases(stringsReader("source,publisher,name,cve_vendor,cve_product\nsoftware, Acme Ltd ,Acme PLC Studio,Example Controls,exampleplc\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := rec(affectedRange("semver", "1.2.0", "1.4.0", ""))
+	p := Product{Source: "SOFTWARE", Vendor: "acme ltd", Name: "ACME PLC STUDIO ", Version: "1.3.9"}
+	m, ok := MatchRecord(r, p, a)
+	if !ok || m.Rule != "alias" || m.Status != "affected" {
+		t.Fatalf("got %+v ok=%v", m, ok)
+	}
+	// Positive control: the same product without the table does not match.
+	if _, ok := MatchRecord(r, p, nil); ok {
+		t.Fatal("matched without alias table")
+	}
+}
+
+func TestMatch_ExactNormalisedName(t *testing.T) {
+	r := rec(affectedRange("semver", "1.2.0", "1.4.0", ""))
+	p := Product{Vendor: "  EXAMPLE controls ", Name: " ExamplePLC", Version: "1.3.9"}
+	m, ok := MatchRecord(r, p, nil)
+	if !ok || m.Rule != "name" {
+		t.Fatalf("got %+v ok=%v", m, ok)
+	}
+}
+
+func TestMatch_NoProductMatchIsNotListed(t *testing.T) {
+	r := rec(affectedRange("semver", "1.2.0", "1.4.0", ""))
+	for _, p := range []Product{
+		{Vendor: "Example Controls", Name: "other", Version: "1.3.0"},
+		{Vendor: "Other", Name: "exampleplc", Version: "1.3.0"},
+		{Vendor: "", Name: "", Version: "1.3.0"},
+	} {
+		if _, ok := MatchRecord(r, p, nil); ok {
+			t.Fatalf("matched %+v", p)
+		}
+	}
+	// n/a and empty never match, even when both sides hold them.
+	na := rec(Affected{Source: "cna", Vendor: "n/a", Product: "n/a", DefaultStatus: "affected"})
+	if _, ok := MatchRecord(na, Product{Vendor: "n/a", Name: "n/a", Version: "1"}, nil); ok {
+		t.Fatal("n/a matched")
+	}
+	empty := rec(Affected{Source: "cna", DefaultStatus: "affected"})
+	if _, ok := MatchRecord(empty, Product{Version: "1"}, nil); ok {
+		t.Fatal("empty matched")
+	}
+}
+
+func TestMatch_Ranges(t *testing.T) {
+	for _, vt := range []string{"semver", "custom", ""} {
+		lt := rec(affectedRange(vt, "1.2.0", "1.4.0", ""))
+		if m, ok := MatchRecord(lt, prod("1.3.9"), nil); !ok || m.Status != "affected" {
+			t.Fatalf("%s lt 1.3.9: %+v %v", vt, m, ok)
+		}
+		if m, ok := MatchRecord(lt, prod("1.4.0"), nil); ok {
+			t.Fatalf("%s lt 1.4.0 matched: %+v", vt, m)
+		}
+		if _, ok := MatchRecord(lt, prod("1.1.9"), nil); ok {
+			t.Fatalf("%s below start matched", vt)
+		}
+		if _, ok := MatchRecord(lt, prod("1.2"), nil); !ok {
+			t.Fatalf("%s start bound padded with zero must match", vt)
+		}
+		lte := rec(affectedRange(vt, "1.2.0", "", "1.4.0"))
+		if _, ok := MatchRecord(lte, prod("1.4.0"), nil); !ok {
+			t.Fatalf("%s lte bound excluded", vt)
+		}
+		if _, ok := MatchRecord(lte, prod("1.4.1"), nil); ok {
+			t.Fatalf("%s lte above matched", vt)
+		}
+	}
+}
+
+func TestMatch_ChangesApplyInOrder(t *testing.T) {
+	r := rec(affectedRange("semver", "1.2.0", "1.8.0", "",
+		Change{At: "1.3.5", Status: "unaffected"},
+		Change{At: "1.6.0", Status: "affected"}))
+	cases := map[string]bool{"1.3.4": true, "1.3.5": false, "1.5.9": false, "1.6.0": true, "1.7.0": true}
+	for v, want := range cases {
+		_, ok := MatchRecord(r, prod(v), nil)
+		if ok != want {
+			t.Fatalf("v=%s ok=%v want %v", v, ok, want)
+		}
+	}
+}
+
+func TestMatch_UnaffectedExactAndAffectedExact(t *testing.T) {
+	ex := Affected{Source: "cna", Vendor: "Example Controls", Product: "exampleplc", DefaultStatus: "affected",
+		Versions: []Version{{Version: "2.0", Status: "unaffected", VersionType: "semver"}}}
+	if _, ok := MatchRecord(rec(ex), prod("2.0.0"), nil); ok {
+		t.Fatal("unaffected exact still matched")
+	}
+	if m, ok := MatchRecord(rec(ex), prod("2.1"), nil); !ok || m.Status != "affected" {
+		t.Fatalf("default affected missing: %+v %v", m, ok)
+	}
+	ae := Affected{Source: "cna", Vendor: "Example Controls", Product: "exampleplc",
+		Versions: []Version{{Version: "3.1", Status: "affected", VersionType: "custom"}}}
+	if m, ok := MatchRecord(rec(ae), prod("3.1"), nil); !ok || m.Status != "affected" {
+		t.Fatalf("exact affected: %+v %v", m, ok)
+	}
+	if _, ok := MatchRecord(rec(ae), prod("3.2"), nil); ok {
+		t.Fatal("exact affected matched another version")
+	}
+}
+
+func TestMatch_UncomparableVersionIsPossible(t *testing.T) {
+	good := affectedRange("custom", "1.2.0", "1.4.0", "")
+	cases := []struct {
+		name string
+		a    Affected
+		v    string
+	}{
+		{"prerelease custom", good, "1.2.3-beta"},
+		{"free text", good, "2019 R2"},
+		{"empty version", good, ""},
+		{"placeholder zero", affectedRange("semver", "0", "1.4.0", ""), "1.3.0"},
+		{"placeholder star", affectedRange("semver", "*", "1.4.0", ""), "1.3.0"},
+		{"placeholder n/a", affectedRange("semver", "n/a", "1.4.0", ""), "1.3.0"},
+		{"unknown versionType", affectedRange("git", "1.2.0", "1.4.0", ""), "1.3.0"},
+		{"uncomparable bound", affectedRange("custom", "1.2.0", "2019 R3", ""), "1.3.0"},
+	}
+	for _, c := range cases {
+		m, ok := MatchRecord(rec(c.a), prod(c.v), nil)
+		if !ok || m.Status != "possible" {
+			t.Errorf("%s: got %+v ok=%v", c.name, m, ok)
+		}
+	}
+	// Positive control: a clean version in the same range is affected.
+	if m, _ := MatchRecord(rec(good), prod("1.3.0"), nil); m.Status != "affected" {
+		t.Fatalf("control: %+v", m)
+	}
+}
+
+func TestMatch_DefaultStatusAffected(t *testing.T) {
+	a := affectedRange("semver", "1.2.0", "1.4.0", "")
+	a.DefaultStatus = "affected"
+	if m, ok := MatchRecord(rec(a), prod("5.0.0"), nil); !ok || m.Status != "affected" {
+		t.Fatalf("got %+v %v", m, ok)
+	}
+	a.DefaultStatus = "unaffected"
+	if _, ok := MatchRecord(rec(a), prod("5.0.0"), nil); ok {
+		t.Fatal("default unaffected matched")
+	}
+}
+
+func TestMatch_AffectedBeatsPossibleAndFixedIn(t *testing.T) {
+	poss := affectedRange("custom", "1.0", "9.0", "")
+	poss.Versions[0].Changes = []Change{{At: "2.0", Status: "unaffected"}}
+	aff := affectedRange("semver", "1.2.0", "1.4.0", "")
+	aff.Source = "CISA-ADP"
+	m, ok := MatchRecord(rec(poss, aff), prod("1.3.0"), nil)
+	if !ok || m.Status != "affected" {
+		t.Fatalf("got %+v %v", m, ok)
+	}
+	want := []string{"1.4.0", "2.0", "9.0"}
+	if !slices.Equal(m.FixedIn, want) {
+		t.Fatalf("FixedIn %q want %q", m.FixedIn, want)
+	}
+	m2, _ := MatchRecord(rec(aff, poss), prod("2019 R2"), nil)
+	if m2.Status != "possible" {
+		t.Fatalf("got %+v", m2)
+	}
+}
+
+func TestMatch_FixedInOrderAndDedup(t *testing.T) {
+	a := Affected{Source: "cna", Vendor: "Example Controls", Product: "exampleplc", Versions: []Version{
+		{Version: "1.0", Status: "affected", LessThan: "10.0", VersionType: "custom"},
+		{Version: "1.0", Status: "affected", LessThan: "9.0", VersionType: "custom"},
+		{Version: "1.0", Status: "affected", LessThan: "9.0", VersionType: "custom"},
+		{Version: "1.0", Status: "affected", LessThan: "R2 fix", VersionType: "custom"},
+		{Version: "1.0", Status: "affected", LessThan: "A fix", VersionType: "custom"},
+	}}
+	m, ok := MatchRecord(rec(a), prod("1.5"), nil)
+	if !ok {
+		t.Fatal("no match")
+	}
+	want := []string{"9.0", "10.0", "A fix", "R2 fix"}
+	if !slices.Equal(m.FixedIn, want) {
+		t.Fatalf("FixedIn %q want %q", m.FixedIn, want)
+	}
+}
+
+func TestCompareVersion(t *testing.T) {
+	cmp := []struct {
+		a, b string
+		want int
+	}{{"1.2", "1.2.0", 0}, {"1.10", "1.9", 1}, {"0.9", "1.0", -1}, {"007", "7", 0}}
+	for _, c := range cmp {
+		got, ok := compareVersion(c.a, c.b)
+		if !ok || got != c.want {
+			t.Errorf("%q vs %q: %d %v", c.a, c.b, got, ok)
+		}
+	}
+	long := make([]byte, 257)
+	for i := range long {
+		long[i] = '1'
+	}
+	for _, bad := range []string{"", "1..2", ".1", "1.", "1.x", "1.2-b", "-1", "+1", " 1", "1234567890123456789", string(long)} {
+		if _, ok := compareVersion(bad, "1"); ok {
+			t.Errorf("%q comparable", bad)
+		}
+	}
+	if _, ok := compareVersion("123456789012345678", "1"); !ok {
+		t.Error("18 digits must compare")
+	}
+}
+
+func FuzzCompareVersion(f *testing.F) {
+	for _, s := range []string{"1.2.3", "", "1..2", "99999999999999999999", "1.2.3-beta", "0", "\x00.1"} {
+		f.Add(s, "1.2.3")
+	}
+	f.Fuzz(func(t *testing.T, a, b string) {
+		ab, okAB := compareVersion(a, b)
+		ba, okBA := compareVersion(b, a)
+		if okAB != okBA {
+			t.Fatal("comparable is not symmetric")
+		}
+		if okAB && ab != -ba {
+			t.Fatalf("not antisymmetric: %d %d", ab, ba)
+		}
+		if c, ok := compareVersion(a, a); ok && c != 0 {
+			t.Fatal("not reflexive")
+		}
+	})
+}

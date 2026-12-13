@@ -1,0 +1,111 @@
+package cve
+
+import (
+	"errors"
+	"io"
+	"strings"
+	"testing"
+)
+
+const aliasHeader = "source,publisher,name,cve_vendor,cve_product\n"
+
+func stringsReader(s string) io.Reader { return strings.NewReader(s) }
+
+func TestLoadAliases_Lookup(t *testing.T) {
+	a, err := LoadAliases(stringsReader(aliasHeader + "software,Acme,Studio,Example Controls,exampleplc\r\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, p, ok := a.Lookup(" SOFTWARE", "acme ", "studio")
+	if !ok || v != "Example Controls" || p != "exampleplc" {
+		t.Fatalf("got %q %q %v", v, p, ok)
+	}
+	if _, _, ok := a.Lookup("software", "acme", "other"); ok {
+		t.Fatal("unknown key found")
+	}
+	var nilA *Aliases
+	if _, _, ok := nilA.Lookup("a", "b", "c"); ok {
+		t.Fatal("nil table found a key")
+	}
+}
+
+func TestLoadAliases_HeaderOnlyIsEmpty(t *testing.T) {
+	a, err := LoadAliases(stringsReader(aliasHeader))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := a.Lookup("a", "b", "c"); ok {
+		t.Fatal("empty table found a key")
+	}
+}
+
+func TestLoadAliases_Rejects(t *testing.T) {
+	secret := "SECRETCELL"
+	cases := map[string]string{
+		"empty file":     "",
+		"wrong header":   "source,publisher,name,vendor,product\n",
+		"bom":            "\xef\xbb\xbf" + aliasHeader,
+		"short row":      aliasHeader + "a,b,c,d\n",
+		"long row":       aliasHeader + "a,b,c,d,e,f\n",
+		"empty cell":     aliasHeader + "a,b," + secret + ",,e\n",
+		"blank cell":     aliasHeader + "a,b,  ,d,e\n",
+		"duplicate key":  aliasHeader + "a,b," + secret + ",d,e\n A , B ," + secret + ",x,y\n",
+		"blank line":     aliasHeader + "a,b,c,d,e\n\na,b,z,d,e\n",
+		"bad quote":      aliasHeader + "a,b,\"" + secret + ",d,e\n",
+		"invalid utf8":   aliasHeader + "a,b,\xff" + secret + ",d,e\n",
+		"nul byte":       aliasHeader + "a,b,c" + secret + "\x00,d,e\n",
+		"quoted newline": aliasHeader + "a,b,\"c\n" + secret + "\",d,e\n",
+	}
+	for name, in := range cases {
+		_, err := LoadAliases(stringsReader(in))
+		if err == nil {
+			t.Errorf("%s: accepted", name)
+			continue
+		}
+		if !errors.Is(err, ErrAliases) {
+			t.Errorf("%s: error does not wrap ErrAliases: %v", name, err)
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("%s: error carries cell bytes: %v", name, err)
+		}
+	}
+	// Positive control: a clean file is accepted.
+	if _, err := LoadAliases(stringsReader(aliasHeader + "a,b,c,d,e\n")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLoadAliases_SizeLimit(t *testing.T) {
+	row := "a,b,c,d,e\n"
+	pad := strings.Repeat("x", MaxAliasBytes-len(aliasHeader)-len("a,b,")-len(",d,e\n"))
+	atLimit := aliasHeader + "a,b," + pad + ",d,e\n"
+	if len(atLimit) != MaxAliasBytes {
+		t.Fatalf("setup: %d", len(atLimit))
+	}
+	if _, err := LoadAliases(stringsReader(atLimit)); err != nil {
+		t.Fatalf("at limit: %v", err)
+	}
+	_, err := LoadAliases(stringsReader(atLimit + row))
+	if !errors.Is(err, ErrAliases) {
+		t.Fatalf("over limit: %v", err)
+	}
+}
+
+func FuzzLoadAliases(f *testing.F) {
+	f.Add(aliasHeader + "a,b,c,d,e\n")
+	f.Add(aliasHeader)
+	f.Add("")
+	f.Add(aliasHeader + "a,b,\"c\n\",d,e\n")
+	f.Fuzz(func(t *testing.T, in string) {
+		a, err := LoadAliases(strings.NewReader(in))
+		if err != nil {
+			if !errors.Is(err, ErrAliases) {
+				t.Fatalf("error does not wrap ErrAliases: %v", err)
+			}
+			return
+		}
+		if a == nil {
+			t.Fatal("nil table without error")
+		}
+	})
+}
