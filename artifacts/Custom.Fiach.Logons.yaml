@@ -31,8 +31,9 @@ sources:
       LET Text(X) = if(condition=X, then=str(str=X), else="")
 
       -- RDPAuth parses four logs by default. Fiach reads Security only, so
-      -- the other three point at a path that holds no file.
-      LET NoLog = "C:/Fiach-not-a-log.evtx"
+      -- the other three point at a path that no file can have: Windows
+      -- forbids "|" in a file name, so no host user can plant a log there.
+      LET NoLog = "C:/Fiach|no-log.evtx"
 
       -- LastUserLogin drops accounts that match excluded_users (default
       -- "ansible|LOGIN"). This regex matches no text, so no account drops.

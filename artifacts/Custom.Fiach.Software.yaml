@@ -42,32 +42,40 @@ sources:
         FROM Artifact.Linux.Debian.Packages(source="DebPackages")
         WHERE State = "installed"
 
-      -- A fixed argv: no value from the host reaches the command line. rpm -qa
-      -- only reads the rpm database. The package managers write cache files.
-      LET RpmOut <= SELECT Stdout FROM execve(
-        argv=["rpm", "-qa", "--queryformat", "%{NAME}\t%{VERSION}-%{RELEASE}\n"],
-        length=100000000)
-
-      LET RhelRows = SELECT
+      -- A fixed argv and an absolute path. A bare "rpm" runs the first rpm on
+      -- PATH, which a host user can plant. rpm -qa only reads the rpm
+      -- database. The package managers write cache files.
+      -- This LET is lazy ("="), not "<=": a "<=" LET runs when the line is
+      -- read, so the command would run on a Windows or Debian host too.
+      LET RpmRows(Bin) = SELECT
           "rhel" AS Source, "" AS Publisher,
           _Parsed.Name AS Name, _Parsed.Version AS Version
-        FROM foreach(row=split(string=RpmOut[0].Stdout, sep="\n"), query={
-          SELECT parse_string_with_regex(string=_value,
-            regex='''^(?P<Name>[^\t]+)\t(?P<Version>.+)$''') AS _Parsed
-          FROM scope()
-        })
+        FROM foreach(row={
+            SELECT Stdout FROM execve(
+              argv=[Bin, "-qa", "--queryformat", "%{NAME}\t%{VERSION}-%{RELEASE}\n"],
+              length=100000000)
+          }, query={
+            SELECT * FROM foreach(row=split(string=Stdout, sep="\n"), query={
+              SELECT parse_string_with_regex(string=_value,
+                regex='''^(?P<Name>[^\t]+)\t(?P<Version>.+)$''') AS _Parsed
+              FROM scope()
+            })
+          })
         WHERE _Parsed.Name
 
       -- A source runs only on a host that holds its package tool.
       LET HasDpkg = SELECT * FROM glob(globs="/var/lib/dpkg/status")
-      LET HasRpm = SELECT * FROM glob(globs=["/usr/bin/rpm", "/bin/rpm"])
+      LET HasUsrRpm = SELECT * FROM glob(globs="/usr/bin/rpm")
+      LET HasBinRpm = SELECT * FROM glob(globs="/bin/rpm")
 
       LET Rows = SELECT * FROM if(condition=Os[0].OS = "windows",
         then=WindowsRows,
         else={
           SELECT * FROM chain(
             a=if(condition=HasDpkg, then=DebianRows),
-            b=if(condition=HasRpm, then=RhelRows))
+            b=if(condition=HasUsrRpm, then={ SELECT * FROM RpmRows(Bin="/usr/bin/rpm") }),
+            c=if(condition=HasBinRpm AND NOT HasUsrRpm,
+                 then={ SELECT * FROM RpmRows(Bin="/bin/rpm") }))
         })
 
       LET End = SELECT "fiach.end.v1" AS FiachEnd FROM scope()

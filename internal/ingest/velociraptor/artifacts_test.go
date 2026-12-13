@@ -56,6 +56,8 @@ var artifactCases = []artifactCase{
 			"Artifact.Windows.EventLogs.RDPAuth(", "Artifact.Linux.Sys.LastUserLogin(",
 			// RDPAuth: skip the System and Terminal Services logs.
 			"System=", "LocalSessionManager=", "RemoteConnectionManager=",
+			// The skip path holds "|", which no Windows file name can hold.
+			`LET NoLog = "C:/Fiach|`,
 			// LastUserLogin: keep every account and the largest count.
 			"excluded_users=", "MaxCount=",
 		},
@@ -65,10 +67,27 @@ var artifactCases = []artifactCase{
 		file: "Custom.Fiach.Software.yaml", name: "Custom.Fiach.Software",
 		// The RHEL branch reads the rpm database with a fixed argv. dnf
 		// and yum write cache and log files on the host.
-		calls:   []string{"Artifact.Windows.Sys.Programs(", "Artifact.Linux.Debian.Packages(", `argv=["rpm", "-qa"`},
-		forbids: []string{"Linux.RHEL.Packages", "dnf", "yum"},
+		calls: []string{"Artifact.Windows.Sys.Programs(", "Artifact.Linux.Debian.Packages(", `argv=[Bin, "-qa"`, `"/usr/bin/rpm"`, `"/bin/rpm"`},
+		// A bare name runs the first rpm on PATH, which a host user can plant.
+		forbids: []string{"Linux.RHEL.Packages", "dnf", "yum", `["rpm"`},
 		columns: []string{"Source", "Publisher", "Name", "Version"},
 	},
+}
+
+// materialisedLetRe finds the start of a LET that runs when it is defined.
+var materialisedLetRe = regexp.MustCompile(`^\w+(\([^)]*\))?\s*<=`)
+var letSplitRe = regexp.MustCompile(`(?m)^\s*LET\s+`)
+
+// execAtDefinition reports whether a materialised LET (the "<=" form) calls
+// execve. It runs on every host when the line is read, not when the branch
+// for its OS is chosen, so a Windows host would run a Linux command.
+func execAtDefinition(q string) bool {
+	for _, chunk := range letSplitRe.Split(q, -1) {
+		if materialisedLetRe.MatchString(chunk) && strings.Contains(chunk, "execve(") {
+			return true
+		}
+	}
+	return false
 }
 
 var aliasRe = regexp.MustCompile(`\bAS\s+([A-Za-z_][A-Za-z0-9_]*)`)
@@ -105,6 +124,10 @@ func artifactGaps(t *testing.T, c artifactCase, text string) []string {
 		if strings.Contains(q, bad) {
 			gaps = append(gaps, "forbidden "+bad)
 		}
+	}
+
+	if execAtDefinition(q) {
+		gaps = append(gaps, "execve in a LET with <=")
 	}
 
 	var end map[string]string
@@ -181,6 +204,11 @@ func TestArtifact_MatchesTheRowContract(t *testing.T) {
 				if gaps := artifactGaps(t, c, planted); len(gaps) == 0 {
 					t.Errorf("a definition with %q passed", bad)
 				}
+			}
+			// Control: the old rpm form runs at definition time and is flagged.
+			old := strings.Replace(text, "LET End = ", `LET RpmOut <= SELECT Stdout FROM execve(argv=["x"])`+"\n      LET End = ", 1)
+			if gaps := artifactGaps(t, c, old); len(gaps) == 0 {
+				t.Error("a definition with a materialised execve passed")
 			}
 			extra := strings.Replace(text, "SELECT * FROM chain(", "SELECT 1 AS Extra FROM scope()\n\n      SELECT * FROM chain(", 1)
 			if gaps := artifactGaps(t, c, extra); len(gaps) == 0 {
