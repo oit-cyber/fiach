@@ -1525,3 +1525,18 @@ func TestLoad_RefusesBadInput(t *testing.T) {
 		t.Errorf("a refused load wrote %d nodes and %d edges", n, ed)
 	}
 }
+
+func TestLoad_RefusesTheSameZipTwice(t *testing.T) {
+	e := newLoadEnv(t)
+	ref := e.ref(buildZip(t, wsEng1, baseRows(t)), "WS-ENG-1")
+	if _, err := e.s.Load(e.input(ref, ref)); err == nil {
+		t.Fatal("the same zip twice was accepted: its rows count twice in one part")
+	}
+	if n, ed := e.totals(); n != 0 || ed != 0 {
+		t.Errorf("a refused load wrote %d nodes and %d edges", n, ed)
+	}
+	// Positive control: two different zips are accepted.
+	other := baseRows(t)
+	other[artifactSoftware] = ""
+	e.load(ref, e.ref(buildZip(t, wsEng1, other), "WS-ENG-1"))
+}

@@ -113,10 +113,17 @@ func (in LoadInput) check() error {
 	if _, clash := in.Zones.ByID(unknownZone); clash {
 		return fmt.Errorf("graph: the zone register uses the reserved zone ID %q", unknownZone)
 	}
+	seen := map[string]int{}
 	for i, c := range in.Collections {
 		if !evidence.IsSHA256Hex(c.ZipSHA256) {
 			return fmt.Errorf("graph: collection %d: the zip hash is not a lowercase hex SHA-256", i)
 		}
+		// One zip is one Collection: a second entry would add its rows to the
+		// same part again.
+		if first, dup := seen[c.ZipSHA256]; dup {
+			return fmt.Errorf("graph: collection %d: the same zip as collection %d", i, first)
+		}
+		seen[c.ZipSHA256] = i
 		if c.AssetID == "" {
 			return fmt.Errorf("graph: collection %d: no asset ID", i)
 		}
