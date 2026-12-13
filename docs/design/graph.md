@@ -299,7 +299,8 @@ Recommendation: A now, and an issue on graphdb for B.
 ## Commands
 
 - `fiach graph load -people P -customer RECORD -storekey K -store DIR
-  -inventory F -zones F -conduits F -evidence DIR -collections F -cve F`.
+  -inventory F -zones F -conduits F -evidence DIR -collections F -cve F
+  -cve-sig F -aliases F`.
   `-collections` is a CSV of `zip_sha256, asset_id` rows, one for each zip
   that `assess` stored. For each row, `graph load` reads the zip from the
   hash-checked evidence store and runs the same host identity check as
@@ -308,8 +309,8 @@ Recommendation: A now, and an issue on graphdb for B.
   `EvidenceRef` of the record that gave it.
 - `fiach graph paths -people P -customer RECORD -storekey K -store DIR
   -query reach-ot|blast|credential|conduit|vuln [-hops N] [-max N] -out FILE`:
-  JSON and Markdown, with the coverage section first. `blast` also takes
-  `-findings F` (the findings JSON from `assess`).
+  JSON and Markdown, with the coverage section first. `graph load` marks
+  each host that has a YARA finding, so `blast` needs no extra input.
 - `fiach cve build -cvelist DIR -out FILE` (release machine only).
 
 `graph` loads the customer chain first (`loadChain`, as in `plan`, `approve`
