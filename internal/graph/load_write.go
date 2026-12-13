@@ -244,6 +244,94 @@ func (s *Store) dropOtherConduits(kept map[[2]uint64]bool) error {
 	return nil
 }
 
+// partEdgeTypes are the edge types that hold a part for each collection.
+var partEdgeTypes = []string{EdgeFlowsTo, EdgeRemoteLogon, EdgeLoggedOn, EdgeInstalled}
+
+// storedEdge names a stored edge by type and end node IDs.
+type storedEdge struct {
+	typ      string
+	from, to uint64
+}
+
+// dropStaleParts makes the store hold, for each Collection of this load, the
+// parts that this load gives it and no other. A rerun of a zip can give
+// another Host or another peer key (a fixed claim, an inventory or zone
+// change), so the part of the Collection in an edge that the plan does not
+// hold is removed, and an edge with no part left is deleted. The
+// FROM_COLLECTION edges into the Collection from any Host but its own go too.
+// It runs while the Collections are open, so no query reads a half state.
+func (s *Store) dropStaleParts(p *plan, ids map[nodeID]uint64) error {
+	reloaded := map[string]bool{}
+	for _, cp := range p.collections {
+		reloaded[cp.key] = true
+	}
+	planned := map[storedEdge]map[string]*edgePart{}
+	for id, es := range p.edges {
+		if es.parts != nil {
+			planned[storedEdge{id.typ, ids[id.from], ids[id.to]}] = es.parts
+		}
+	}
+	for _, typ := range partEdgeTypes {
+		for _, e := range s.gs.GetEdgesByTypeForTenant(s.tenant, typ) {
+			if err := s.dropStalePartsOf(e, reloaded, planned[storedEdge{typ, e.FromNodeID, e.ToNodeID}]); err != nil {
+				return err
+			}
+		}
+	}
+	for _, cp := range p.collections {
+		in, err := s.gs.GetIncomingEdgesForTenant(ids[nodeID{LabelCollection, cp.key}], s.tenant)
+		if err != nil {
+			return errors.New("graph: read edges")
+		}
+		for _, e := range in {
+			if e.Type != EdgeFromCollection || e.FromNodeID == ids[cp.host] {
+				continue
+			}
+			if err := s.gs.DeleteEdgeForTenant(e.ID, s.tenant); err != nil {
+				return errors.New("graph: delete a stale FROM_COLLECTION edge")
+			}
+		}
+	}
+	return nil
+}
+
+// dropStalePartsOf removes from one stored edge the part of each reloaded
+// Collection that keep does not hold.
+func (s *Store) dropStalePartsOf(e *storage.Edge, reloaded map[string]bool, keep map[string]*edgePart) error {
+	raw, ok := e.Properties[partsProp]
+	if !ok {
+		return nil
+	}
+	parts, err := decodeParts(raw)
+	if err != nil {
+		return err
+	}
+	changed := false
+	for coll := range parts {
+		if _, kept := keep[coll]; reloaded[coll] && !kept {
+			delete(parts, coll)
+			changed = true
+		}
+	}
+	switch {
+	case !changed:
+		return nil
+	case len(parts) == 0:
+		if err := s.gs.DeleteEdgeForTenant(e.ID, s.tenant); err != nil {
+			return fmt.Errorf("graph: delete a stale %s edge", e.Type)
+		}
+		return nil
+	}
+	val, err := listValue(parts)
+	if err != nil {
+		return err
+	}
+	if err := s.gs.PatchEdgeForTenant(e.ID, map[string]storage.Value{partsProp: val}, nil, nil, s.tenant); err != nil {
+		return fmt.Errorf("graph: drop a stale part of a %s edge", e.Type)
+	}
+	return nil
+}
+
 // write follows the import mode of hunter-killer.md: collections open, the
 // data, then each collection complete with its coverage.
 func (s *Store) write(p *plan) error {
@@ -281,6 +369,9 @@ func (s *Store) write(p *plan) error {
 		}
 	}
 	if err := s.dropOtherConduits(conduits); err != nil {
+		return err
+	}
+	if err := s.dropStaleParts(p, ids); err != nil {
 		return err
 	}
 
