@@ -28,6 +28,8 @@ import (
 
 var now = time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
 
+func fixedClock(t time.Time) func() time.Time { return func() time.Time { return t } }
+
 func privKey(b byte) ed25519.PrivateKey {
 	return ed25519.NewKeyFromSeed(bytes.Repeat([]byte{b}, ed25519.SeedSize))
 }
@@ -137,22 +139,21 @@ func newFixture(t *testing.T) *fixture {
 		EvidenceHash: hex64("e"), ObservedAt: now.Add(-10 * time.Minute),
 		Proposed: detect.ActionKillProcess,
 	}
-	invHash := hex64("3")
 	raw, signed, err := plan.Build(plan.Input{
 		Findings: []detect.Finding{f}, Host: host, Policy: policy.Policy{Live: true}, Now: now,
 		ToolVersion: "fiach-test", ZipSHA256: hex64("1"), CollectorSHA256: hex64("2"),
-		InventorySHA256: invHash, CustomerID: "acme-water", CustomerSHA256: hex64("6"),
+		InventorySHA256: inv.SHA256(), CustomerID: "acme-water", CustomerSHA256: hex64("6"),
 		People: people, Rand: rand.NewChaCha8([32]byte{1}),
 	}, kOp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return finish(t, people, inv, invHash, raw, signed, true)
+	return finish(t, people, inv, raw, signed, true)
 }
 
 // finish logs the proposals when withProposals is set, signs a token and
 // fills the Config.
-func finish(t *testing.T, people *approval.People, inv *asset.Inventory, invHash string, raw []byte, signed plan.Signed, withProposals bool) *fixture {
+func finish(t *testing.T, people *approval.People, inv *asset.Inventory, raw []byte, signed plan.Signed, withProposals bool) *fixture {
 	t.Helper()
 	logPath := filepath.Join(t.TempDir(), "action.log")
 	if withProposals {
@@ -180,9 +181,9 @@ func finish(t *testing.T, people *approval.People, inv *asset.Inventory, invHash
 	sink := &counting{inner: DryRunSink{}}
 	return &fixture{
 		cfg: Config{
-			Plan: raw, Token: tok, People: people, Inventory: inv, InventorySHA256: invHash,
+			Plan: raw, Token: tok, People: people, Inventory: inv,
 			CustomerID: signed.Body.CustomerID, CustomerSHA256: signed.Body.CustomerSHA256,
-			LogPath: logPath, LogKey: kLog, Sink: sink, Now: now,
+			LogPath: logPath, LogKey: kLog, Sink: sink, Now: fixedClock(now),
 		},
 		sink: sink, item: it, signed: signed, req: req,
 	}
@@ -282,7 +283,7 @@ func TestExecute_ReplayRefused(t *testing.T) {
 
 func TestExecute_NoProposalRefused(t *testing.T) {
 	fx := newFixture(t)
-	other := finish(t, fx.cfg.People, fx.cfg.Inventory, fx.cfg.InventorySHA256, fx.cfg.Plan, fx.signed, false)
+	other := finish(t, fx.cfg.People, fx.cfg.Inventory, fx.cfg.Plan, fx.signed, false)
 	if _, err := Execute(context.Background(), other.cfg); !errors.Is(err, ErrNoLogInit) {
 		t.Fatalf("missing log: err = %v, want ErrNoLogInit", err)
 	}
@@ -316,8 +317,12 @@ func TestExecute_PeopleListChanged(t *testing.T) {
 
 func TestExecute_InventoryHashChanged(t *testing.T) {
 	fx := newFixture(t)
-	fx.cfg.InventorySHA256 = hex64("4")
-	_, err := Execute(context.Background(), fx.cfg)
+	inv, _, err := asset.Load(strings.NewReader(inventoryCSV + "\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.cfg.Inventory = inv
+	_, err = Execute(context.Background(), fx.cfg)
 	if !errors.Is(err, ErrHashMismatch) || !strings.Contains(err.Error(), "inventory_sha256") {
 		t.Fatalf("err = %v, want ErrHashMismatch naming inventory_sha256", err)
 	}
@@ -385,7 +390,7 @@ func TestExecute_OTInInventoryRefused(t *testing.T) {
 	body := plan.Body{
 		Format: plan.Format, PlanID: strings.Repeat("c", 32), CreatedAt: now,
 		OperatorKeyID: envelope.KeyID(pubOf(kOp)), ToolVersion: "fiach-test",
-		ZipSHA256: hex64("1"), CollectorSHA256: hex64("2"), InventorySHA256: hex64("3"),
+		ZipSHA256: hex64("1"), CollectorSHA256: hex64("2"), InventorySHA256: inv.SHA256(),
 		PeopleSHA256: people.SHA256(), CustomerID: "acme-water", CustomerSHA256: hex64("6"),
 		PolicyHash: hex64("5"),
 		Items: []plan.Item{{
@@ -403,7 +408,7 @@ func TestExecute_OTInInventoryRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fx := finish(t, people, inv, hex64("3"), raw, signed, true)
+	fx := finish(t, people, inv, raw, signed, true)
 	// Positive control: the same fixture with an IT asset passes (see the happy test),
 	// and here the token itself verifies, so only CheckAsset can refuse.
 	if _, err := approval.Verify(fx.cfg.Token, people, fx.req, signed.Operator, now); err != nil {
@@ -579,7 +584,7 @@ func TestDeliver_IntentWriteFailureNeverCallsSink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := deliver(context.Background(), fx.cfg, open, tok, fx.signed, fx.item); err != nil {
+	if _, err := deliver(context.Background(), fx.cfg, open, tok, fx.signed, fx.item, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := open.Close(); err != nil {
@@ -595,7 +600,7 @@ func TestDeliver_IntentWriteFailureNeverCallsSink(t *testing.T) {
 	if err := closed.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := deliver(context.Background(), fx.cfg, closed, tok, fx.signed, fx.item); err == nil {
+	if _, err := deliver(context.Background(), fx.cfg, closed, tok, fx.signed, fx.item, now); err == nil {
 		t.Fatal("deliver succeeded with a closed log")
 	}
 	if fx.sink.calls != 1 {
@@ -648,7 +653,7 @@ func TestExecute_ProposalMustMatchPlanAndVerdict(t *testing.T) {
 		"no plan hash":    {RequestID: reqID, Verdict: "needs-approval"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			fx := finish(t, base.cfg.People, base.cfg.Inventory, base.cfg.InventorySHA256, base.cfg.Plan, base.signed, false)
+			fx := finish(t, base.cfg.People, base.cfg.Inventory, base.cfg.Plan, base.signed, false)
 			l := openLog(t, fx.cfg)
 			if _, err := l.Append(actionlog.KindProposal, now, p); err != nil {
 				t.Fatal(err)
@@ -704,7 +709,7 @@ func TestScanLog_SkipsInitAtSeqOne(t *testing.T) {
 // the entry that firstEntry appends (nil: no init at all).
 func logWithout(t *testing.T, base *fixture, first func(*actionlog.Log)) *fixture {
 	t.Helper()
-	fx := finish(t, base.cfg.People, base.cfg.Inventory, base.cfg.InventorySHA256, base.cfg.Plan, base.signed, false)
+	fx := finish(t, base.cfg.People, base.cfg.Inventory, base.cfg.Plan, base.signed, false)
 	l, err := actionlog.Open(fx.cfg.LogPath, kLog)
 	if err != nil {
 		t.Fatal(err)
@@ -842,7 +847,7 @@ func TestExecute_SinkClosesLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	fx.cfg.Sink = closingSink{log: l}
-	_, err = deliver(context.Background(), fx.cfg, l, tok, fx.signed, fx.item)
+	_, err = deliver(context.Background(), fx.cfg, l, tok, fx.signed, fx.item, now)
 	if !errors.Is(err, ErrSinkFailed) {
 		t.Fatalf("err = %v, want ErrSinkFailed", err)
 	}
@@ -851,5 +856,106 @@ func TestExecute_SinkClosesLog(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "secret") {
 		t.Errorf("error carries sink text: %v", err)
+	}
+}
+
+// tickingClock returns t, t+1s, t+2s and so on, and counts its calls.
+type tickingClock struct{ n int }
+
+func (c *tickingClock) Now() time.Time {
+	c.n++
+	return now.Add(time.Duration(c.n-1) * time.Second)
+}
+
+// clockSink records the clock count when Send runs.
+type clockSink struct {
+	clock       *tickingClock
+	callsAtSend int
+	calls       int
+}
+
+func (s *clockSink) Send(context.Context, Action) (Outcome, error) {
+	s.calls++
+	s.callsAtSend = s.clock.n
+	return Outcome{}, nil
+}
+
+func (s *clockSink) DryRun() bool { return true }
+
+func TestExecute_ResultTimeAfterSend(t *testing.T) {
+	fx := newFixture(t)
+	clock := &tickingClock{}
+	sink := &clockSink{clock: clock}
+	fx.cfg.Now, fx.cfg.Sink = clock.Now, sink
+	if _, err := Execute(context.Background(), fx.cfg); err != nil {
+		t.Fatal(err)
+	}
+	es := readLog(t, fx.cfg.LogPath)
+	intent, result := es[len(es)-2], es[len(es)-1]
+	if intent.Kind != actionlog.KindIntent || result.Kind != actionlog.KindResult {
+		t.Fatalf("kinds = %v", kinds(es))
+	}
+	if !result.Time.After(intent.Time) {
+		t.Errorf("result time %v is not after intent time %v", result.Time, intent.Time)
+	}
+	// The clock reading seen when Send ran is callsAtSend-1 seconds from now.
+	seen := now.Add(time.Duration(sink.callsAtSend-1) * time.Second)
+	if !result.Time.After(seen) {
+		t.Errorf("result time %v is not after the clock at Send %v", result.Time, seen)
+	}
+}
+
+func TestExecute_IntentWithOtherPlanHashStillRefused(t *testing.T) {
+	// Control: without the extra intent the run reaches the sink.
+	ctl := newFixture(t)
+	if _, err := Execute(context.Background(), ctl.cfg); err != nil {
+		t.Fatal(err)
+	}
+	if ctl.sink.calls != 1 {
+		t.Fatalf("control sink calls = %d, want 1", ctl.sink.calls)
+	}
+	fx := newFixture(t)
+	l := openLog(t, fx.cfg)
+	if _, err := l.Append(actionlog.KindIntent, now, Intent{RequestID: fx.item.RequestID, PlanHash: hex64("9")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Execute(context.Background(), fx.cfg); !errors.Is(err, ErrAlreadyUsed) {
+		t.Fatalf("err = %v, want ErrAlreadyUsed", err)
+	}
+	if fx.sink.calls != 0 {
+		t.Errorf("sink calls = %d, want 0", fx.sink.calls)
+	}
+}
+
+func TestExecute_NilClockRefused(t *testing.T) {
+	fx := newFixture(t)
+	before, err := os.ReadFile(fx.cfg.LogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.cfg.Now = nil
+	if _, err := Execute(context.Background(), fx.cfg); err == nil || !strings.Contains(err.Error(), "Config.Now is nil") {
+		t.Fatalf("err = %v, want a nil-clock error", err)
+	}
+	after, err := os.ReadFile(fx.cfg.LogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Error("log changed with a nil clock")
+	}
+	if fx.sink.calls != 0 {
+		t.Errorf("sink calls = %d, want 0", fx.sink.calls)
+	}
+	// Control: the same config with a clock reaches the sink.
+	fx.cfg.Now = fixedClock(now)
+	if _, err := Execute(context.Background(), fx.cfg); err != nil {
+		t.Fatal(err)
+	}
+	if fx.sink.calls != 1 {
+		t.Errorf("control sink calls = %d, want 1", fx.sink.calls)
 	}
 }

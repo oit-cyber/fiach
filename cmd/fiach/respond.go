@@ -80,9 +80,9 @@ func runRespond(args []string, stdout, stderr io.Writer, now func() time.Time) (
 	}
 
 	out, err := respond.Execute(context.Background(), respond.Config{
-		Plan: rawPlan, Token: rawToken, People: chain.People, Inventory: inv, InventorySHA256: sha256Hex(invBytes),
+		Plan: rawPlan, Token: rawToken, People: chain.People, Inventory: inv,
 		CustomerID: chain.Customer.CustomerID, CustomerSHA256: chain.RecordSHA256,
-		LogPath: f.actionLog, LogKey: logKey, Sink: respondSink, Now: now().UTC(),
+		LogPath: f.actionLog, LogKey: logKey, Sink: respondSink, Now: func() time.Time { return now().UTC() },
 	})
 	if err != nil {
 		// A failed run may have changed the log. Print the head first, so the

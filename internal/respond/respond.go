@@ -139,16 +139,15 @@ type Result struct {
 
 // Config is everything Execute needs.
 type Config struct {
-	Plan, Token     []byte
-	People          *approval.People
-	Inventory       *asset.Inventory
-	InventorySHA256 string
+	Plan, Token []byte
+	People      *approval.People
+	Inventory   *asset.Inventory
 	// CustomerID and CustomerSHA256 come from the verified customer record.
 	CustomerID, CustomerSHA256 string
 	LogPath                    string
 	LogKey                     ed25519.PrivateKey
 	Sink                       Sink
-	Now                        time.Time
+	Now                        func() time.Time
 }
 
 // Execute runs the checks in order, then writes the intent, calls the sink
@@ -163,6 +162,11 @@ func Execute(ctx context.Context, cfg Config) (_ Outcome, err error) {
 	if cfg.People == nil || cfg.Inventory == nil || cfg.Sink == nil {
 		return Outcome{}, errors.New("respond: config lacks people, inventory or sink")
 	}
+	// No fallback to time.Now: a silent clock choice would hide a wiring fault
+	// in a signed log. Refused before any read or write of the log.
+	if cfg.Now == nil {
+		return Outcome{}, errors.New("respond: Config.Now is nil")
+	}
 	// First, so that a wrong key never reads or writes the log.
 	if len(cfg.LogKey) != ed25519.PrivateKeySize || !ed25519.PublicKey(cfg.LogKey[ed25519.SeedSize:]).Equal(cfg.People.LogKey()) {
 		return Outcome{}, errors.New("respond: log key is not the log key of the people list")
@@ -174,7 +178,7 @@ func Execute(ctx context.Context, cfg Config) (_ Outcome, err error) {
 	if signed.Body.PeopleSHA256 != cfg.People.SHA256() {
 		return Outcome{}, fmt.Errorf("%w: people_sha256", ErrHashMismatch)
 	}
-	if signed.Body.InventorySHA256 != cfg.InventorySHA256 {
+	if signed.Body.InventorySHA256 != cfg.Inventory.SHA256() {
 		return Outcome{}, fmt.Errorf("%w: inventory_sha256", ErrHashMismatch)
 	}
 	if signed.Body.CustomerID != cfg.CustomerID {
@@ -184,6 +188,9 @@ func Execute(ctx context.Context, cfg Config) (_ Outcome, err error) {
 		return Outcome{}, fmt.Errorf("%w: customer_sha256", ErrHashMismatch)
 	}
 
+	// One reading serves the token check and the intent. The result entry
+	// takes a new reading after Send, so it never predates the send.
+	stamp := cfg.Now()
 	requestID, err := tokenRequestID(cfg)
 	if err != nil {
 		return Outcome{}, err
@@ -192,7 +199,7 @@ func Execute(ctx context.Context, cfg Config) (_ Outcome, err error) {
 	if err != nil {
 		return Outcome{}, err
 	}
-	tok, err := approval.Verify(cfg.Token, cfg.People, want, signed.Operator, cfg.Now)
+	tok, err := approval.Verify(cfg.Token, cfg.People, want, signed.Operator, stamp)
 	if err != nil {
 		return Outcome{}, err
 	}
@@ -216,7 +223,7 @@ func Execute(ctx context.Context, cfg Config) (_ Outcome, err error) {
 	if err != nil {
 		return Outcome{}, fmt.Errorf("respond: open action log: %w", err)
 	}
-	out, err := deliver(ctx, cfg, l, tok, signed, item)
+	out, err := deliver(ctx, cfg, l, tok, signed, item, stamp)
 	// The log must close cleanly, or the entries may not be on disk.
 	if cerr := l.Close(); cerr != nil {
 		err = errors.Join(err, fmt.Errorf("respond: close action log: %w", cerr))
@@ -224,7 +231,7 @@ func Execute(ctx context.Context, cfg Config) (_ Outcome, err error) {
 	return out, err
 }
 
-func deliver(ctx context.Context, cfg Config, l *actionlog.Log, tok approval.Token, signed plan.Signed, item plan.Item) (Outcome, error) {
+func deliver(ctx context.Context, cfg Config, l *actionlog.Log, tok approval.Token, signed plan.Signed, item plan.Item, intentAt time.Time) (Outcome, error) {
 	// A sink that does not say it is a dry run is recorded as a real one.
 	d, ok := cfg.Sink.(interface{ DryRun() bool })
 	dry := ok && d.DryRun()
@@ -232,7 +239,7 @@ func deliver(ctx context.Context, cfg Config, l *actionlog.Log, tok approval.Tok
 		RequestID: item.RequestID, PlanHash: signed.Hash, TokenSHA256: tok.SHA256,
 		ApproverKeyID: tok.ApproverKeyID, ChangeTicket: tok.ChangeTicket, DryRun: dry,
 	}
-	intentHead, err := l.Append(actionlog.KindIntent, cfg.Now, intent)
+	intentHead, err := l.Append(actionlog.KindIntent, intentAt, intent)
 	if err != nil {
 		return Outcome{}, fmt.Errorf("respond: write intent: %w", err)
 	}
@@ -243,7 +250,7 @@ func deliver(ctx context.Context, cfg Config, l *actionlog.Log, tok approval.Tok
 		out = Outcome{}
 	}
 	out.Delivery = res.Delivery
-	head, appendErr := l.Append(actionlog.KindResult, cfg.Now, res)
+	head, appendErr := l.Append(actionlog.KindResult, cfg.Now(), res)
 	// The log changed even when the run failed, and the change ticket needs
 	// the head. It is the last entry that was written.
 	out.Head = intentHead
