@@ -139,7 +139,19 @@ func TestDecide(t *testing.T) {
 			if d.Verdict != r.want || d.Reason != r.reason {
 				t.Fatalf("Decide = %v/%s, want %v/%s", d.Verdict, d.Reason, r.want, r.reason)
 			}
+			// Every row also checks the table, so VerdictFor cannot drift from Decide.
+			if v, ok := VerdictFor(d.Reason); !ok || v != d.Verdict {
+				t.Fatalf("VerdictFor(%s) = %v/%v, want %v/true", d.Reason, v, ok, d.Verdict)
+			}
 		})
+	}
+}
+
+func TestVerdictFor_Unknown(t *testing.T) {
+	for _, r := range []Reason{"", "no-such-reason", "ALL-CHECKS-PASSED", "stop-switch "} {
+		if v, ok := VerdictFor(r); ok {
+			t.Errorf("VerdictFor(%q) = %v/true, want false", r, v)
+		}
 	}
 }
 
