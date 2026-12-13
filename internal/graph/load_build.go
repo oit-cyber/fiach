@@ -37,8 +37,9 @@ func newLoader(in LoadInput) *loader {
 	return &loader{in: in, p: newPlan(), products: map[string]cve.Product{}, contradictions: map[string]*contradiction{}}
 }
 
-// build reads every input and the bundle. It writes nothing to the graph.
-func (l *loader) build() (*plan, LoadSummary, error) {
+// build reads every input, the bundle and the stored software. It writes
+// nothing to the graph.
+func (l *loader) build(s *Store) (*plan, LoadSummary, error) {
 	l.addZones()
 	if err := l.addInventory(); err != nil {
 		return nil, LoadSummary{}, err
@@ -49,7 +50,7 @@ func (l *loader) build() (*plan, LoadSummary, error) {
 		}
 	}
 	l.markContradicted()
-	if err := l.addMatches(); err != nil {
+	if err := l.addMatches(s); err != nil {
 		return nil, LoadSummary{}, err
 	}
 	for id := range l.p.nodes {

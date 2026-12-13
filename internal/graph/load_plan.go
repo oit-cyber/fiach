@@ -53,6 +53,10 @@ type plan struct {
 	nodes       map[nodeID]map[string]storage.Value
 	edges       map[edgeID]*edgeSpec
 	collections []*collectionPlan
+	// meta is the CVE Meta node. Write puts it after every AFFECTED_BY edge:
+	// a Software node counts as checked only when its cve_commit equals the
+	// commit of Meta, so a stop before Meta trusts no new result.
+	meta map[string]storage.Value
 }
 
 func newPlan() *plan {

@@ -91,7 +91,7 @@ func (s *Store) Load(in LoadInput) (LoadSummary, error) {
 	if err := in.check(); err != nil {
 		return LoadSummary{}, err
 	}
-	p, sum, err := newLoader(in).build()
+	p, sum, err := newLoader(in).build(s)
 	if err != nil {
 		return LoadSummary{}, err
 	}

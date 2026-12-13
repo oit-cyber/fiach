@@ -23,13 +23,59 @@ type productMatch struct {
 	match    cve.Match
 }
 
-// addMatches matches every product against the bundle. It holds the matches
-// in memory and adds them to the plan only after Each returns nil, because
-// Each knows that the bytes are the verified bytes only at the end. A load
-// with no bundle makes no match and no Meta node.
-func (l *loader) addMatches() error {
+// addStoredProducts adds the Software that the store holds and that a
+// complete Collection installed, so that a load with a bundle checks them
+// again. An INSTALLED edge with no parts is the inventory firmware: the
+// inventory of this load already supplies it.
+func (l *loader) addStoredProducts(s *Store) error {
+	done, err := s.completeCollections()
+	if err != nil {
+		return err
+	}
+	seen := map[uint64]bool{}
+	for _, e := range s.gs.GetEdgesByTypeForTenant(s.tenant, EdgeInstalled) {
+		raw, hasParts := e.Properties[partsProp]
+		if !hasParts || seen[e.ToNodeID] {
+			continue
+		}
+		parts, err := decodeParts(raw)
+		if err != nil {
+			return err
+		}
+		if !slices.ContainsFunc(slices.Collect(maps.Keys(parts)), func(c string) bool { return done[c] }) {
+			continue
+		}
+		seen[e.ToNodeID] = true
+		n, err := s.gs.GetNodeForTenant(e.ToNodeID, s.tenant)
+		if err != nil {
+			return errors.New("graph: read a Software node")
+		}
+		var p cve.Product
+		var key string
+		for name, dst := range map[string]*string{keyProperty: &key, "source": &p.Source, "vendor": &p.Vendor, "name": &p.Name, "version": &p.Version} {
+			if *dst, err = n.Properties[name].AsString(); err != nil {
+				return errors.New("graph: a Software node has a bad property")
+			}
+		}
+		l.products[key] = p
+	}
+	return nil
+}
+
+// addMatches matches every product against the bundle: the products of this
+// load and the stored software of the complete Collections. It holds the
+// matches in memory and adds them to the plan only after Each returns nil,
+// because Each knows that the bytes are the verified bytes only at the end.
+// Each checked Software node and each AFFECTED_BY edge carries the bundle's
+// commit, and the Meta node comes last (see plan.meta), so that a reader
+// trusts a result only when the commit of the Software equals the commit of
+// Meta. A load with no bundle makes no match and writes no Meta node.
+func (l *loader) addMatches(s *Store) error {
 	if l.in.Bundle == nil {
 		return nil
+	}
+	if err := l.addStoredProducts(s); err != nil {
+		return err
 	}
 	keys := slices.Sorted(maps.Keys(l.products))
 	products := make([]cve.Product, len(keys))
@@ -43,12 +89,11 @@ func (l *loader) addMatches() error {
 	var matches []productMatch
 	end, err := l.in.Bundle.Each(func(rec cve.Record) error {
 		for _, i := range index.Candidates(rec) {
-			key := keys[i]
 			m, ok := cve.MatchRecord(rec, products[i], l.in.Aliases)
 			if !ok {
 				continue
 			}
-			matches = append(matches, productMatch{software: key, cve: rec.ID, match: m})
+			matches = append(matches, productMatch{software: keys[i], cve: rec.ID, match: m})
 			infos[rec.ID] = cveInfo{
 				solutions:   slices.Clone(rec.Solutions),
 				workarounds: slices.Clone(rec.Workarounds),
@@ -60,6 +105,10 @@ func (l *loader) addMatches() error {
 	if err != nil {
 		return fmt.Errorf("graph: read CVE bundle: %w", err)
 	}
+	if end.End == "" || end.Commit == "" {
+		return errors.New("graph: the CVE bundle gave no end record or no commit")
+	}
+	commit := storage.StringValue(end.Commit)
 
 	for _, id := range slices.Sorted(maps.Keys(infos)) {
 		info := infos[id]
@@ -70,24 +119,26 @@ func (l *loader) addMatches() error {
 			"references":  mustList(nonNil(info.references)),
 		})
 	}
+	for _, key := range keys {
+		l.p.node(LabelSoftware, key, map[string]storage.Value{"cve_commit": commit})
+	}
 	for _, m := range matches {
 		from := nodeID{LabelSoftware, m.software}
 		to := nodeID{LabelVulnerability, Key(LabelVulnerability, m.cve)}
 		l.p.plainEdge(EdgeAffectedBy, from, to, map[string]storage.Value{
-			"match":    storage.StringValue(m.match.Status),
-			"rule":     storage.StringValue(m.match.Rule),
-			"fixed_in": mustList(nonNil(m.match.FixedIn)),
+			"match":      storage.StringValue(m.match.Status),
+			"rule":       storage.StringValue(m.match.Rule),
+			"fixed_in":   mustList(nonNil(m.match.FixedIn)),
+			"cve_id":     storage.StringValue(m.cve),
+			"cve_commit": commit,
 		})
 	}
-	if end.End == "" {
-		return errors.New("graph: the CVE bundle gave no end record")
-	}
-	l.p.node(LabelMeta, Key(LabelMeta, "cve"), map[string]storage.Value{
-		"commit":   storage.StringValue(end.Commit),
+	l.p.meta = map[string]storage.Value{
+		"commit":   commit,
 		"date":     storage.StringValue(end.Date),
 		"records":  storage.IntValue(int64(end.Records)),
 		"unparsed": storage.IntValue(int64(end.Unparsed)),
-	})
+	}
 	l.sum.CVE = true
 	l.sum.Vulnerabilities = len(infos)
 	return nil

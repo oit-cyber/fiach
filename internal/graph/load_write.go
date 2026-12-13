@@ -300,6 +300,11 @@ func (s *Store) write(p *plan) error {
 	}
 	// One write per Collection sets the coverage and the status together, so
 	// no reader sees coverage on an open Collection or a complete one without.
+	if p.meta != nil {
+		if _, err := nw.put(LabelMeta, Key(LabelMeta, "cve"), p.meta); err != nil {
+			return err
+		}
+	}
 	for _, cp := range p.collections {
 		props := maps.Clone(cp.coverage)
 		props["status"] = storage.StringValue(statusComplete)

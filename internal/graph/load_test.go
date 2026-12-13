@@ -572,8 +572,19 @@ func TestLoad_ITTaggedAssetInOTZoneIsOT(t *testing.T) {
 // bundleFile writes a signed bundle of records and returns its open handle.
 func bundleFile(t testing.TB, records ...string) (*cve.Bundle, string, []byte) {
 	t.Helper()
+	return bundleAt(t, commitOne, records...)
+}
+
+const (
+	commitOne = "0123456789abcdef0123456789abcdef01234567"
+	commitTwo = "89abcdef0123456789abcdef0123456789abcdef"
+)
+
+// bundleAt writes a signed bundle that names commit.
+func bundleAt(t testing.TB, commit string, records ...string) (*cve.Bundle, string, []byte) {
+	t.Helper()
 	plain := strings.Join(records, "\n") + "\n" +
-		fmt.Sprintf(`{"end":"fiach.cve.v1","records":%d,"commit":"0123456789abcdef0123456789abcdef01234567","date":"2099-04-05T00:00:00Z","unparsed":0}`, len(records)) + "\n"
+		fmt.Sprintf(`{"end":"fiach.cve.v1","records":%d,"commit":%q,"date":"2099-04-05T00:00:00Z","unparsed":0}`, len(records), commit) + "\n"
 	var gz bytes.Buffer
 	w := gzip.NewWriter(&gz)
 	if _, err := w.Write([]byte(plain)); err != nil {
@@ -630,6 +641,9 @@ func TestLoad_SoftwareMatchesBundle(t *testing.T) {
 	for _, ed := range e.edges(EdgeAffectedBy) {
 		from, to := e.endpoints(ed)
 		got[str(from.Properties, "name")+" -> "+str(to.Properties, "id")] = hit{str(ed.Properties, "match"), str(ed.Properties, "rule")}
+		if str(ed.Properties, "cve_commit") != commitOne || str(ed.Properties, "cve_id") != str(to.Properties, "id") {
+			t.Errorf("AFFECTED_BY edge carries cve_commit %q, cve_id %q", str(ed.Properties, "cve_commit"), str(ed.Properties, "cve_id"))
+		}
 		if str(to.Properties, "id") == "CVE-2099-0100" {
 			if fixed := listOf[string](t, ed.Properties, "fixed_in"); !slices.Equal(fixed, []string{"2.0.0"}) {
 				t.Errorf("fixed_in = %v", fixed)
@@ -730,6 +744,159 @@ func TestLoad_FirmwareEdgeCarriesInventoryRef(t *testing.T) {
 		in.InventorySHA256 = ""
 		if _, err := e.s.Load(in); err != nil {
 			t.Fatalf("Load: %v", err)
+		}
+	})
+}
+
+// cveOf returns the trusted CVE result of the Software node of a collected
+// product (source windows.programs, publisher Example Software).
+func (e *loadEnv) cveOf(name, version string) CVEResult {
+	e.t.Helper()
+	sw := e.node(LabelSoftware, "windows.programs", "Example Software", name, version)
+	if sw == nil {
+		e.t.Fatalf("no Software node %s %s", name, version)
+	}
+	res, err := e.s.CVEResultOf(sw.ID)
+	if err != nil {
+		e.t.Fatalf("CVEResultOf: %v", err)
+	}
+	return res
+}
+
+func cveIDs(r CVEResult) []string {
+	var ids []string
+	for _, m := range r.Matches {
+		ids = append(ids, m.CVE)
+	}
+	return ids
+}
+
+func TestLoad_CVEResultIsTiedToItsBundle(t *testing.T) {
+	zipRows := baseRows
+	t.Run("a nil bundle after a bundle leaves new software not checked", func(t *testing.T) {
+		e := newLoadEnv(t)
+		b1, _, _ := bundleAt(t, commitOne, recEditor, recViewer)
+		in := e.input(e.ref(buildZip(t, wsEng1, zipRows(t)), "WS-ENG-1"))
+		in.Bundle = b1
+		if _, err := e.s.Load(in); err != nil {
+			t.Fatal(err)
+		}
+		if r := e.cveOf("Example Editor", "1.5.0"); !r.Checked || !slices.Equal(cveIDs(r), []string{"CVE-2099-0100"}) || r.Commit != commitOne {
+			t.Fatalf("control: result = %+v, want checked with CVE-2099-0100", r)
+		}
+		// A second zip brings new software. The load has no bundle.
+		rows := zipRows(t)
+		rows[artifactSoftware] = `{"Source":"windows.programs","Publisher":"Example Software","Name":"Example Newcomer","Version":"1.0.0"}` + "\n"
+		e.load(e.ref(buildZip(t, wsEng1, rows), "WS-ENG-1"))
+		if r := e.cveOf("Example Newcomer", "1.0.0"); r.Checked || len(r.Matches) != 0 {
+			t.Errorf("new software = %+v, want not checked: no bundle ever checked it", r)
+		}
+		if r := e.cveOf("Example Editor", "1.5.0"); !r.Checked {
+			t.Errorf("old software = %+v, want still checked against the same bundle", r)
+		}
+	})
+	t.Run("a newer bundle re-checks the old software", func(t *testing.T) {
+		e := newLoadEnv(t)
+		old, _, _ := bundleAt(t, commitOne, recViewer, recOther)
+		in := e.input(e.ref(buildZip(t, wsEng1, zipRows(t)), "WS-ENG-1"))
+		in.Bundle = old
+		if _, err := e.s.Load(in); err != nil {
+			t.Fatal(err)
+		}
+		if r := e.cveOf("Example Editor", "1.5.0"); !r.Checked || len(r.Matches) != 0 {
+			t.Fatalf("control: result = %+v, want checked with no match", r)
+		}
+		if r := e.cveOf("Example Viewer", "2019 R2"); !slices.Equal(cveIDs(r), []string{"CVE-2099-0101"}) {
+			t.Fatalf("control: viewer = %+v", r)
+		}
+		// The newer bundle lists the editor and no longer lists the viewer.
+		// No zip is in this load: the stored software is checked again.
+		fresh, _, _ := bundleAt(t, commitTwo, recEditor, recOther)
+		in = e.input()
+		in.Bundle = fresh
+		if _, err := e.s.Load(in); err != nil {
+			t.Fatal(err)
+		}
+		r := e.cveOf("Example Editor", "1.5.0")
+		if !r.Checked || r.Commit != commitTwo || !slices.Equal(cveIDs(r), []string{"CVE-2099-0100"}) {
+			t.Errorf("editor = %+v, want CVE-2099-0100 at the new commit", r)
+		}
+		// The stale edge stays in the store and is never trusted.
+		v := e.cveOf("Example Viewer", "2019 R2")
+		if !v.Checked || len(v.Matches) != 0 {
+			t.Errorf("viewer = %+v, want checked at the new commit with no match", v)
+		}
+		stale := 0
+		for _, ed := range e.edges(EdgeAffectedBy) {
+			if str(ed.Properties, "cve_commit") == commitOne {
+				stale++
+			}
+		}
+		if stale == 0 {
+			t.Error("control: no stale AFFECTED_BY edge is left, so the test does not show that stale edges are ignored")
+		}
+	})
+	t.Run("a stop before Meta trusts no software for the new commit", func(t *testing.T) {
+		e := newLoadEnv(t)
+		b1, _, _ := bundleAt(t, commitOne, recEditor)
+		in := e.input(e.ref(buildZip(t, wsEng1, zipRows(t)), "WS-ENG-1"))
+		in.Bundle = b1
+		if _, err := e.s.Load(in); err != nil {
+			t.Fatal(err)
+		}
+		b2, _, _ := bundleAt(t, commitTwo, recEditor, recViewer)
+		injected := errors.New("injected after the edges")
+		e.s.afterData = func() error { return injected }
+		in.Bundle = b2
+		if _, err := e.s.Load(in); !errors.Is(err, injected) {
+			t.Fatalf("Load error = %v", err)
+		}
+		if meta := e.node(LabelMeta, "cve"); str(meta.Properties, "commit") != commitOne {
+			t.Fatalf("control: Meta commit = %q, want the old commit: Meta is written last", str(meta.Properties, "commit"))
+		}
+		stamped := 0
+		for _, sw := range e.nodes(LabelSoftware) {
+			if str(sw.Properties, "cve_commit") == commitTwo {
+				stamped++
+			}
+			if r, err := e.s.CVEResultOf(sw.ID); err != nil || (r.Checked && r.Commit == commitTwo) {
+				t.Errorf("software %q reads checked at the new commit before Meta: %+v (err %v)", str(sw.Properties, "name"), r, err)
+			}
+		}
+		if stamped == 0 {
+			t.Error("control: no software carries the new commit, so the stop came too early to prove anything")
+		}
+		// Positive control: the rerun without the stop makes them trusted.
+		e.s.afterData = nil
+		if _, err := e.s.Load(in); err != nil {
+			t.Fatal(err)
+		}
+		if r := e.cveOf("Example Viewer", "2019 R2"); !r.Checked || r.Commit != commitTwo {
+			t.Errorf("control: viewer = %+v", r)
+		}
+	})
+	t.Run("software of an open collection is not checked", func(t *testing.T) {
+		e := newLoadEnv(t)
+		ref := e.ref(buildZip(t, wsEng1, zipRows(t)), "WS-ENG-1")
+		injected := errors.New("injected")
+		e.s.afterData = func() error { return injected }
+		if _, err := e.s.Load(e.input(ref)); !errors.Is(err, injected) {
+			t.Fatal(err)
+		}
+		e.s.afterData = nil
+		b, _, _ := bundleAt(t, commitOne, recEditor, recPLC)
+		in := e.input() // no collection: the open one is not read again
+		in.Bundle = b
+		if _, err := e.s.Load(in); err != nil {
+			t.Fatal(err)
+		}
+		if r := e.cveOf("Example Editor", "1.5.0"); r.Checked {
+			t.Errorf("editor of an open collection = %+v, want not checked", r)
+		}
+		// Positive control: the inventory firmware is always checked.
+		plc := e.node(LabelSoftware, "inventory", "Example Controls", "exampleplc", "2.1.0")
+		if r, err := e.s.CVEResultOf(plc.ID); err != nil || !r.Checked || !slices.Equal(cveIDs(r), []string{"CVE-2099-0200"}) {
+			t.Errorf("control: firmware = %+v (err %v)", r, err)
 		}
 	})
 }
