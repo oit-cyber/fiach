@@ -37,21 +37,12 @@ type CVEResult struct {
 // CVEResultOf returns the CVE result of a Software node that Task 11 may
 // report. A Software node is trusted as checked only when its cve_basis
 // equals the basis of the Meta node, and an AFFECTED_BY edge is trusted only
-// when its own cve_basis equals it too. The basis covers the bundle commit,
+// when it holds a match for that basis. The basis covers the bundle commit,
 // the alias file and the matcher version. Anything else is stale: an older
 // basis wrote it, or a load stopped before it wrote Meta. Stale edges stay
 // in the store and are never read.
-func (s *Store) CVEResultOf(software uint64) (CVEResult, error) {
-	metas, err := s.gs.GetNodesByLabelForTenant(s.tenant, LabelMeta)
-	if err != nil {
-		return CVEResult{}, errors.New("graph: read the Meta node")
-	}
-	var meta *storage.Node
-	for _, m := range metas {
-		if key, err := m.Properties[keyProperty].AsString(); err == nil && key == Key(LabelMeta, "cve") {
-			meta = m
-		}
-	}
+func (v *View) CVEResultOf(software uint64) (CVEResult, error) {
+	meta := v.meta
 	if meta == nil {
 		return CVEResult{}, nil
 	}
@@ -63,7 +54,7 @@ func (s *Store) CVEResultOf(software uint64) (CVEResult, error) {
 	if err != nil || commit == "" {
 		return CVEResult{}, errors.New("graph: the Meta node has no commit")
 	}
-	sw, err := s.gs.GetNodeForTenant(software, s.tenant)
+	sw, err := v.s.gs.GetNodeForTenant(software, v.s.tenant)
 	if err != nil {
 		return CVEResult{}, errors.New("graph: read a Software node")
 	}
@@ -75,7 +66,7 @@ func (s *Store) CVEResultOf(software uint64) (CVEResult, error) {
 		return CVEResult{}, errors.New("graph: the Meta node has no date")
 	}
 	res := CVEResult{Checked: true, Commit: commit, Date: date}
-	edges, err := s.gs.GetOutgoingEdgesForTenant(software, s.tenant)
+	edges, err := v.s.gs.GetOutgoingEdgesForTenant(software, v.s.tenant)
 	if err != nil {
 		return CVEResult{}, errors.New("graph: read edges")
 	}
@@ -87,7 +78,7 @@ func (s *Store) CVEResultOf(software uint64) (CVEResult, error) {
 		if _, ok := e.Properties[matchProp(basis)]; !ok {
 			continue
 		}
-		m, err := s.cveMatch(e, basis)
+		m, err := v.s.cveMatch(e, basis)
 		if err != nil {
 			return CVEResult{}, err
 		}

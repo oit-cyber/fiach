@@ -204,6 +204,17 @@ func (e *loadEnv) loadBase(edit func(map[string]string)) LoadSummary {
 	return e.load(e.ref(buildZip(e.t, wsEng1, rows), "WS-ENG-1"))
 }
 
+// view takes a fresh View. A View is a snapshot, so a test that loads again
+// takes another.
+func (e *loadEnv) view() *View {
+	e.t.Helper()
+	v, err := e.s.View()
+	if err != nil {
+		e.t.Fatalf("View: %v", err)
+	}
+	return v
+}
+
 func (e *loadEnv) nodes(label string) []*storage.Node {
 	e.t.Helper()
 	ns, err := e.s.gs.GetNodesByLabelForTenant(e.s.tenant, label)
@@ -231,7 +242,7 @@ func (e *loadEnv) edges(typ string) []*storage.Edge {
 
 func (e *loadEnv) visible(typ string) []*storage.Edge {
 	e.t.Helper()
-	es, err := e.s.visibleEdges(typ)
+	es, err := e.view().visibleEdges(typ)
 	if err != nil {
 		e.t.Fatalf("visibleEdges(%s): %v", typ, err)
 	}
@@ -275,7 +286,7 @@ func (e *loadEnv) coverage(assetID string) HostCoverageView {
 
 func (e *loadEnv) coverageOf(n *storage.Node) HostCoverageView {
 	e.t.Helper()
-	cov, err := e.s.CoverageOf(n.ID)
+	cov, err := e.view().CoverageOf(n.ID)
 	if err != nil {
 		e.t.Fatalf("CoverageOf: %v", err)
 	}
@@ -736,7 +747,7 @@ func TestLoad_FirmwareEdgeCarriesInventoryRef(t *testing.T) {
 	e := newLoadEnv(t)
 	e.load()
 	plc := e.node(LabelHost, "PLC-1")
-	edges, err := e.s.VisibleOutgoing(plc.ID, EdgeInstalled)
+	edges, err := e.view().VisibleOutgoing(plc.ID, EdgeInstalled)
 	if err != nil || len(edges) != 1 {
 		t.Fatalf("INSTALLED edges of PLC-1 = %d (err %v), want 1", len(edges), err)
 	}
@@ -799,7 +810,7 @@ func (e *loadEnv) cveOf(name, version string) CVEResult {
 	if sw == nil {
 		e.t.Fatalf("no Software node %s %s", name, version)
 	}
-	res, err := e.s.CVEResultOf(sw.ID)
+	res, err := e.view().CVEResultOf(sw.ID)
 	if err != nil {
 		e.t.Fatalf("CVEResultOf: %v", err)
 	}
@@ -909,7 +920,7 @@ func TestLoad_CVEResultIsTiedToItsBundle(t *testing.T) {
 			if str(sw.Properties, "cve_basis") == basisOf(commitTwo) {
 				stamped++
 			}
-			if r, err := e.s.CVEResultOf(sw.ID); err != nil || (r.Checked && r.Commit == commitTwo) {
+			if r, err := e.view().CVEResultOf(sw.ID); err != nil || (r.Checked && r.Commit == commitTwo) {
 				t.Errorf("software %q reads checked at the new commit before Meta: %+v (err %v)", str(sw.Properties, "name"), r, err)
 			}
 		}
@@ -940,7 +951,7 @@ func TestLoad_CVEResultIsTiedToItsBundle(t *testing.T) {
 		if r := e.cveOf("Example Editor", "1.5.0"); r.Checked {
 			t.Fatalf("control: editor = %+v, want not checked before the stop", r)
 		}
-		if r, err := e.s.CVEResultOf(firmware.ID); err != nil || r.Checked {
+		if r, err := e.view().CVEResultOf(firmware.ID); err != nil || r.Checked {
 			t.Fatalf("control: firmware = %+v (err %v), want not checked before the stop", r, err)
 		}
 		// The same bundle again, stopped after the edges: Meta would not change,
@@ -956,7 +967,7 @@ func TestLoad_CVEResultIsTiedToItsBundle(t *testing.T) {
 		if r := e.cveOf("Example Editor", "1.5.0"); r.Checked {
 			t.Errorf("editor = %+v, want not checked: the load stopped before the stamps", r)
 		}
-		if r, err := e.s.CVEResultOf(firmware.ID); err != nil || r.Checked {
+		if r, err := e.view().CVEResultOf(firmware.ID); err != nil || r.Checked {
 			t.Errorf("firmware = %+v (err %v), want not checked: the load stopped before the stamps", r, err)
 		}
 		// Positive control: the rerun without the stop checks both.
@@ -967,7 +978,7 @@ func TestLoad_CVEResultIsTiedToItsBundle(t *testing.T) {
 		if r := e.cveOf("Example Editor", "1.5.0"); !r.Checked || !slices.Equal(cveIDs(r), []string{"CVE-2099-0100"}) {
 			t.Errorf("control: editor = %+v", r)
 		}
-		if r, err := e.s.CVEResultOf(firmware.ID); err != nil || !r.Checked || !slices.Equal(cveIDs(r), []string{"CVE-2099-0200"}) {
+		if r, err := e.view().CVEResultOf(firmware.ID); err != nil || !r.Checked || !slices.Equal(cveIDs(r), []string{"CVE-2099-0200"}) {
 			t.Errorf("control: firmware = %+v (err %v)", r, err)
 		}
 	})
@@ -991,7 +1002,7 @@ func TestLoad_CVEResultIsTiedToItsBundle(t *testing.T) {
 		}
 		// Positive control: the inventory firmware is always checked.
 		plc := e.node(LabelSoftware, "inventory", "Example Controls", "exampleplc", "2.1.0")
-		if r, err := e.s.CVEResultOf(plc.ID); err != nil || !r.Checked || !slices.Equal(cveIDs(r), []string{"CVE-2099-0200"}) {
+		if r, err := e.view().CVEResultOf(plc.ID); err != nil || !r.Checked || !slices.Equal(cveIDs(r), []string{"CVE-2099-0200"}) {
 			t.Errorf("control: firmware = %+v (err %v)", r, err)
 		}
 	})
@@ -1334,7 +1345,7 @@ func (e *loadEnv) reachable(start uint64) map[uint64]bool {
 	for len(queue) > 0 {
 		id := queue[0]
 		queue = queue[1:]
-		out, err := e.s.VisibleOutgoing(id, EdgeFlowsTo, EdgeRemoteLogon)
+		out, err := e.view().VisibleOutgoing(id, EdgeFlowsTo, EdgeRemoteLogon)
 		if err != nil {
 			e.t.Fatalf("VisibleOutgoing: %v", err)
 		}
@@ -1759,5 +1770,36 @@ func TestLoad_CoverageFollowsTheCollectionsOwnHost(t *testing.T) {
 	}
 	if cov := e.coverageOf(ws); cov.Collected || len(cov.Collections) != 0 || len(cov.FindingIDs) != 0 {
 		t.Errorf("old Host coverage = %+v, want not collected: its collection moved to another Host", cov)
+	}
+}
+
+// A View reads the complete Collection set and the Meta basis once, so one
+// walk costs one read of the Collections and not one read for each call.
+func TestView_IsOneSnapshot(t *testing.T) {
+	e := newLoadEnv(t)
+	rows := baseRows(t)
+	ref := e.ref(buildZip(t, wsEng1, rows), "WS-ENG-1")
+	injected := errors.New("injected")
+	e.s.afterData = func() error { return injected }
+	if _, err := e.s.Load(e.input(ref)); !errors.Is(err, injected) {
+		t.Fatal(err)
+	}
+	ws := e.node(LabelHost, "WS-ENG-1")
+	before := e.view()
+	if out, err := before.VisibleOutgoing(ws.ID, EdgeFlowsTo); err != nil || len(out) != 0 {
+		t.Fatalf("control: an open collection shows %d edges (err %v)", len(out), err)
+	}
+	// The collection completes after the view was taken.
+	e.s.afterData = nil
+	e.load(ref)
+	if out, err := before.VisibleOutgoing(ws.ID, EdgeFlowsTo); err != nil || len(out) != 0 {
+		t.Errorf("the old view shows %d edges (err %v), want the snapshot of its own time", len(out), err)
+	}
+	if cov, err := before.CoverageOf(ws.ID); err != nil || cov.Collected {
+		t.Errorf("the old view coverage = %+v (err %v), want not collected", cov, err)
+	}
+	// Positive control: a new view sees the complete collection.
+	if out, err := e.view().VisibleOutgoing(ws.ID, EdgeFlowsTo); err != nil || len(out) != 1 {
+		t.Errorf("control: the new view shows %d edges (err %v), want 1", len(out), err)
 	}
 }

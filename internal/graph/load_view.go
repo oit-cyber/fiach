@@ -9,28 +9,71 @@ import (
 	"github.com/dd0wney/graphdb/pkg/storage"
 )
 
-// completeCollections returns the keys of the Collection nodes whose status
-// is complete.
-func (s *Store) completeCollections() (map[string]bool, error) {
+// completeCollectionNodes returns the Collection nodes whose status is
+// complete, by node ID, and the set of their keys.
+func (s *Store) completeCollectionNodes() (byID map[uint64]*storage.Node, keys map[string]bool, err error) {
 	nodes, err := s.gs.GetNodesByLabelForTenant(s.tenant, LabelCollection)
 	if err != nil {
-		return nil, errors.New("graph: read collections")
+		return nil, nil, errors.New("graph: read collections")
 	}
-	done := map[string]bool{}
+	byID, keys = map[uint64]*storage.Node{}, map[string]bool{}
 	for _, n := range nodes {
 		status, err := n.Properties["status"].AsString()
 		if err != nil {
-			return nil, errors.New("graph: a Collection node has no status")
+			return nil, nil, errors.New("graph: a Collection node has no status")
 		}
 		key, err := n.Properties[keyProperty].AsString()
 		if err != nil {
-			return nil, errors.New("graph: a Collection node has no key")
+			return nil, nil, errors.New("graph: a Collection node has no key")
 		}
 		if status == statusComplete {
-			done[key] = true
+			byID[n.ID] = n
+			keys[key] = true
 		}
 	}
-	return done, nil
+	return byID, keys, nil
+}
+
+// completeCollections returns the keys of the Collection nodes whose status
+// is complete.
+func (s *Store) completeCollections() (map[string]bool, error) {
+	_, keys, err := s.completeCollectionNodes()
+	return keys, err
+}
+
+// View is the reading side of a Store. It holds the complete Collection set
+// and the Meta node as they were when View returned, so a walk of many nodes
+// reads them once and not once for each call. It is a snapshot: a Load after
+// View is not seen, and a caller that loads takes a new View. Every method
+// reads under the tenant of the Store. Task 11 reads the graph only through
+// a View, never through the raw edges.
+type View struct {
+	s *Store
+	// complete holds the complete Collection nodes by node ID, and done their
+	// keys.
+	complete map[uint64]*storage.Node
+	done     map[string]bool
+	// meta is the CVE Meta node, or nil when no load wrote one.
+	meta *storage.Node
+}
+
+// View reads the complete Collection set and the CVE Meta node once.
+func (s *Store) View() (*View, error) {
+	byID, keys, err := s.completeCollectionNodes()
+	if err != nil {
+		return nil, err
+	}
+	metas, err := s.gs.GetNodesByLabelForTenant(s.tenant, LabelMeta)
+	if err != nil {
+		return nil, errors.New("graph: read the Meta node")
+	}
+	v := &View{s: s, complete: byID, done: keys}
+	for _, m := range metas {
+		if key, err := m.Properties[keyProperty].AsString(); err == nil && key == Key(LabelMeta, "cve") {
+			v.meta = m
+		}
+	}
+	return v, nil
 }
 
 // visibleView returns the view of a raw edge that a query may use: the edge
@@ -66,14 +109,10 @@ func visibleView(e *storage.Edge, done map[string]bool) (*storage.Edge, bool, er
 }
 
 // visibleEdges returns the visible view of every edge of one type.
-func (s *Store) visibleEdges(edgeType string) ([]*storage.Edge, error) {
-	done, err := s.completeCollections()
-	if err != nil {
-		return nil, err
-	}
+func (v *View) visibleEdges(edgeType string) ([]*storage.Edge, error) {
 	var out []*storage.Edge
-	for _, e := range s.gs.GetEdgesByTypeForTenant(s.tenant, edgeType) {
-		view, ok, err := visibleView(e, done)
+	for _, e := range v.s.gs.GetEdgesByTypeForTenant(v.s.tenant, edgeType) {
+		view, ok, err := visibleView(e, v.done)
 		if err != nil {
 			return nil, err
 		}
@@ -93,22 +132,36 @@ func (s *Store) visibleEdges(edgeType string) ([]*storage.Edge, error) {
 // A node that a load wrote is reachable only through a visible edge. A peer
 // Host, an unverified Host, an Account and a Software node can exist in the
 // store because a load that stopped half-way wrote them. Never list nodes by
-// label scan to find them: walk from a known node with this method.
-func (s *Store) VisibleOutgoing(from uint64, types ...string) ([]*storage.Edge, error) {
-	done, err := s.completeCollections()
-	if err != nil {
-		return nil, err
-	}
-	raw, err := s.gs.GetOutgoingEdgesForTenant(from, s.tenant)
+// label scan to find them: walk from a known node with this method or with
+// VisibleIncoming.
+func (v *View) VisibleOutgoing(from uint64, types ...string) ([]*storage.Edge, error) {
+	raw, err := v.s.gs.GetOutgoingEdgesForTenant(from, v.s.tenant)
 	if err != nil {
 		return nil, errors.New("graph: read edges")
 	}
+	return v.visible(raw, types)
+}
+
+// VisibleIncoming returns the visible view of the incoming edges of one node
+// that have one of the types, derived as VisibleOutgoing derives it. LOGGED_ON
+// goes from an Account to a Host, so a walk from a Host to its Accounts uses
+// this method. Never list nodes by label scan: see VisibleOutgoing.
+func (v *View) VisibleIncoming(to uint64, types ...string) ([]*storage.Edge, error) {
+	raw, err := v.s.gs.GetIncomingEdgesForTenant(to, v.s.tenant)
+	if err != nil {
+		return nil, errors.New("graph: read edges")
+	}
+	return v.visible(raw, types)
+}
+
+// visible keeps the edges of the types that have a complete part.
+func (v *View) visible(raw []*storage.Edge, types []string) ([]*storage.Edge, error) {
 	var out []*storage.Edge
 	for _, e := range raw {
 		if !slices.Contains(types, e.Type) {
 			continue
 		}
-		view, ok, err := visibleView(e, done)
+		view, ok, err := visibleView(e, v.done)
 		if err != nil {
 			return nil, err
 		}
@@ -154,8 +207,8 @@ type HostCoverageView struct {
 // Collection counts for nothing, even one that was complete before a rerun
 // reopened it. Task 11 reads host coverage and findings only through this
 // function.
-func (s *Store) CoverageOf(host uint64) (HostCoverageView, error) {
-	hostNode, err := s.gs.GetNodeForTenant(host, s.tenant)
+func (v *View) CoverageOf(host uint64) (HostCoverageView, error) {
+	hostNode, err := v.s.gs.GetNodeForTenant(host, v.s.tenant)
 	if err != nil {
 		return HostCoverageView{}, errors.New("graph: read a Host node")
 	}
@@ -163,7 +216,7 @@ func (s *Store) CoverageOf(host uint64) (HostCoverageView, error) {
 	if err != nil {
 		return HostCoverageView{}, errors.New("graph: a Host node has no key")
 	}
-	edges, err := s.gs.GetOutgoingEdgesForTenant(host, s.tenant)
+	edges, err := v.s.gs.GetOutgoingEdgesForTenant(host, v.s.tenant)
 	if err != nil {
 		return HostCoverageView{}, errors.New("graph: read edges")
 	}
@@ -173,15 +226,13 @@ func (s *Store) CoverageOf(host uint64) (HostCoverageView, error) {
 		if e.Type != EdgeFromCollection {
 			continue
 		}
-		n, err := s.gs.GetNodeForTenant(e.ToNodeID, s.tenant)
-		if err != nil {
-			return HostCoverageView{}, errors.New("graph: read a Collection node")
-		}
-		if status, err := n.Properties["status"].AsString(); err != nil || status != statusComplete {
+		// Only a complete Collection is in the map. A rerun can move a zip to
+		// another Host and leaves the old FROM_COLLECTION edge, so the
+		// Collection must also name this Host as its own.
+		n, ok := v.complete[e.ToNodeID]
+		if !ok {
 			continue
 		}
-		// A rerun can move a zip to another Host and leaves the old
-		// FROM_COLLECTION edge. The Collection names its own Host.
 		if own, err := n.Properties["host"].AsString(); err != nil || own != hostKey {
 			continue
 		}

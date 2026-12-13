@@ -90,7 +90,7 @@ type LoadSummary struct {
 // hunter-killer.md: each Collection node is written open, then the data, then
 // each Collection is set complete in one write that also stores its coverage
 // and finding IDs. A query ignores the data of a collection that is still open
-// (see VisibleOutgoing and CoverageOf), so a load that stops half-way leaves
+// (see View, VisibleOutgoing and CoverageOf), so a load that stops half-way leaves
 // nothing for a query, and a rerun finishes it.
 func (s *Store) Load(in LoadInput) (LoadSummary, error) {
 	if err := in.check(); err != nil {
