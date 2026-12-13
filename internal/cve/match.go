@@ -220,25 +220,25 @@ func decideEntry(e Affected, version string) (string, []string) {
 func knownVersionType(t string) bool { return t == "" || t == "semver" || t == "custom" }
 
 func decideExact(v Version, version string) rangeResult {
-	if v.Status != "affected" && v.Status != "unaffected" {
-		return rangeNone
-	}
 	c, ok := compareVersion(version, v.Version)
 	if !ok || isPlaceholder(v.Version) || !knownVersionType(v.VersionType) {
 		// A string compare is no proof: the declared and the collected
 		// text can differ and still name one build.
-		if v.Status == "affected" {
-			return rangePossible
+		if v.Status == "unaffected" {
+			return rangeNone
 		}
-		return rangeNone
+		return rangePossible
 	}
 	switch {
 	case c != 0:
 		return rangeNone
 	case v.Status == "affected":
 		return rangeAffected
+	case v.Status == "unaffected":
+		return rangeUnaffected
 	}
-	return rangeUnaffected
+	// An equal version with a status that this code does not know.
+	return rangePossible
 }
 
 // decideRange handles one range and returns its fix bounds. The bounds are
@@ -251,10 +251,14 @@ func decideRange(v Version, version string) (rangeResult, []string) {
 			bounds = append(bounds, s)
 		}
 	}
-	add(v.LessThan)
-	for _, c := range v.Changes {
-		if c.Status == "unaffected" {
-			add(c.At)
+	// Only an affected range names fixes. The upper end of an unaffected
+	// range is where affected status can start again.
+	if v.Status == "affected" {
+		add(v.LessThan)
+		for _, c := range v.Changes {
+			if c.Status == "unaffected" {
+				add(c.At)
+			}
 		}
 	}
 
@@ -302,6 +306,13 @@ func decideRange(v Version, version string) (rangeResult, []string) {
 		}
 	}
 	slices.SortStableFunc(changes, func(a, b Change) int { return versionOrder(a.At, b.At) })
+	// Two changes at one point with different statuses leave the order to the
+	// sort, so the range cannot decide.
+	for i := 1; i < len(changes); i++ {
+		if c, _ := compareVersion(changes[i-1].At, changes[i].At); c == 0 && changes[i-1].Status != changes[i].Status {
+			return rangePossible, bounds
+		}
+	}
 	status := "affected"
 	for _, ch := range changes {
 		if at, _ := compareVersion(ch.At, version); at <= 0 {

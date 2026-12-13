@@ -225,6 +225,46 @@ func TestMatch_UnaffectedRangeBeatsDefault(t *testing.T) {
 	}
 }
 
+func TestMatch_UnaffectedRangeNamesNoFix(t *testing.T) {
+	a := Affected{Source: "cna", Vendor: "Example Controls", Product: "exampleplc", Versions: []Version{
+		{Version: "1.0", Status: "affected", LessThan: "2.0", VersionType: "semver"},
+		{Version: "2.0", Status: "unaffected", LessThan: "3.0", VersionType: "semver"},
+	}}
+	m, ok := MatchRecord(rec(a), prod("1.5"), nil)
+	if !ok || !slices.Equal(m.FixedIn, []string{"2.0"}) {
+		t.Fatalf("got %+v %v", m, ok)
+	}
+}
+
+func TestMatch_ConflictingChangesAtOnePointArePossible(t *testing.T) {
+	for _, order := range [][2]Change{
+		{{At: "1.5", Status: "unaffected"}, {At: "1.5.0", Status: "affected"}},
+		{{At: "1.5.0", Status: "affected"}, {At: "1.5", Status: "unaffected"}},
+	} {
+		r := rec(affectedRange("semver", "1.0.0", "2.0.0", "", order[0], order[1]))
+		m, ok := MatchRecord(r, prod("1.6.0"), nil)
+		if !ok || m.Status != "possible" {
+			t.Errorf("%+v: got %+v %v", order, m, ok)
+		}
+	}
+	// Positive control: the same two points with one status decide.
+	r := rec(affectedRange("semver", "1.0.0", "2.0.0", "", Change{At: "1.5", Status: "unaffected"}, Change{At: "1.5.0", Status: "unaffected"}))
+	if _, ok := MatchRecord(r, prod("1.6.0"), nil); ok {
+		t.Fatal("agreeing changes did not clear")
+	}
+}
+
+func TestMatch_ExactUnknownStatusIsPossible(t *testing.T) {
+	a := Affected{Source: "cna", Vendor: "Example Controls", Product: "exampleplc", DefaultStatus: "unaffected",
+		Versions: []Version{{Version: "3.1", Status: "unknown", VersionType: "semver"}}}
+	if m, ok := MatchRecord(rec(a), prod("3.1"), nil); !ok || m.Status != "possible" {
+		t.Fatalf("got %+v %v", m, ok)
+	}
+	if _, ok := MatchRecord(rec(a), prod("3.2"), nil); ok {
+		t.Fatal("other version matched")
+	}
+}
+
 func TestMatch_ClearedByChangeBeatsDefault(t *testing.T) {
 	a := affectedRange("semver", "1.0.0", "2.0.0", "", Change{At: "1.5.0", Status: "unaffected"})
 	a.DefaultStatus = "affected"
