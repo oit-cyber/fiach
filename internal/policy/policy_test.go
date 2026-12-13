@@ -63,23 +63,23 @@ func TestDecide(t *testing.T) {
 		{name: "2 unknown asset", a: func(a *asset.Asset) { a.Known = false }, want: Refuse, reason: ReasonOutOfScope},
 		{name: "2 zero asset", a: func(a *asset.Asset) { *a = asset.Asset{HostKey: a.HostKey} }, want: Refuse, reason: ReasonOutOfScope},
 		{name: "1b asset for another host", a: func(a *asset.Asset) { a.HostKey = "client:C.1111111111111111" }, want: Refuse, reason: ReasonAssetMismatch},
-		{name: "3 kill on a file", f: func(f *detect.Finding) {
+		{name: "4 kill on a file", f: func(f *detect.Finding) {
 			f.Target = detect.Target{Kind: detect.TargetFile, FilePath: "/x", FileSHA256: strings.Repeat("c", 64)}
 		}, want: Refuse, reason: ReasonTargetNotExact},
-		{name: "3 quarantine on a process", f: func(f *detect.Finding) { f.Proposed = detect.ActionQuarantineFile }, want: Refuse, reason: ReasonTargetNotExact},
-		{name: "3 unknown action", f: func(f *detect.Finding) { f.Proposed = 99 }, p: func(p *Policy) { p.MinConfidence[99] = 1 }, want: Refuse, reason: ReasonTargetNotExact},
+		{name: "4 quarantine on a process", f: func(f *detect.Finding) { f.Proposed = detect.ActionQuarantineFile }, want: Refuse, reason: ReasonTargetNotExact},
+		{name: "4 unknown action", f: func(f *detect.Finding) { f.Proposed = 99 }, p: func(p *Policy) { p.MinConfidence[99] = 1 }, want: Refuse, reason: ReasonTargetNotExact},
 		{name: "3 unknown class value", a: func(a *asset.Asset) { a.Class = 7 }, want: Refuse, reason: ReasonOTOrUnknown},
 		{name: "6 minimum below 1 never passes", f: func(f *detect.Finding) { f.Confidence = 0 }, p: func(p *Policy) { p.MinConfidence[detect.ActionKillProcess] = 0 }, want: NeedsApproval, reason: ReasonLowConfidence},
 		{name: "6 negative minimum never passes", p: func(p *Policy) { p.MinConfidence[detect.ActionKillProcess] = -5 }, want: NeedsApproval, reason: ReasonLowConfidence},
 		{name: "7 isolate, one source listed twice", f: func(f *detect.Finding) { isolate(f); f.Sources = append(f.Sources, f.Sources[0]) }, want: NeedsApproval, reason: ReasonSingleSource},
 		{name: "8 evidence from the future", f: func(f *detect.Finding) { f.ObservedAt = now.Add(time.Second) }, want: NeedsApproval, reason: ReasonEvidenceInFuture},
 		{name: "9 negative window count", s: WindowState{AutoActions: -1}, want: NeedsApproval, reason: ReasonWindowLimit},
-		{name: "3 no start time", f: func(f *detect.Finding) { f.Target.ProcessStart = time.Time{} }, want: Refuse, reason: ReasonTargetNotExact},
-		{name: "3 no file hash", f: func(f *detect.Finding) {
+		{name: "4 no start time", f: func(f *detect.Finding) { f.Target.ProcessStart = time.Time{} }, want: Refuse, reason: ReasonTargetNotExact},
+		{name: "4 no file hash", f: func(f *detect.Finding) {
 			f.Target = detect.Target{Kind: detect.TargetFile, FilePath: "/x"}
 			f.Proposed = detect.ActionQuarantineFile
 		}, want: Refuse, reason: ReasonTargetNotExact},
-		{name: "3 no action", f: func(f *detect.Finding) { f.Proposed = detect.ActionNone }, want: Refuse, reason: ReasonTargetNotExact},
+		{name: "4 no action", f: func(f *detect.Finding) { f.Proposed = detect.ActionNone }, want: Refuse, reason: ReasonTargetNotExact},
 		{name: "3 OT asset", a: func(a *asset.Asset) { a.Class = asset.ClassOT }, want: Refuse, reason: ReasonOTOrUnknown},
 		{name: "3 OT beats vague target", a: func(a *asset.Asset) { a.Class = asset.ClassOT },
 			f: func(f *detect.Finding) { f.Target.PID = 0 }, want: Refuse, reason: ReasonOTOrUnknown},
