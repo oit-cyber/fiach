@@ -227,7 +227,12 @@ func publishPlan(out string, raw []byte, logPath string, key ed25519.PrivateKey,
 	if err := logProposals(logPath, key, s, at); err != nil {
 		after, afterErr := logHead(logPath, key, chain.Customer.CustomerID)
 		count := loggedCount(before.Seq, after.Seq, afterErr, len(s.Body.Items))
-		return actionlog.Head{}, errors.Join(
+		// The log changed, so the caller needs the head to record it.
+		var changed actionlog.Head
+		if afterErr == nil && after.Seq > before.Seq {
+			changed = after
+		}
+		return changed, errors.Join(
 			fmt.Errorf("proposals not fully logged (%s); no plan written: %w", count, err),
 			afterErr, os.Remove(tmp))
 	}
@@ -287,13 +292,17 @@ func loggedCount(before, after uint64, readErr error, total int) string {
 	return fmt.Sprintf("%d of %d", after-before, total)
 }
 
+// appendProposals appends the proposals to the open log. Only tests replace
+// it, to fail after some entries reached the log.
+var appendProposals = plan.LogProposals
+
 func logProposals(path string, key ed25519.PrivateKey, s plan.Signed, at time.Time) (err error) {
 	l, err := actionlog.Open(path, key)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, l.Close()) }()
-	return plan.LogProposals(l, s, at)
+	return appendProposals(l, s, at)
 }
 
 // sameZip is a guard: OpenInput already checks the stored bytes against the

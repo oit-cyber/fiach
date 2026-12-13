@@ -23,6 +23,7 @@ import (
 	"github.com/oit-cyber/fiach/internal/policy"
 	"github.com/oit-cyber/fiach/internal/release"
 	"github.com/oit-cyber/fiach/internal/report"
+	"github.com/oit-cyber/fiach/internal/trust"
 )
 
 func TestKeygen_WritesSeedAndRow(t *testing.T) {
@@ -654,5 +655,101 @@ func TestPlan_RefusesNoHardLinks(t *testing.T) {
 	s.fail = false
 	if code, _, stderr := runCLI(e.args()); code != exitAttention {
 		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+}
+
+// stubAppend replaces appendProposals for one test. It appends the first
+// `keep` proposals through the real code, then fails.
+func stubAppend(t *testing.T, keep int) {
+	t.Helper()
+	orig := appendProposals
+	appendProposals = func(l *actionlog.Log, s plan.Signed, at time.Time) error {
+		part := s
+		part.Body.Items = s.Body.Items[:keep]
+		if err := orig(l, part, at); err != nil {
+			return err
+		}
+		return errors.New("stub: append failed")
+	}
+	t.Cleanup(func() { appendProposals = orig })
+}
+
+// publishInputs gives publishPlan its arguments from a plan that an earlier
+// run wrote to another file, so Read returns a valid Signed.
+func publishInputs(t *testing.T, e planEnv) ([]byte, ed25519.PrivateKey, trust.Chain, plan.Signed) {
+	t.Helper()
+	logKey, err := actionlog.LoadKey(e.logKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain, err := loadChain(e.people, e.customer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := e
+	other.out = filepath.Join(e.dir, "other.json")
+	if code, _, stderr := runCLI(other.args()); code != exitAttention {
+		t.Fatalf("plan: exit %d, %s", code, stderr)
+	}
+	raw := readFile(t, other.out)
+	signed, err := plan.Read(raw, chain.People)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(signed.Body.Items) < 2 {
+		t.Fatalf("%d items, the test needs at least 2", len(signed.Body.Items))
+	}
+	return raw, logKey, chain, signed
+}
+
+// Some proposals reached the log, then the append failed. The log changed, so
+// publishPlan must return the head that the log now has.
+func TestPublishPlan_PartialLogReturnsHead(t *testing.T) {
+	e := newPlanEnv(t)
+	raw, logKey, chain, signed := publishInputs(t, e)
+	stubAppend(t, 1)
+	head, err := publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
+	if err == nil || !strings.Contains(err.Error(), "(1 of 2)") {
+		t.Fatalf("err = %v", err)
+	}
+	_, verifyOut, _ := mustRun(t, e.verifyArgs()...)
+	if got := fmt.Sprintf("%d:%s", head.Seq, head.Hash); got != headOf(t, verifyOut) {
+		t.Fatalf("head %q, verify head %q", got, headOf(t, verifyOut))
+	}
+	for _, p := range []string{e.out, e.out + ".tmp"} {
+		if _, statErr := os.Lstat(p); statErr == nil {
+			t.Fatalf("%q exists", p)
+		}
+	}
+}
+
+// Positive control: when nothing reached the log, the head stays empty. A
+// test that always returned a head would also pass the test above.
+func TestPublishPlan_NoneLoggedReturnsNoHead(t *testing.T) {
+	e := newPlanEnv(t)
+	raw, logKey, chain, signed := publishInputs(t, e)
+	orig := appendProposals
+	appendProposals = func(*actionlog.Log, plan.Signed, time.Time) error { return errors.New("stub: append failed") }
+	t.Cleanup(func() { appendProposals = orig })
+	head, err := publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
+	if err == nil || !strings.Contains(err.Error(), "(0 of 2)") {
+		t.Fatalf("err = %v", err)
+	}
+	if head.Seq != 0 {
+		t.Fatalf("head %+v, want none", head)
+	}
+}
+
+// At command level, the head line must reach stdout when the log changed.
+func TestPlan_PartialLogPrintsHead(t *testing.T) {
+	e := newPlanEnv(t)
+	stubAppend(t, 1)
+	code, stdout, stderr := runCLI(e.args())
+	if code != exitError || !strings.Contains(stderr, "(1 of 2)") {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	_, verifyOut, _ := mustRun(t, e.verifyArgs()...)
+	if headOf(t, stdout) != headOf(t, verifyOut) {
+		t.Fatalf("plan head %q, verify head %q", headOf(t, stdout), headOf(t, verifyOut))
 	}
 }
