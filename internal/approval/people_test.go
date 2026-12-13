@@ -188,9 +188,9 @@ func FuzzLoadPeople(f *testing.F) {
 	})
 }
 
-// The doc comment of LoadPeople does not name CRLF line ends or blank lines.
-// These tests pin what the reader does now. A change needs a ruling, because
-// the people list is a signed trust file.
+// The doc comment of LoadPeople names CRLF line ends and blank lines as
+// accepted. These tests pin that. A change needs a ruling, because the people
+// list is a signed trust file.
 func TestLoadPeople_AcceptsCRLFLineEnds(t *testing.T) {
 	in := strings.ReplaceAll(head+row("Alex Operator", "operator", seedKey(1))+row("Sam Approver", "approver", seedKey(2)), "\n", "\r\n")
 	p, err := LoadPeople(strings.NewReader(in))

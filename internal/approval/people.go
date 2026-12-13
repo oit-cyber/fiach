@@ -95,6 +95,10 @@ var roleNames = map[string]Role{
 // refused. The log_key line names the action log public key, which no person
 // may hold. One name may sit on several keys, but two names that differ only
 // by ASCII case are refused, because a later check compares names byte-exact.
+//
+// The reader accepts CRLF line ends and blank lines. This does not weaken the
+// trust root, because the signature binds the SHA-256 of the raw bytes: a
+// changed line end gives a different hash, so the signature check refuses it.
 func LoadPeople(r io.Reader) (*People, error) {
 	data, err := io.ReadAll(io.LimitReader(r, MaxPeopleBytes+1))
 	if err != nil {
