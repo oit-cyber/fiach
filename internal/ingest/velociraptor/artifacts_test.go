@@ -62,7 +62,7 @@ var aliasRe = regexp.MustCompile(`\bAS\s+([A-Za-z_][A-Za-z0-9_]*)`)
 
 // actionSwitchRe finds an action switch of a source artifact that is set to a
 // true value, as a YAML parameter line or as a VQL argument.
-var actionSwitchRe = regexp.MustCompile(`(?im)\b(KillProcess|DumpProcess)\s*[:=]\s*["']?(y|yes|true|1)\b`)
+var actionSwitchRe = regexp.MustCompile(`(?i)\b(KillProcess|DumpProcess)["']?\s*[:=]\s*["']?(y|yes|true|1)\b`)
 
 // artifactGaps lists each part of the row contract that the definition lacks.
 func artifactGaps(t *testing.T, c artifactCase, text string) []string {
@@ -189,21 +189,38 @@ func TestArtifacts_NeverSetActionSwitches(t *testing.T) {
 		t.Fatalf("found %d collector templates, want 2: %v", len(tmpls), err)
 	}
 	for _, p := range append(paths, tmpls...) {
-		if m := actionSwitchRe.FindString(readFile(t, p)); m != "" {
-			t.Errorf("%s sets an action switch: %q", filepath.Base(p), m)
+		if actionSwitchRe.MatchString(readFile(t, p)) {
+			t.Errorf("%s sets an action switch", filepath.Base(p))
 		}
 	}
 
-	// Positive control: the check flags a true value in each spelling that
-	// Velociraptor reads as true, and passes a false value and a mention.
-	for _, bad := range []string{" KillProcess: Y\n", "DumpProcess: true", "Artifact.X(KillProcess=TRUE)", `KillProcess: "Y"`} {
-		if actionSwitchRe.FindString("Artifacts:\n Custom.Fiach.Connections:\n  "+bad) == "" {
-			t.Errorf("control: %q was not flagged", bad)
+	// The cases are shared with scripts/release-test.sh. A name that starts
+	// with "hit-" must be flagged and one that starts with "ok-" must pass.
+	// The hit cases are the positive controls: the check can fail.
+	cases, err := filepath.Glob(filepath.Join("testdata", "actionswitch", "*.txt"))
+	if err != nil || len(cases) == 0 {
+		t.Fatalf("found %d action switch cases: %v", len(cases), err)
+	}
+	var hits, oks int
+	for _, p := range cases {
+		name := filepath.Base(p)
+		got := actionSwitchRe.MatchString(readFile(t, p))
+		switch {
+		case strings.HasPrefix(name, "hit-"):
+			hits++
+			if !got {
+				t.Errorf("control: %s was not flagged", name)
+			}
+		case strings.HasPrefix(name, "ok-"):
+			oks++
+			if got {
+				t.Errorf("%s was flagged", name)
+			}
+		default:
+			t.Errorf("%s starts with neither hit- nor ok-", name)
 		}
 	}
-	for _, ok := range []string{"KillProcess: N", "# the artifact never sets KillProcess or DumpProcess", "DumpProcess=false"} {
-		if m := actionSwitchRe.FindString(ok); m != "" {
-			t.Errorf("control: %q was flagged as %q", ok, m)
-		}
+	if hits == 0 || oks == 0 {
+		t.Errorf("the case set needs both verdicts: %d hit, %d ok", hits, oks)
 	}
 }

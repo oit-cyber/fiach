@@ -181,15 +181,30 @@ else fail "kit compare: refused with another error: $(cat "$T/err")"; fi
 if (check_no_action_switches "$ROOT"/artifacts/Custom.Fiach.*.yaml "$ROOT"/packaging/collector-*.yaml.tmpl) 2>"$T/err"; then
 	pass "action switches: the repo files set none"
 else fail "action switches: the repo files were refused: $(cat "$T/err")"; fi
-for bad in "KillProcess: Y" "DumpProcess: true" "Artifact.X(KillProcess=TRUE)" 'KillProcess: "yes"'; do
-	printf 'Artifacts:\n Custom.Fiach.Connections:\n  %s\n' "$bad" >"$T/switch.tmpl"
-	if (check_no_action_switches "$T/switch.tmpl") 2>"$T/err"; then fail "action switches: control: '$bad' was not refused"
-	elif grep -q 'sets an action switch' "$T/err"; then pass "action switches: control: '$bad' refused"
-	else fail "action switches: '$bad' refused with another error: $(cat "$T/err")"; fi
+# The cases are the files that internal/ingest/velociraptor tests too: "hit-"
+# must be refused and "ok-" must pass.
+for c in "$ROOT"/internal/ingest/velociraptor/testdata/actionswitch/*.txt; do
+	n="$(basename "$c")"
+	case "$n" in
+	hit-*)
+		if (check_no_action_switches "$c") 2>"$T/err"; then fail "action switches: control: $n was not refused"
+		elif grep -q 'sets an action switch' "$T/err"; then pass "action switches: control: $n refused"
+		else fail "action switches: $n refused with another error: $(cat "$T/err")"; fi ;;
+	ok-*)
+		if (check_no_action_switches "$c") 2>"$T/err"; then pass "action switches: $n passes"
+		else fail "action switches: $n was refused: $(cat "$T/err")"; fi ;;
+	*) fail "action switches: $n starts with neither hit- nor ok-" ;;
+	esac
 done
-printf 'Artifacts:\n Custom.Fiach.Connections:\n  KillProcess: N\n  DumpProcess: false\n' >"$T/switch.tmpl"
-if (check_no_action_switches "$T/switch.tmpl") 2>"$T/err"; then pass "action switches: false values pass"
-else fail "action switches: false values were refused: $(cat "$T/err")"; fi
+# Fail closed: no file, an unmatched glob (it stays literal), an unreadable
+# path and no argument are all refused, never passed.
+if (check_no_action_switches) 2>"$T/err"; then fail "action switches: no argument passed"
+else pass "action switches: no argument refused"; fi
+if (check_no_action_switches "$T/no-such/*.yaml") 2>"$T/err"; then fail "action switches: an unmatched glob passed"
+elif grep -q 'cannot read' "$T/err"; then pass "action switches: an unmatched glob refused"
+else fail "action switches: an unmatched glob refused with another error: $(cat "$T/err")"; fi
+if (check_no_action_switches "$T") 2>"$T/err"; then fail "action switches: a folder passed"
+else pass "action switches: a folder refused"; fi
 
 [ "$fails" -eq 0 ] || { echo "release-test: $fails failure(s)" >&2; exit 1; }
 echo "release-test: PASS"

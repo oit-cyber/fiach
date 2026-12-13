@@ -1,0 +1,3 @@
+X:
+  KillProcess: N
+  DumpProcess: false

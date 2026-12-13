@@ -139,12 +139,23 @@ build_bins() {
 
 # check_no_action_switches FILE...: no file may set KillProcess or DumpProcess
 # of a source artifact to a true value. Each one kills or dumps a process, and
-# the kit only reads. Same rule as TestArtifacts_NeverSetActionSwitches.
+# the kit only reads. Same rule and same cases as
+# TestArtifacts_NeverSetActionSwitches. It fails closed: no argument, a file
+# that is missing (an unmatched glob stays literal) or unreadable, and a grep
+# error all stop the build. Only grep status 1, no match, means no switch.
+# -z reads each file as one line, so a value on the next line is found.
 check_no_action_switches() {
-	local f hit
+	local f rc
+	[ "$#" -ge 1 ] || die "check_no_action_switches: no file to check"
 	for f in "$@"; do
-		hit="$(grep -Eni "(KillProcess|DumpProcess)[[:space:]]*[:=][[:space:]]*[\"']?(y|yes|true|1)\b" "$f")" || true
-		[ -z "$hit" ] || die "$f sets an action switch: $hit"
+		[ -f "$f" ] && [ -r "$f" ] || die "cannot read $f for the action switch check"
+		rc=0
+		grep -qziE "(KillProcess|DumpProcess)[\"']?[[:space:]]*[:=][[:space:]]*[\"']?(y|yes|true|1)\b" "$f" || rc=$?
+		case "$rc" in
+		0) die "$f sets an action switch" ;;
+		1) ;;
+		*) die "grep failed with status $rc on $f" ;;
+		esac
 	done
 }
 
