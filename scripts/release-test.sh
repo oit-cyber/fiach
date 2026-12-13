@@ -5,6 +5,10 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REL="$ROOT/scripts/release.sh"
+# Source the script: it only defines functions. Each call below runs in a
+# subshell, so its exit, its traps and its variables stay out of this shell.
+# shellcheck source=release.sh
+source "$REL"
 T="$(mktemp -d)"
 trap 'rm -rf -- "$T"' EXIT
 fails=0
@@ -23,7 +27,7 @@ printf '  \n\t\n' >"$T/white.yar"
 for tmpl in collector-linux.yaml.tmpl collector-windows.yaml.tmpl; do
 	for f in normal lead; do
 		out="$T/$f-$tmpl"
-		if ! RULES="$T/$f.yar" "$REL" render "$tmpl" "$out" 2>"$T/err"; then
+		if ! (RULES="$T/$f.yar" render_spec "$tmpl" "$out") 2>"$T/err"; then
 			fail "render $f $tmpl exited non-zero: $(cat "$T/err")"
 			continue
 		fi
@@ -31,7 +35,7 @@ for tmpl in collector-linux.yaml.tmpl collector-windows.yaml.tmpl; do
 		else fail "render $f $tmpl differs from the rule text"; fi
 	done
 	for f in white zero; do
-		if RULES="$T/$f.yar" "$REL" render "$tmpl" "$T/$f-out" 2>"$T/err"; then
+		if (RULES="$T/$f.yar" render_spec "$tmpl" "$T/$f-out") 2>"$T/err"; then
 			fail "render $f $tmpl did not refuse"
 		elif grep -q 'RULES is empty or holds only white space' "$T/err"; then pass "render $f $tmpl refused with the clear error"
 		else fail "render $f $tmpl refused with another error: $(cat "$T/err")"; fi
@@ -60,7 +64,7 @@ echo base-musl >"$T/cache/velociraptor-v0.77.4-linux-amd64-musl"
 echo base-win >"$T/cache/velociraptor-v0.77.4-windows-amd64.exe"
 (cd "$T/cache" && sha256sum velociraptor-v0.77.4-linux-amd64 velociraptor-v0.77.4-linux-amd64-musl velociraptor-v0.77.4-windows-amd64.exe) >"$T/pins"
 
-if TMPDIR="$T/tmp" VR_CACHE="$T/cache" VR_PINS="$T/pins" RULES="$T/normal.yar" "$REL" collectors "$T/out" 2>"$T/err"; then
+if (export TMPDIR="$T/tmp"; PINS_FILE="$T/pins" VR_CACHE="$T/cache" RULES="$T/normal.yar"; setup_traps; build_collectors "$T/out") 2>"$T/err"; then
 	fail "cleanup: the stub build did not fail"
 elif ! grep -q 'tools upload failed' "$T/err"; then
 	fail "cleanup: failed at an unexpected step: $(cat "$T/err")"
@@ -71,6 +75,14 @@ else
 	if [ -z "$(ls -A "$T/tmp")" ]; then pass "cleanup: no work folder after the failure"
 	else fail "cleanup: left behind: $(ls -A "$T/tmp")"; fi
 fi
+
+# --- control: the environment cannot change the pins. Run release.sh as a
+# program with VR_PINS set to a pin file that matches the stub binaries. It must
+# refuse, because the stub binaries do not match the real pins.
+if VR_PINS="$T/pins" TMPDIR="$T/tmp" VR_CACHE="$T/cache" RULES="$T/normal.yar" "$REL" collectors "$T/out2" 2>"$T/err"; then
+	fail "env pins: the stub build passed"
+elif grep -q 'differs from packaging/velociraptor.sha256' "$T/err"; then pass "env pins: VR_PINS in the environment is ignored, the stub binary is refused"
+else fail "env pins: refused for another reason: $(cat "$T/err")"; fi
 
 [ "$fails" -eq 0 ] || { echo "release-test: $fails failure(s)" >&2; exit 1; }
 echo "release-test: PASS"

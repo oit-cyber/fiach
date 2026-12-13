@@ -8,6 +8,10 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# The pin file is a fixed path, never read from the environment: a value there
+# could pin a changed binary into a signed kit. release-test.sh sources this
+# script and sets the variable in its own shell, which no other process sees.
+PINS_FILE="$ROOT/packaging/velociraptor.sha256"
 VR_VERSION="v0.77.4"
 VR_BUILDER="velociraptor-${VR_VERSION}-linux-amd64"
 
@@ -22,9 +26,12 @@ cleanup() {
 	# Try every folder: one failed rm must not leave the later ones behind.
 	for d in "${WORK_DIRS[@]}"; do rm -rf -- "$d" || echo "release: could not remove $d" >&2; done
 }
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+# Called by the main program only, so that sourcing this file sets no trap.
+setup_traps() {
+	trap cleanup EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+}
 
 # Absolute path of an existing file, so a later cd cannot break it.
 abs_file() {
@@ -36,8 +43,7 @@ abs_file() {
 check_vr_binary() {
 	local name="$1" want got
 	[ -f "$VR_CACHE/$name" ] || die "missing in VR_CACHE: $name"
-	# VR_PINS lets release-test.sh pin stub binaries.
-	want="$(awk -v n="$name" '$2 == n { print $1 }' "${VR_PINS:-$ROOT/packaging/velociraptor.sha256}")"
+	want="$(awk -v n="$name" '$2 == n { print $1 }' "$PINS_FILE")"
 	[ -n "$want" ] || die "no pinned SHA-256 for $name"
 	got="$(sha256sum "$VR_CACHE/$name" | cut -d' ' -f1)"
 	[ "$got" = "$want" ] || die "SHA-256 of $name differs from packaging/velociraptor.sha256"
@@ -138,10 +144,13 @@ build_kit() {
 	echo "Kit: $kit"
 }
 
-case "${1:-}" in
-"") build_kit ;;
-bins) [ -n "${2:-}" ] || die "usage: release.sh bins OUTDIR"; build_bins "$2" ;;
-collectors) [ -n "${2:-}" ] || die "usage: release.sh collectors OUTDIR"; build_collectors "$2" ;;
-render) RULES="$(abs_file "${RULES:-}")"; render_spec "${2:?usage: release.sh render TEMPLATE OUT}" "${3:?usage: release.sh render TEMPLATE OUT}" ;;
-*) die "unknown mode: $1" ;;
-esac
+# Run a mode only when executed, not when sourced (release-test.sh sources it).
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+	setup_traps
+	case "${1:-}" in
+	"") build_kit ;;
+	bins) [ -n "${2:-}" ] || die "usage: release.sh bins OUTDIR"; build_bins "$2" ;;
+	collectors) [ -n "${2:-}" ] || die "usage: release.sh collectors OUTDIR"; build_collectors "$2" ;;
+	*) die "unknown mode: $1" ;;
+	esac
+fi
