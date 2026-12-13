@@ -228,6 +228,7 @@ want_date="2026-12-01T10:20:30Z"
 copy_checkout() { cp -r "$T/cve-scratch/clean" "$1"; }
 refuse_cve() { # NAME DIR WORDS: build_cve must refuse with WORDS in the error
 	local name="$1" dir="$2" words="$3"
+	rm -rf "$T/cve-kit-refused"
 	if (CVELIST_DIR="$dir" build_cve "$T/cve-kit-refused") 2>"$T/err"; then fail "build_cve: $name was not refused"
 	elif grep -qF "$words" "$T/err"; then pass "build_cve: $name refused with the clear error"
 	else fail "build_cve: $name refused with another error: $(cat "$T/err")"; fi
@@ -246,6 +247,69 @@ refuse_cve "a modified tracked file" "$T/cve-scratch/modified" "local changes or
 copy_checkout "$T/cve-scratch/untracked"
 echo extra >"$T/cve-scratch/untracked/extra.txt"
 refuse_cve "an untracked file" "$T/cve-scratch/untracked" "local changes or untracked"
+# Changes that plain "git status --porcelain" hides. Each case has a control: the
+# same setting on a clean checkout must still build (checked after the refusals).
+copy_checkout "$T/cve-scratch/ignored"
+echo '*.skipme' >>"$T/cve-scratch/ignored/.git/info/exclude"
+echo extra >"$T/cve-scratch/ignored/extra.skipme"
+refuse_cve "an ignored file" "$T/cve-scratch/ignored" "local changes or untracked"
+copy_checkout "$T/cve-scratch/skipwt"
+git -C "$T/cve-scratch/skipwt" update-index --skip-worktree cves/delta.json
+printf '\n' >>"$T/cve-scratch/skipwt/cves/delta.json"
+refuse_cve "a skip-worktree file" "$T/cve-scratch/skipwt" "assume-unchanged or skip-worktree"
+copy_checkout "$T/cve-scratch/assume"
+git -C "$T/cve-scratch/assume" update-index --assume-unchanged cves/delta.json
+refuse_cve "an assume-unchanged file" "$T/cve-scratch/assume" "assume-unchanged or skip-worktree"
+copy_checkout "$T/cve-scratch/noshow"
+git -C "$T/cve-scratch/noshow" config status.showUntrackedFiles no
+echo extra >"$T/cve-scratch/noshow/extra.txt"
+refuse_cve "an untracked file with status.showUntrackedFiles=no" "$T/cve-scratch/noshow" "local changes or untracked"
+copy_checkout "$T/cve-scratch/noshow-clean"
+git -C "$T/cve-scratch/noshow-clean" config status.showUntrackedFiles no
+echo '*.skipme' >>"$T/cve-scratch/noshow-clean/.git/info/exclude"
+mkdir -p "$T/cve-kit-noshow"
+if (CVELIST_DIR="$T/cve-scratch/noshow-clean" build_cve "$T/cve-kit-noshow") 2>"$T/err"; then pass "build_cve: control: a clean checkout with those settings builds"
+else fail "build_cve: control: a clean checkout with those settings was refused: $(cat "$T/err")"; fi
+
+# The commit date is the UTC time. This commit is made at +1100 on the next
+# calendar day, so a date that kept the local time or day would differ.
+copy_checkout "$T/cve-scratch/tz"
+(cd "$T/cve-scratch/tz" && echo more >>cves/delta.json &&
+	GIT_AUTHOR_DATE="2026-12-02T07:05:09+11:00" GIT_COMMITTER_DATE="2026-12-02T07:05:09+11:00" git commit -q -a -m tz)
+mkdir -p "$T/cve-kit-tz"
+if (CVELIST_DIR="$T/cve-scratch/tz" build_cve "$T/cve-kit-tz") 2>"$T/err"; then
+	if gzip -dc "$T/cve-kit-tz/cve/cve.jsonl.gz" | grep -qF '"2026-12-01T20:05:09Z"' &&
+		! gzip -dc "$T/cve-kit-tz/cve/cve.jsonl.gz" | grep -qF '2026-12-02'; then pass "build_cve: a +1100 commit date is passed as UTC with Z"
+	else fail "build_cve: a +1100 commit date was not converted to UTC"; fi
+else fail "build_cve: the +1100 checkout was refused: $(cat "$T/err")"; fi
+
+# build_kit checks CVELIST_DIR before it makes the kit folder or builds a binary.
+# A scratch git repo is the repo root, with a tag at HEAD and a good release key.
+mkdir -p "$T/fakeroot"
+git -C "$T/fakeroot" init -q
+echo x >"$T/fakeroot/f"
+git -C "$T/fakeroot" add f
+git -C "$T/fakeroot" commit -q -m x
+git -C "$T/fakeroot" tag v1.2.3
+kit_dirty() { (ROOT="$T/fakeroot" RELEASE_PUB="$T/pub-good" VERSION=v1.2.3 RULES="$T/normal.yar" CVELIST_DIR="$1" build_kit) 2>"$T/err"; }
+if kit_dirty "$T/cve-scratch/untracked" >/dev/null; then fail "build_kit: a dirty CVELIST_DIR was not refused"
+elif ! grep -q 'local changes or untracked' "$T/err"; then fail "build_kit: a dirty CVELIST_DIR refused with another error: $(cat "$T/err")"
+elif [ -e "$T/fakeroot/dist" ]; then fail "build_kit: made the kit folder before it checked CVELIST_DIR"
+else pass "build_kit: a dirty CVELIST_DIR is refused before the kit folder exists"; fi
+# Control: with a clean checkout the build goes on and makes the kit folder.
+if kit_dirty "$T/cve-scratch/clean" >/dev/null; then fail "build_kit: control: the fake root built a kit"
+elif [ -d "$T/fakeroot/dist/fiach-kit-v1.2.3" ]; then pass "build_kit: control: a clean CVELIST_DIR goes on to the kit folder"
+else fail "build_kit: control: no kit folder with a clean CVELIST_DIR: $(cat "$T/err")"; fi
+
+# A kit path that is relative, or a file name that starts with "-", must work.
+mkdir -p "$T/cve-kit-rel"
+if (cd "$T" && CVELIST_DIR="$T/cve-scratch/clean" build_cve cve-kit-rel) 2>"$T/err" && [ -s "$T/cve-kit-rel/cve/cve.jsonl.gz" ]; then pass "build_cve: a relative kit path works"
+else fail "build_cve: a relative kit path failed: $(cat "$T/err")"; fi
+mkdir -p "$T/dash-kit"
+echo d >"$T/dash-kit/-dash"
+if (write_sums "$T/dash-kit") 2>"$T/err" && grep -q '  -dash$' "$T/dash-kit/SHA256SUMS"; then pass "write_sums: a file name that starts with - is listed"
+else fail "write_sums: a file name that starts with - failed: $(cat "$T/err")"; fi
+
 # Control: the clean checkout builds, so each refusal above came from its cause.
 mkdir -p "$T/cve-kit"
 if (CVELIST_DIR="$T/cve-scratch/clean" build_cve "$T/cve-kit") 2>"$T/err"; then pass "build_cve: the clean checkout builds"
@@ -268,6 +332,25 @@ if grep -q 'cve/cve.jsonl.gz.sig' "$T/cve-kit/SHA256SUMS"; then fail "write_sums
 else pass "write_sums: no .sig line before signing"; fi
 if [ "$(awk '{print $2}' "$T/cve-kit/SHA256SUMS")" = "$(awk '{print $2}' "$T/cve-kit/SHA256SUMS" | LC_ALL=C sort)" ]; then pass "write_sums: the paths are sorted"
 else fail "write_sums: the paths are not sorted"; fi
+
+# sign_kit signs only the kit that the build wrote. Each case works on a copy.
+no_sigs() { [ ! -e "$1/cve/cve.jsonl.gz.sig" ] && [ ! -e "$1/SHA256SUMS.sig" ]; }
+refuse_sign() { # NAME KIT WORDS
+	if (RELEASE_PUB="$T/pub-good"; sign_kit "$2" "$T/keya.pub") 2>"$T/err"; then fail "sign_kit: $1 was not refused"
+	elif ! grep -qF "$3" "$T/err"; then fail "sign_kit: $1 refused with another error: $(cat "$T/err")"
+	elif ! no_sigs "$2"; then fail "sign_kit: $1 left a signature file"
+	else pass "sign_kit: $1 refused with no signature file"; fi
+}
+cp -r "$T/cve-kit" "$T/kit-changed"
+echo tampered >>"$T/kit-changed/bin/fiach"
+refuse_sign "a file changed after the build" "$T/kit-changed" "SHA256SUMS"
+cp -r "$T/cve-kit" "$T/kit-added"
+echo new >"$T/kit-added/extra.txt"
+refuse_sign "a file added after the build" "$T/kit-added" "SHA256SUMS"
+cp -r "$T/cve-kit" "$T/kit-noalias"
+rm "$T/kit-noalias/cve/aliases.csv"
+write_sums "$T/kit-noalias"
+refuse_sign "a kit without cve/aliases.csv" "$T/kit-noalias" "aliases.csv"
 
 # A signing key that is not the release key is refused before any signature.
 if (RELEASE_PUB="$T/pub-good"; sign_kit "$T/cve-kit" "$T/keyb.pub") 2>"$T/err"; then fail "sign_kit: a different key was not refused"
