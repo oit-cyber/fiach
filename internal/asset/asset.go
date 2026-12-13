@@ -321,16 +321,38 @@ func Load(r io.Reader) (*Inventory, []Rejection, error) {
 	return inv, rejected, nil
 }
 
-// rowSpan trims the blank lines before a record and the line terminator
-// after it from the byte range that the CSV reader consumed.
+// rowSpan trims the empty lines before a record and the line terminator
+// after it from the byte range that the CSV reader consumed. It removes one
+// "\n" or "\r\n" at the end and no other "\r": a "\r" before that terminator
+// belongs to the last cell, as the CSV reader reads it.
 func rowSpan(data []byte, start, end int64) (offset, length int64) {
-	for start < end && (data[start] == '\n' || data[start] == '\r') {
-		start++
+	for start < end {
+		switch {
+		case data[start] == '\n':
+			start++
+		case data[start] == '\r' && start+1 < end && data[start+1] == '\n':
+			start += 2
+		default:
+			end = trimTerminator(data, start, end)
+			return start, end - start
+		}
 	}
-	for end > start && (data[end-1] == '\n' || data[end-1] == '\r') {
+	return start, 0
+}
+
+// trimTerminator removes the line terminator at end. At the end of the file
+// the CSV reader also drops one lone "\r", so the span does too.
+func trimTerminator(data []byte, start, end int64) int64 {
+	switch {
+	case end > start && data[end-1] == '\n':
+		end--
+		if end > start && data[end-1] == '\r' {
+			end--
+		}
+	case end == int64(len(data)) && end > start && data[end-1] == '\r':
 		end--
 	}
-	return start, end - start
+	return end
 }
 
 func sha256Hex(b []byte) string {

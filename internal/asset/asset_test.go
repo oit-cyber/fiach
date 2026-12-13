@@ -3,9 +3,11 @@ package asset
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/csv"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
 	"slices"
@@ -677,6 +679,32 @@ func TestLoad_RecordsRowSpan(t *testing.T) {
 	}
 }
 
+// A row that ends in a carriage return before its line terminator keeps that
+// carriage return in its last cell (the CSV reader removes only the final
+// "\r\n"), so the span must keep it too.
+func TestLoad_RowSpanKeepsCarriageReturnOfLastCell(t *testing.T) {
+	row := "PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z-ot-1,Example Controls,exampleplc,2.1.0\r"
+	file := headerV3 + "\n" + row + "\r\n"
+	inv, rej := load(t, file)
+	if len(rej) != 0 {
+		t.Fatalf("rejections = %+v", rej)
+	}
+	a := inv.ByID("PLC-01")
+	if a.Firmware != "2.1.0\r" {
+		t.Fatalf("control: Firmware = %q, want the cell to keep its carriage return", a.Firmware)
+	}
+	if got := file[a.RowOffset : a.RowOffset+a.RowLength]; got != row {
+		t.Errorf("span reads %q, want %q", got, row)
+	}
+	// Positive control: a plain CRLF row loses only its terminator.
+	plain := "PLC-02,,plc-02.plant.example,OT,no,yes,,10.1.2.4,z-ot-1,,,"
+	file = headerV3 + "\n" + plain + "\r\n"
+	inv, _ = load(t, file)
+	if a := inv.ByID("PLC-02"); file[a.RowOffset:a.RowOffset+a.RowLength] != plain {
+		t.Errorf("control: plain CRLF span = %q", file[a.RowOffset:a.RowOffset+a.RowLength])
+	}
+}
+
 func FuzzLoad(f *testing.F) {
 	v2, err := os.ReadFile("testdata/inventory_v2.csv")
 	if err != nil {
@@ -693,11 +721,15 @@ func FuzzLoad(f *testing.F) {
 	f.Add([]byte(headerV3 +
 		"PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z,,,\n" +
 		"PLC-02,,plc-02.plant.example,OT,no,yes,,10.1.2.3,z,,,\n"))
+	f.Add([]byte(headerV3 + "PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z,,,2.1.0\r\r\n"))
+	f.Add([]byte(headerV3 + "PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z,,,2.1.0\r\r"))
+	f.Add([]byte(headerV3 + "PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z,,,2.1.0\r"))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		inv, _, err := Load(bytes.NewReader(data))
 		if err != nil {
 			return
 		}
+		rows := rowsByLine(t, data)
 		// A file that loads gives each address to at most one asset.
 		owner := map[netip.Addr]string{}
 		for _, a := range inv.All() {
@@ -719,8 +751,45 @@ func FuzzLoad(f *testing.F) {
 			if !bytes.Contains(data[a.RowOffset:end], []byte(a.ID)) {
 				t.Fatalf("the span of asset %q does not hold its ID", a.ID)
 			}
+			// The span, parsed alone with the same reader settings, gives the
+			// cells of the row. The span holds no line terminator, so the
+			// check adds one: without it the reader would drop a "\r" that
+			// ends the last cell.
+			alone := csv.NewReader(bytes.NewReader(append(slices.Clone(data[a.RowOffset:end]), '\r', '\n')))
+			alone.FieldsPerRecord = -1
+			cells, err := alone.Read()
+			if err != nil {
+				t.Fatalf("the span of asset %q does not parse alone: %v", a.ID, err)
+			}
+			if !slices.Equal(cells, rows[a.RowLine]) {
+				t.Fatalf("the span of asset %q parses to other cells than the row (line %d)", a.ID, a.RowLine)
+			}
 		}
 	})
+}
+
+// rowsByLine reads the whole file the way Load does and returns each record
+// by the line that it starts on.
+func rowsByLine(t *testing.T, data []byte) map[int][]string {
+	t.Helper()
+	cr := csv.NewReader(bytes.NewReader(bytes.TrimPrefix(data, []byte("\ufeff"))))
+	head, err := cr.Read()
+	if err != nil {
+		t.Fatalf("the file loaded but its header does not read again: %v", err)
+	}
+	cr.FieldsPerRecord = len(head)
+	rows := map[int][]string{}
+	for {
+		rec, err := cr.Read()
+		if errors.Is(err, io.EOF) {
+			return rows
+		}
+		if err != nil {
+			t.Fatalf("the file loaded but a row does not read again: %v", err)
+		}
+		line, _ := cr.FieldPos(0)
+		rows[line] = rec
+	}
 }
 
 // ipsCell returns n distinct addresses joined by single spaces.
