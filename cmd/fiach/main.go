@@ -1,14 +1,23 @@
 // Command fiach is the Fiach triage kit. It makes no network calls.
 //
 //	fiach assess -zip C -asset-id A -inventory I -evidence S -out O (-collector B | -collector-sha256 H)
+//	fiach keygen -out K (-person NAME -roles R | -log)
+//	fiach plan -evidence S -zip-sha256 H -asset-id A -inventory I -people L -key K -actionlog G -logkey J -out P
 //
 // assess is read-only: it stores the collection zip in the evidence store at
 // S, checks it, and writes report.json and report.md to O. It never replaces
 // an existing report.
 //
-// Exit status: 0 for a complete collection with no findings, 3 when a person
-// must read the report (findings, or an incomplete collection), 1 for an
-// error and 2 for a usage error. An incomplete collection is never 0.
+// keygen makes an Ed25519 key in file K (mode 0600, never replaced) and
+// prints the people-list line for it.
+//
+// plan assesses a stored collection again, writes an operator-signed plan to
+// P (never replaced) and logs one proposal per item. It sends nothing.
+//
+// Exit status: 0 for a complete collection with no findings (plan: no items),
+// 3 when a person must read the report or the plan (findings, items, or an
+// incomplete collection), 1 for an error and 2 for a usage error. An
+// incomplete collection is never 0.
 package main
 
 import (
@@ -44,18 +53,38 @@ var errUsage = errors.New("usage")
 
 func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr, time.Now)) }
 
+const usageText = `usage:
+  fiach assess -zip C -asset-id A -inventory I -evidence S -out O (-collector B | -collector-sha256 H)
+  fiach keygen -out K (-person NAME -roles R | -log)
+  fiach plan -evidence S -zip-sha256 H -asset-id A -inventory I -people L -key K -actionlog G -logkey J -out P
+`
+
 func run(args []string, stdout, stderr io.Writer, now func() time.Time) int {
-	if len(args) == 0 || args[0] != "assess" {
-		return say(stderr, exitUsage, "usage: fiach assess -zip C -asset-id A -inventory I -evidence S -out O (-collector B | -collector-sha256 H)\n")
+	if len(args) == 0 {
+		return say(stderr, exitUsage, "%s", usageText)
 	}
-	r, err := runAssess(args[1:], stdout, stderr, now)
+	name, rest := args[0], args[1:]
+	var code int
+	var err error
+	switch name {
+	case "assess":
+		var r report.Report
+		r, err = runAssess(rest, stdout, stderr, now)
+		code = exitCode(r)
+	case "keygen":
+		code, err = runKeygen(rest, stdout, stderr)
+	case "plan":
+		code, err = runPlan(rest, stdout, stderr, now)
+	default:
+		return say(stderr, exitUsage, "%s", usageText)
+	}
 	switch {
 	case errors.Is(err, errUsage):
-		return say(stderr, exitUsage, "fiach assess: %v\n", err)
+		return say(stderr, exitUsage, "fiach %s: %v\n", name, err)
 	case err != nil:
-		return say(stderr, exitError, "fiach assess: %v\n", err)
+		return say(stderr, exitError, "fiach %s: %v\n", name, err)
 	}
-	return exitCode(r)
+	return code
 }
 
 // say writes a message to stderr and returns code. If stderr fails, the
@@ -231,14 +260,14 @@ func writeReports(dir string, r report.Report) error {
 func writeNew(path string, body []byte) (err error) {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // G304: report path under the operator's -out.
 	if err != nil {
-		return fmt.Errorf("create report: %w", err)
+		return fmt.Errorf("create file: %w", err)
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
 	if _, err := f.Write(body); err != nil {
-		return fmt.Errorf("write report: %w", err)
+		return fmt.Errorf("write file: %w", err)
 	}
 	if err := f.Sync(); err != nil {
-		return fmt.Errorf("sync report: %w", err)
+		return fmt.Errorf("sync file: %w", err)
 	}
 	return nil
 }
