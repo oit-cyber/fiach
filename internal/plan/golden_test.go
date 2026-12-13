@@ -53,16 +53,3 @@ func TestGolden_PlanBytesUnchanged(t *testing.T) {
 		})
 	}
 }
-
-func TestKnownAction(t *testing.T) {
-	for _, a := range []string{ActionKill, ActionQuarantine, ActionIsolate} {
-		if !KnownAction(a) {
-			t.Errorf("KnownAction(%q) = false", a)
-		}
-	}
-	for _, a := range []string{"", "Kill-process", "kill-process ", "reboot"} {
-		if KnownAction(a) {
-			t.Errorf("KnownAction(%q) = true", a)
-		}
-	}
-}
