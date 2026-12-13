@@ -631,6 +631,9 @@ func TestCredentialBridge_ITAndOTLogon(t *testing.T) {
 	if b.Account != accountKey("alice", sidAlice) || !slices.Equal(b.ITHosts, []string{hk("WS-ENG-1")}) || !slices.Equal(b.OTHosts, []string{hk("PLC-1")}) {
 		t.Errorf("bridge = %+v", b)
 	}
+	if b.Name != "alice" || b.Domain != "CORP" {
+		t.Errorf("bridge account = %q in %q, want alice in CORP", b.Name, b.Domain)
+	}
 	if len(b.ITRefs) == 0 || len(b.OTRefs) == 0 {
 		t.Errorf("the bridge holds %d IT and %d OT evidence references, want both", len(b.ITRefs), len(b.OTRefs))
 	}

@@ -66,7 +66,10 @@ type Path struct {
 // possible between the hosts, so that every OT host keeps evidence while
 // there are 16 or fewer hosts.
 type Bridge struct {
-	Account          string
+	Account string
+	// Name and Domain are the account as the logon rows spelled it, byte for
+	// byte. Account is the node key, which names nothing to a reader.
+	Name, Domain     string
 	ITHosts, OTHosts []string
 	ITRefs, OTRefs   []evidence.Ref
 }
@@ -511,6 +514,7 @@ func (w *walker) bridgeOf(account uint64, use *accountUse) (Bridge, bool, error)
 	}
 	return Bridge{
 		Account: propString(n.Properties, keyProperty),
+		Name:    propString(n.Properties, "name"), Domain: propString(n.Properties, "domain"),
 		ITHosts: slices.Sorted(maps.Keys(it)), OTHosts: slices.Sorted(maps.Keys(ot)),
 		ITRefs: it.refs(), OTRefs: ot.refs(),
 	}, true, nil
