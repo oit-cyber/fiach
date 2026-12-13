@@ -2,6 +2,7 @@ package graph
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"maps"
 	"net/netip"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/oit-cyber/fiach/internal/asset"
 	"github.com/oit-cyber/fiach/internal/cve"
+	"github.com/oit-cyber/fiach/internal/evidence"
 	"github.com/oit-cyber/fiach/internal/zone"
 )
 
@@ -38,7 +40,9 @@ func newLoader(in LoadInput) *loader {
 // build reads every input and the bundle. It writes nothing to the graph.
 func (l *loader) build() (*plan, LoadSummary, error) {
 	l.addZones()
-	l.addInventory()
+	if err := l.addInventory(); err != nil {
+		return nil, LoadSummary{}, err
+	}
 	for i, ref := range l.in.Collections {
 		if err := l.addCollection(i, ref); err != nil {
 			return nil, LoadSummary{}, err
@@ -244,16 +248,41 @@ func (l *loader) addZones() {
 
 // addInventory adds every inventory asset, and the firmware of each asset
 // that names its vendor, product and firmware. An OT device has no collection,
-// so its firmware row is the only product that the CVE pass has for it.
-func (l *loader) addInventory() {
+// so its firmware row is the only product that the CVE pass has for it. The
+// INSTALLED edge of the firmware carries a reference to the inventory row.
+func (l *loader) addInventory() error {
+	var collector string
 	for _, a := range l.in.Inventory.All() {
 		host := l.assetHost(a)
 		if a.Vendor == "" || a.Product == "" || a.Firmware == "" {
 			continue
 		}
+		if l.in.InventorySHA256 == "" {
+			return errors.New("graph: the inventory has a firmware row, so load needs InventorySHA256")
+		}
+		if collector == "" {
+			var err error
+			if collector, err = l.in.Store.Collector(l.in.InventorySHA256); err != nil {
+				return fmt.Errorf("graph: read the collector hash of the inventory: %w", err)
+			}
+		}
+		ref := evidence.Ref{
+			InputSHA256: l.in.InventorySHA256, CollectorSHA256: collector,
+			Offset: a.RowOffset, Length: a.RowLength, RecordSHA256: a.RowSHA256, Line: int64(a.RowLine),
+		}
+		// Read the row back: a wrong hash must not leave a reference that
+		// points at other bytes. The error names the line, never the row.
+		if _, err := l.in.Store.Read(ref); err != nil {
+			return fmt.Errorf("graph: inventory line %d: the stored inventory does not hold the row: %w", a.RowLine, err)
+		}
+		refValue, err := listValue(ref)
+		if err != nil {
+			return err
+		}
 		sw := l.softwareNode("inventory", a.Vendor, a.Product, a.Firmware)
-		l.p.plainEdge(EdgeInstalled, host, sw, nil)
+		l.p.plainEdge(EdgeInstalled, host, sw, map[string]storage.Value{"ref": refValue})
 	}
+	return nil
 }
 
 func (l *loader) fail(i int, err error) error {

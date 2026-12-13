@@ -36,7 +36,12 @@ const gapRowsRejected = "the parser rejected some rows: they are not in the grap
 type LoadInput struct {
 	Store     *evidence.Store
 	Inventory *asset.Inventory
-	Zones     *zone.Register
+	// InventorySHA256 is the evidence input SHA of the inventory file, which
+	// the caller puts in the evidence store. Each firmware edge points at its
+	// inventory row through it. It may be empty only if no asset has a
+	// firmware row.
+	InventorySHA256 string
+	Zones           *zone.Register
 	// Bundle is nil for a load with no CVE pass.
 	Bundle      *cve.Bundle
 	Aliases     *cve.Aliases
@@ -102,6 +107,8 @@ func (in LoadInput) check() error {
 		return errors.New("graph: load needs an evidence store")
 	case in.Limits.MaxEntries <= 0:
 		return errors.New("graph: load needs collection limits")
+	case in.InventorySHA256 != "" && !evidence.IsSHA256Hex(in.InventorySHA256):
+		return errors.New("graph: the inventory hash is not a lowercase hex SHA-256")
 	}
 	if _, clash := in.Zones.ByID(unknownZone); clash {
 		return fmt.Errorf("graph: the zone register uses the reserved zone ID %q", unknownZone)

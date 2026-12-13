@@ -41,6 +41,9 @@ type loadEnv struct {
 	ev    *evidence.Store
 	inv   *asset.Inventory
 	zones *zone.Register
+	// invSHA is the evidence input SHA of the inventory file, which the
+	// caller of Load puts in the evidence store.
+	invSHA string
 }
 
 func newLoadEnv(t *testing.T, inventoryRows ...string) *loadEnv {
@@ -61,7 +64,12 @@ func newLoadEnv(t *testing.T, inventoryRows ...string) *loadEnv {
 	if len(inventoryRows) == 0 {
 		inventoryRows = []string{invWS, invPLC}
 	}
-	inv, rej, err := asset.Load(strings.NewReader(invHeader + strings.Join(inventoryRows, "")))
+	invCSV := invHeader + strings.Join(inventoryRows, "")
+	invIn, err := ev.Put(strings.NewReader(invCSV), collectorSH)
+	if err != nil {
+		t.Fatalf("store inventory: %v", err)
+	}
+	inv, rej, err := asset.Load(strings.NewReader(invCSV))
 	if err != nil || len(rej) != 0 {
 		t.Fatalf("asset.Load: rej=%v err=%v", rej, err)
 	}
@@ -74,7 +82,7 @@ func newLoadEnv(t *testing.T, inventoryRows ...string) *loadEnv {
 	if err != nil {
 		t.Fatalf("LoadZones: %v", err)
 	}
-	return &loadEnv{t: t, s: s, ev: ev, inv: inv, zones: zones}
+	return &loadEnv{t: t, s: s, ev: ev, inv: inv, zones: zones, invSHA: invIn.SHA256}
 }
 
 func fixtureRows(t *testing.T, kind string) string {
@@ -161,7 +169,7 @@ func (e *loadEnv) ref(zipBytes []byte, assetID string) CollectionRef {
 }
 
 func (e *loadEnv) input(refs ...CollectionRef) LoadInput {
-	return LoadInput{Store: e.ev, Inventory: e.inv, Zones: e.zones, Collections: refs, Limits: velociraptor.DefaultCollectionLimits}
+	return LoadInput{Store: e.ev, Inventory: e.inv, InventorySHA256: e.invSHA, Zones: e.zones, Collections: refs, Limits: velociraptor.DefaultCollectionLimits}
 }
 
 func (e *loadEnv) load(refs ...CollectionRef) LoadSummary {
@@ -665,6 +673,65 @@ func TestLoad_SoftwareMatchesBundle(t *testing.T) {
 		intProp(t, meta.Properties, "records") != 4 || intProp(t, meta.Properties, "unparsed") != 0 {
 		t.Errorf("Meta = %v", meta.Properties)
 	}
+}
+
+func TestLoad_FirmwareEdgeCarriesInventoryRef(t *testing.T) {
+	e := newLoadEnv(t)
+	e.load()
+	plc := e.node(LabelHost, "PLC-1")
+	edges, err := e.s.VisibleOutgoing(plc.ID, EdgeInstalled)
+	if err != nil || len(edges) != 1 {
+		t.Fatalf("INSTALLED edges of PLC-1 = %d (err %v), want 1", len(edges), err)
+	}
+	var ref evidence.Ref
+	if err := json.Unmarshal(edges[0].Properties["ref"].Data, &ref); err != nil {
+		t.Fatalf("the firmware edge has no ref: %v", err)
+	}
+	if ref.InputSHA256 != e.invSHA {
+		t.Errorf("ref input = %q, want the inventory SHA-256", ref.InputSHA256)
+	}
+	raw, err := e.ev.Read(ref)
+	if err != nil {
+		t.Fatalf("ref does not read back: %v", err)
+	}
+	if !strings.HasPrefix(string(raw), "PLC-1,") || strings.Contains(string(raw), "WS-ENG-1") || !strings.HasSuffix(string(raw), "2.1.0") {
+		t.Errorf("ref bytes = %q, want the PLC-1 row alone", raw)
+	}
+
+	t.Run("a firmware row with no inventory hash is refused", func(t *testing.T) {
+		e := newLoadEnv(t)
+		in := e.input()
+		in.InventorySHA256 = ""
+		if _, err := e.s.Load(in); err == nil {
+			t.Fatal("Load accepted a firmware row with no inventory SHA-256")
+		}
+		if n, ed := e.totals(); n != 0 || ed != 0 {
+			t.Errorf("a refused load wrote %d nodes and %d edges", n, ed)
+		}
+	})
+	t.Run("another stored input is refused", func(t *testing.T) {
+		e := newLoadEnv(t)
+		other, err := e.ev.Put(strings.NewReader("not the inventory\n"), collectorSH)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in := e.input()
+		in.InventorySHA256 = other.SHA256
+		if _, err := e.s.Load(in); err == nil {
+			t.Fatal("Load accepted a hash whose bytes are not the inventory")
+		}
+		if n, ed := e.totals(); n != 0 || ed != 0 {
+			t.Errorf("a refused load wrote %d nodes and %d edges", n, ed)
+		}
+	})
+	t.Run("an inventory with no firmware needs no hash", func(t *testing.T) {
+		e := newLoadEnv(t, invWS)
+		in := e.input()
+		in.InventorySHA256 = ""
+		if _, err := e.s.Load(in); err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+	})
 }
 
 func TestLoad_NoBundleWritesNoCVEData(t *testing.T) {

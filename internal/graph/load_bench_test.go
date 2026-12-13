@@ -38,6 +38,10 @@ func BenchmarkLoad(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
+	invIn, err := ev.Put(strings.NewReader(inv.String()), collectorSH)
+	if err != nil {
+		b.Fatal(err)
+	}
 
 	for b.Loop() {
 		b.StopTimer()
@@ -46,7 +50,7 @@ func BenchmarkLoad(b *testing.B) {
 			b.Fatal(err)
 		}
 		b.StartTimer()
-		sum, err := s.Load(LoadInput{Store: ev, Inventory: assets, Bundle: bundle, Limits: velociraptor.DefaultCollectionLimits})
+		sum, err := s.Load(LoadInput{Store: ev, Inventory: assets, InventorySHA256: invIn.SHA256, Bundle: bundle, Limits: velociraptor.DefaultCollectionLimits})
 		b.StopTimer()
 		if err != nil {
 			b.Fatalf("Load: %v", err)
