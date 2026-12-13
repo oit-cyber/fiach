@@ -36,24 +36,37 @@ type artifactDef struct {
 type artifactCase struct {
 	file    string
 	name    string
-	sources []string // source artifacts the VQL must call
+	calls   []string // each text the VQL must hold: a plugin or a source artifact call
+	forbids []string // each text the VQL must not hold
 	columns []string // the contract columns, and no others
 }
 
 var artifactCases = []artifactCase{
 	{
 		file: "Custom.Fiach.Connections.yaml", name: "Custom.Fiach.Connections",
-		sources: []string{"Windows.Network.NetstatEnriched", "Linux.Network.NetstatEnriched"},
+		// Direct plugins with a name lookup. NetstatEnriched hashes and
+		// verifies every process binary, which an OT host must not take.
+		calls:   []string{"netstat(", "connections(", "pslist("},
+		forbids: []string{"Artifact.", "hash(", "authenticode(", "token("},
 		columns: []string{"Proto", "LocalIP", "LocalPort", "RemoteIP", "RemotePort", "State", "Pid", "Process"},
 	},
 	{
 		file: "Custom.Fiach.Logons.yaml", name: "Custom.Fiach.Logons",
-		sources: []string{"Windows.EventLogs.RDPAuth", "Linux.Sys.LastUserLogin"},
+		calls: []string{
+			"Artifact.Windows.EventLogs.RDPAuth(", "Artifact.Linux.Sys.LastUserLogin(",
+			// RDPAuth: skip the System and Terminal Services logs.
+			"System=", "LocalSessionManager=", "RemoteConnectionManager=",
+			// LastUserLogin: keep every account and the largest count.
+			"excluded_users=", "MaxCount=",
+		},
 		columns: []string{"Account", "Domain", "SID", "LogonType", "SourceIP", "Time", "EventID"},
 	},
 	{
 		file: "Custom.Fiach.Software.yaml", name: "Custom.Fiach.Software",
-		sources: []string{"Windows.Sys.Programs", "Linux.Debian.Packages", "Linux.RHEL.Packages"},
+		// The RHEL branch reads the rpm database with a fixed argv. dnf
+		// and yum write cache and log files on the host.
+		calls:   []string{"Artifact.Windows.Sys.Programs(", "Artifact.Linux.Debian.Packages(", `argv=["rpm", "-qa"`},
+		forbids: []string{"Linux.RHEL.Packages", "dnf", "yum"},
 		columns: []string{"Source", "Publisher", "Name", "Version"},
 	},
 }
@@ -83,9 +96,14 @@ func artifactGaps(t *testing.T, c artifactCase, text string) []string {
 		return append(gaps, "exactly one source")
 	}
 	q := def.Sources[0].Query
-	for _, s := range c.sources {
-		if !strings.Contains(q, "Artifact."+s+"(") {
-			gaps = append(gaps, "call of "+s)
+	for _, call := range c.calls {
+		if !strings.Contains(q, call) {
+			gaps = append(gaps, "call "+call)
+		}
+	}
+	for _, bad := range c.forbids {
+		if strings.Contains(q, bad) {
+			gaps = append(gaps, "forbidden "+bad)
 		}
 	}
 
@@ -105,6 +123,11 @@ func artifactGaps(t *testing.T, c artifactCase, text string) []string {
 	// The aliases are the columns of every row: the contract, then FiachEnd.
 	got := map[string]bool{}
 	for _, m := range aliasRe.FindAllStringSubmatch(q, -1) {
+		// A name with a leading underscore is a helper, not a column of the
+		// row: it does not leave the query that holds it.
+		if strings.HasPrefix(m[1], "_") {
+			continue
+		}
 		got[m[1]] = true
 	}
 	want := map[string]bool{"FiachEnd": true}
@@ -147,12 +170,16 @@ func TestArtifact_MatchesTheRowContract(t *testing.T) {
 			for _, col := range c.columns {
 				cuts = append(cuts, " AS "+col)
 			}
-			for _, s := range c.sources {
-				cuts = append(cuts, "Artifact."+s+"(")
-			}
+			cuts = append(cuts, c.calls...)
 			for _, cut := range cuts {
 				if gaps := artifactGaps(t, c, strings.ReplaceAll(text, cut, "")); len(gaps) == 0 {
 					t.Errorf("a definition without %q passed", cut)
+				}
+			}
+			for _, bad := range c.forbids {
+				planted := strings.Replace(text, "LET End = ", "-- "+bad+"\n      LET End = ", 1)
+				if gaps := artifactGaps(t, c, planted); len(gaps) == 0 {
+					t.Errorf("a definition with %q passed", bad)
 				}
 			}
 			extra := strings.Replace(text, "SELECT * FROM chain(", "SELECT 1 AS Extra FROM scope()\n\n      SELECT * FROM chain(", 1)

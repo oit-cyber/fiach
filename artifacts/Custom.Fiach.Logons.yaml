@@ -14,7 +14,11 @@ description: |
 
   Linux: Linux.Sys.LastUserLogin, interactive sessions in wtmp. Domain and
   SID are "", LogonType and EventID are 0. SourceIP is "" when wtmp holds no
-  address. A host with no wtmp file gives only the end row.
+  address. A host with no wtmp file gives only the end row. The call keeps
+  every account (excluded_users matches no name) and reads at most 100000
+  records from each wtmp file, the limit of the source profile. Its default
+  of 10000 cuts a busy host short without notice. Windows reads the Security
+  log only: the System and Terminal Services logs are not parsed.
 
   The artifact reads only. It changes no file and no event log.
 
@@ -26,6 +30,19 @@ sources:
 
       LET Text(X) = if(condition=X, then=str(str=X), else="")
 
+      -- RDPAuth parses four logs by default. Fiach reads Security only, so
+      -- the other three point at a path that holds no file.
+      LET NoLog = "C:/Fiach-not-a-log.evtx"
+
+      -- LastUserLogin drops accounts that match excluded_users (default
+      -- "ansible|LOGIN"). This regex matches no text, so no account drops.
+      LET NoAccount = '''[^\s\S]'''
+
+      -- The largest count that the wtmp profile of the source accepts for
+      -- one file (its max_count). The default of 10000 cuts a busy host
+      -- short without notice.
+      LET MaxWtmpRecords = 100000
+
       LET Utc = "2006-01-02T15:04:05Z07:00"
 
       LET WindowsRows = SELECT
@@ -35,7 +52,8 @@ sources:
              then="", else=SourceIP) AS SourceIP,
           timestamp_format(time=EventTime, format=Utc) AS Time,
           int(int=EventID) AS EventID
-        FROM Artifact.Windows.EventLogs.RDPAuth()
+        FROM Artifact.Windows.EventLogs.RDPAuth(
+          System=NoLog, LocalSessionManager=NoLog, RemoteConnectionManager=NoLog)
         WHERE Channel = "Security" AND EventID IN (4624, 4625)
           AND str(str=LogonType) =~ "^(3|7|10)$"
 
@@ -46,7 +64,8 @@ sources:
              then="", else=str(str=login_IpAddr)) AS SourceIP,
           timestamp_format(time=login_time, format=Utc) AS Time,
           0 AS EventID
-        FROM Artifact.Linux.Sys.LastUserLogin()
+        FROM Artifact.Linux.Sys.LastUserLogin(
+          excluded_users=NoAccount, MaxCount=MaxWtmpRecords)
 
       LET Rows = SELECT * FROM if(condition=Os[0].OS = "windows",
         then=WindowsRows, else=LinuxRows)

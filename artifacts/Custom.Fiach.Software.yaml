@@ -9,9 +9,14 @@ description: |
 
   Source is "windows.programs" (Windows.Sys.Programs, with a display name),
   "debian" (Linux.Debian.Packages, deb packages in state installed) or
-  "rhel" (Linux.RHEL.Packages). The Linux sources give no publisher, so
-  Publisher is "". A Linux host with neither dpkg nor dnf or yum gives only
-  the end row.
+  "rhel" (the rpm database). The Linux sources give no publisher, so
+  Publisher is "". A Linux host with neither dpkg nor rpm gives only the end
+  row.
+
+  The rhel rows come from "rpm -qa" with a fixed argument list, not from
+  Linux.RHEL.Packages. That artifact runs "dnf list installed", which writes
+  cache and log files on the host. Name and Version are the rpm NAME and
+  VERSION-RELEASE.
 
   The artifact reads only. It installs, removes and updates nothing.
 
@@ -37,15 +42,25 @@ sources:
         FROM Artifact.Linux.Debian.Packages(source="DebPackages")
         WHERE State = "installed"
 
+      -- A fixed argv: no value from the host reaches the command line. rpm -qa
+      -- only reads the rpm database. The package managers write cache files.
+      LET RpmOut <= SELECT Stdout FROM execve(
+        argv=["rpm", "-qa", "--queryformat", "%{NAME}\t%{VERSION}-%{RELEASE}\n"],
+        length=100000000)
+
       LET RhelRows = SELECT
           "rhel" AS Source, "" AS Publisher,
-          Text(X=Package) AS Name, Text(X=Version) AS Version
-        FROM Artifact.Linux.RHEL.Packages()
+          _Parsed.Name AS Name, _Parsed.Version AS Version
+        FROM foreach(row=split(string=RpmOut[0].Stdout, sep="\n"), query={
+          SELECT parse_string_with_regex(string=_value,
+            regex='''^(?P<Name>[^\t]+)\t(?P<Version>.+)$''') AS _Parsed
+          FROM scope()
+        })
+        WHERE _Parsed.Name
 
-      -- A source runs only on a host that holds its package tool. The RHEL
-      -- artifact logs an error when it finds neither dnf nor yum.
+      -- A source runs only on a host that holds its package tool.
       LET HasDpkg = SELECT * FROM glob(globs="/var/lib/dpkg/status")
-      LET HasRpm = SELECT * FROM glob(globs=["/usr/bin/dnf", "/usr/bin/yum"])
+      LET HasRpm = SELECT * FROM glob(globs=["/usr/bin/rpm", "/bin/rpm"])
 
       LET Rows = SELECT * FROM if(condition=Os[0].OS = "windows",
         then=WindowsRows,
