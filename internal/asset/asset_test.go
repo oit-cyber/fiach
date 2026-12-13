@@ -724,6 +724,8 @@ func FuzzLoad(f *testing.F) {
 	f.Add([]byte(headerV3 + "PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z,,,2.1.0\r\r\n"))
 	f.Add([]byte(headerV3 + "PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z,,,2.1.0\r\r"))
 	f.Add([]byte(headerV3 + "PLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z,,,2.1.0\r"))
+	// Empty lines before and after a row: the span must hold the row only.
+	f.Add([]byte(headerV3 + "\n\r\nPLC-01,,plc-01.plant.example,OT,yes,yes,,10.1.2.3,z,,,2.1.0\r\n\n"))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		inv, _, err := Load(bytes.NewReader(data))
 		if err != nil {
@@ -763,6 +765,15 @@ func FuzzLoad(f *testing.F) {
 			}
 			if !slices.Equal(cells, rows[a.RowLine]) {
 				t.Fatalf("the span of asset %q parses to other cells than the row (line %d)", a.ID, a.RowLine)
+			}
+			// The span is the row and nothing else: no second record follows
+			// (the reader skips empty lines, so a leading one needs its own
+			// check), and the span does not start with a line terminator.
+			if _, err := alone.Read(); !errors.Is(err, io.EOF) {
+				t.Fatalf("the span of asset %q holds more than one record (second read: %v)", a.ID, err)
+			}
+			if span := data[a.RowOffset:end]; bytes.HasPrefix(span, []byte("\n")) || bytes.HasPrefix(span, []byte("\r\n")) {
+				t.Fatalf("the span of asset %q starts with a line terminator", a.ID)
 			}
 		}
 	})
