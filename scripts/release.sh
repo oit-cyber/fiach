@@ -3,6 +3,7 @@
 #   release.sh                  full kit into dist/ (needs VERSION, RULES, VR_CACHE)
 #   release.sh bins OUTDIR      the three Fiach binaries only (used by release-check)
 #   release.sh collectors OUTDIR  the two collectors only (needs RULES, VR_CACHE)
+#   release.sh sign-key KEYFILE   refuse unless KEYFILE holds the key of internal/release/release.pub
 # The build makes no network call: GOPROXY=off, GOTOOLCHAIN=local, and the
 # collectors take their base binaries from VR_CACHE.
 set -euo pipefail
@@ -47,6 +48,35 @@ check_vr_binary() {
 	[ -n "$want" ] || die "no pinned SHA-256 for $name"
 	got="$(sha256sum "$VR_CACHE/$name" | cut -d' ' -f1)"
 	[ "$got" = "$want" ] || die "SHA-256 of $name differs from packaging/velociraptor.sha256"
+}
+
+RELEASE_PUB="$ROOT/internal/release/release.pub"
+
+# key_fields FILE: "TYPE BASE64" of the one key line, comment ignored. Blank
+# lines and lines that start with "#" are skipped, as in internal/release.
+# It fails when the file holds no key line or more than one.
+key_fields() {
+	awk '/^[[:space:]]*(#|$)/ { next } { n++; if (n == 1) out = $1 " " $2 } END { if (n != 1) exit 1; print out }' "$1"
+}
+
+# check_release_key FILE: FILE must hold exactly one ssh-ed25519 key that
+# ssh-keygen accepts. The Go side embeds the same file, so a kit that passes
+# this check carries a key that loads.
+check_release_key() {
+	local fields
+	fields="$(key_fields "$1" 2>/dev/null)" || die "internal/release/release.pub holds no valid release key"
+	[ "${fields%% *}" = "ssh-ed25519" ] || die "internal/release/release.pub holds no valid release key"
+	ssh-keygen -l -f /dev/stdin <<<"$fields x" >/dev/null 2>&1 || die "internal/release/release.pub holds no valid release key"
+}
+
+# verify_sign_key KEYFILE [PUBFILE]: the signing key must be the key in PUBFILE
+# (default internal/release/release.pub), compared by type and base64 field.
+verify_sign_key() {
+	local pub="${2:-$RELEASE_PUB}" want got
+	check_release_key "$pub"
+	want="$(key_fields "$pub")"
+	got="$(key_fields "$1" 2>/dev/null)" || die "RELEASE_KEY is not the key in internal/release/release.pub"
+	[ "$got" = "$want" ] || die "RELEASE_KEY is not the key in internal/release/release.pub"
 }
 
 build_bins() {
@@ -125,6 +155,7 @@ build_kit() {
 	[ -n "${RULES:-}" ] || die "set RULES to the YARA rule file"
 	RULES="$(abs_file "$RULES")"
 	cd "$ROOT"
+	check_release_key "$RELEASE_PUB"
 	[ -z "$(git status --porcelain)" ] || die "the work tree is not clean"
 	[ "$(git rev-parse --verify "refs/tags/$VERSION^{commit}" 2>/dev/null)" = "$(git rev-parse HEAD)" ] ||
 		die "$VERSION is not a tag at HEAD"
@@ -151,6 +182,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 	"") build_kit ;;
 	bins) [ -n "${2:-}" ] || die "usage: release.sh bins OUTDIR"; build_bins "$2" ;;
 	collectors) [ -n "${2:-}" ] || die "usage: release.sh collectors OUTDIR"; build_collectors "$2" ;;
+	sign-key) [ -n "${2:-}" ] || die "usage: release.sh sign-key KEYFILE"; verify_sign_key "$2" ;;
 	*) die "unknown mode: $1" ;;
 	esac
 fi

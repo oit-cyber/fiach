@@ -84,5 +84,37 @@ if VR_PINS="$T/pins" TMPDIR="$T/tmp" VR_CACHE="$T/cache" RULES="$T/normal.yar" "
 elif grep -q 'differs from packaging/velociraptor.sha256' "$T/err"; then pass "env pins: VR_PINS in the environment is ignored, the stub binary is refused"
 else fail "env pins: refused for another reason: $(cat "$T/err")"; fi
 
+# --- release key: build_kit refuses a release.pub with no valid key, and
+# make sign refuses a signing key that differs. A throwaway key made in the
+# test folder is the positive control. No real key is used.
+ssh-keygen -q -t ed25519 -N '' -C lab-a -f "$T/keya"
+ssh-keygen -q -t ed25519 -N '' -C lab-b -f "$T/keyb"
+printf '# comment only\n' >"$T/pub-empty"
+printf '# c\n\n%s\n' "$(cat "$T/keya.pub")" >"$T/pub-good"
+printf '%s\n%s\n' "$(cat "$T/keya.pub")" "$(cat "$T/keyb.pub")" >"$T/pub-two"
+printf 'ssh-ed25519 AAAAnotakey lab\n' >"$T/pub-bad"
+printf 'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC7 lab\n' >"$T/pub-rsa"
+sed 's/ lab-a$/ renamed/' "$T/keya.pub" >"$T/keya-renamed.pub"
+
+if (check_release_key "$T/pub-good") 2>"$T/err"; then pass "release key: a valid key loads"
+else fail "release key: control: a valid key was refused: $(cat "$T/err")"; fi
+for f in empty two bad rsa; do
+	if (check_release_key "$T/pub-$f") 2>"$T/err"; then
+		fail "release key: $f was not refused"
+	elif grep -q 'internal/release/release.pub holds no valid release key' "$T/err"; then pass "release key: $f refused with the clear error"
+	else fail "release key: $f refused with another error: $(cat "$T/err")"; fi
+done
+
+if (verify_sign_key "$T/keya.pub" "$T/pub-good") 2>"$T/err"; then pass "sign key: the same key passes"
+else fail "sign key: control: the same key was refused: $(cat "$T/err")"; fi
+if (verify_sign_key "$T/keya-renamed.pub" "$T/pub-good") 2>"$T/err"; then pass "sign key: a different comment passes"
+else fail "sign key: a different comment was refused: $(cat "$T/err")"; fi
+if (verify_sign_key "$T/keyb.pub" "$T/pub-good") 2>"$T/err"; then
+	fail "sign key: a different key was not refused"
+elif grep -q 'RELEASE_KEY is not the key in internal/release/release.pub' "$T/err"; then pass "sign key: a different key refused with the clear error"
+else fail "sign key: refused with another error: $(cat "$T/err")"; fi
+if (verify_sign_key "$T/keya.pub" "$T/pub-empty") 2>"$T/err"; then fail "sign key: an empty release.pub was not refused"
+else pass "sign key: an empty release.pub is refused"; fi
+
 [ "$fails" -eq 0 ] || { echo "release-test: $fails failure(s)" >&2; exit 1; }
 echo "release-test: PASS"

@@ -50,4 +50,5 @@ release-check:
 sign:
 	@test -n "$$RELEASE_KEY" || { echo "make sign: set RELEASE_KEY to the release public key file" >&2; exit 1; }
 	@test -n "$$VERSION" || { echo "make sign: set VERSION" >&2; exit 1; }
+	scripts/release.sh sign-key "$$RELEASE_KEY"
 	ssh-keygen -Y sign -f "$$RELEASE_KEY" -n fiach-release@oit-cyber "dist/fiach-kit-$$VERSION/SHA256SUMS"
