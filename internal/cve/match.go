@@ -30,7 +30,7 @@ const (
 // of the rules must change it, so that a stored match from an older rule is
 // not trusted. It holds no 0x1f byte, which the stored trust key uses as a
 // separator.
-const MatcherVersion = "1"
+const MatcherVersion = "2"
 
 // Product is a collected Software row or an inventory firmware row. A later
 // step converts the row. Vendor holds the publisher or manufacturer.
@@ -204,6 +204,10 @@ type rangeResult int
 const (
 	// rangeNone: the range does not cover the version.
 	rangeNone rangeResult = iota
+	// rangeUnclear: an exact unaffected version that cannot be compared with
+	// the installed version. It may be that version, so a default status of
+	// affected gives possible, not affected.
+	rangeUnclear
 	// rangeCleared: a range covers the version and a change point inside it
 	// says "unaffected". The default status must not apply, but another range
 	// can still say affected.
@@ -243,6 +247,9 @@ func decideEntry(e Affected, version string) (string, []string) {
 		// The default covers only a version that no listed range or
 		// version covers.
 		return StatusAffected, bounds
+	case best == rangeUnclear && e.DefaultStatus == "affected":
+		// A listed unaffected version may be the installed one.
+		return StatusPossible, bounds
 	}
 	return "", nil
 }
@@ -255,7 +262,7 @@ func decideExact(v Version, version string) rangeResult {
 		// A string compare is no proof: the declared and the collected
 		// text can differ and still name one build.
 		if v.Status == "unaffected" {
-			return rangeNone
+			return rangeUnclear
 		}
 		return rangePossible
 	}

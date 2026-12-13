@@ -160,6 +160,11 @@ func TestMatch_UncomparableVersionIsPossible(t *testing.T) {
 		{"placeholder n/a", affectedRange("semver", "n/a", "1.4.0", ""), "1.3.0"},
 		{"unknown versionType", affectedRange("git", "1.2.0", "1.4.0", ""), "1.3.0"},
 		{"uncomparable bound", affectedRange("custom", "1.2.0", "2019 R3", ""), "1.3.0"},
+		// A default-affected entry with an exact unaffected version that
+		// cannot be compared: the installed version may be the unaffected one.
+		{"default affected, uncomparable unaffected", defaultAffectedExcept("semver", "2.0"), "2.0 R2"},
+		{"default affected, placeholder unaffected", defaultAffectedExcept("semver", "*"), "2.0.0"},
+		{"default affected, unknown versionType", defaultAffectedExcept("git", "2.0"), "2.0"},
 	}
 	for _, c := range cases {
 		m, ok := MatchRecord(rec(c.a), prod(c.v), nil)
@@ -170,6 +175,29 @@ func TestMatch_UncomparableVersionIsPossible(t *testing.T) {
 	// Positive control: a clean version in the same range is affected.
 	if m, _ := MatchRecord(rec(good), prod("1.3.0"), nil); m.Status != "affected" {
 		t.Fatalf("control: %+v", m)
+	}
+	// Positive controls for the default: a comparable other version is
+	// affected, the unaffected version itself is not listed, and a default
+	// that is not affected lists nothing for an uncomparable version.
+	if m, _ := MatchRecord(rec(defaultAffectedExcept("semver", "2.0")), prod("1.0"), nil); m.Status != "affected" {
+		t.Errorf("control: other version = %+v, want affected", m)
+	}
+	if _, ok := MatchRecord(rec(defaultAffectedExcept("semver", "2.0")), prod("2.0"), nil); ok {
+		t.Error("control: the unaffected version is listed")
+	}
+	notDefault := defaultAffectedExcept("semver", "2.0")
+	notDefault.DefaultStatus = "unaffected"
+	if _, ok := MatchRecord(rec(notDefault), prod("2.0 R2"), nil); ok {
+		t.Error("control: a default that is not affected lists an uncomparable version")
+	}
+}
+
+// defaultAffectedExcept is an entry whose default status is affected, with
+// one exact unaffected version.
+func defaultAffectedExcept(vt, version string) Affected {
+	return Affected{
+		Source: "cna", Vendor: "Example Controls", Product: "exampleplc", DefaultStatus: "affected",
+		Versions: []Version{{Version: version, Status: "unaffected", VersionType: vt}},
 	}
 }
 
@@ -392,6 +420,11 @@ func FuzzCompareVersion(f *testing.F) {
 // The matcher version is part of the trust key of a stored match, so an empty
 // version would make every matcher change invisible.
 func TestMatcherVersionIsSet(t *testing.T) {
+	// Version 2: an uncomparable exact unaffected version makes a default
+	// affected entry possible, and a product with no vendor is not checked.
+	if MatcherVersion != "2" {
+		t.Errorf("MatcherVersion = %q, want 2", MatcherVersion)
+	}
 	if MatcherVersion == "" || strings.ContainsRune(MatcherVersion, 0x1f) {
 		t.Errorf("MatcherVersion = %q, want a non-empty text with no 0x1f", MatcherVersion)
 	}
