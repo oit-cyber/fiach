@@ -165,7 +165,8 @@ marker and run again. Do not delete a marker in a folder that holds graph
 files.
 
 Run, in the case folder (fiach makes neither the keys folder nor the
-report folder):
+report folder). KIT is the path of the kit folder: the CVE files stay in
+its cve folder, not in the case folder.
 
   mkdir -p keys reports
   fiach keygen -store keys/store.key      (once for each customer)
@@ -173,7 +174,8 @@ report folder):
     -storekey keys/store.key -store graph -inventory inventory.csv \
     -zones zones.csv -conduits conduits.csv -evidence store \
     -collections collections.csv \
-    -cve cve/cve.jsonl.gz -cve-sig cve/cve.jsonl.gz.sig -aliases cve/aliases.csv
+    -cve KIT/cve/cve.jsonl.gz -cve-sig KIT/cve/cve.jsonl.gz.sig \
+    -aliases KIT/cve/aliases.csv
   fiach graph paths -people people.csv -customer customer.json \
     -storekey keys/store.key -store graph -query reach-ot -out reports/reach
 
