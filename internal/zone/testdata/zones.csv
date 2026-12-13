@@ -1,0 +1,3 @@
+zone_id,zone_class,cidrs,description
+plant-ot,OT,10.1.0.0/16 fd00::/64,Example plant control network
+office-it,IT,10.2.0.0/16,Example office network
