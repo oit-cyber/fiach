@@ -144,6 +144,30 @@ func ParseCollection(r io.Reader, in evidence.Input, hostKey string, emit func(H
 // parse reads rows from a server export when hostKey is empty, otherwise from
 // an offline collection.
 func parse(r io.Reader, in evidence.Input, hostKey string, emit func(Hit) error) ([]Rejection, error) {
+	return scanRows(r, in,
+		func(line []byte) (Hit, error) { return parseRow(line, hostKey) },
+		func(h Hit, ref evidence.Ref) Hit {
+			ref.SourceIDs = []string{h.HostKey}
+			h.Ref = ref
+			return h
+		},
+		emit)
+}
+
+// scanRows is the line loop that every row parser shares. It reads JSONL
+// lines from r, passes each to decode, and calls emit with each accepted row
+// in input order, after attach has added the row's evidence ref (attach adds
+// the SourceIDs, which only the caller knows). A line that decode refuses,
+// or that is too long, becomes a Rejection and the loop goes on. It stops
+// early when emit returns an error, when r fails, or at the first rejection
+// past MaxRejections (with ErrTooManyRejections).
+func scanRows[T any](
+	r io.Reader,
+	in evidence.Input,
+	decode func(line []byte) (T, error),
+	attach func(row T, ref evidence.Ref) T,
+	emit func(T) error,
+) ([]Rejection, error) {
 	br := bufio.NewReaderSize(r, MaxLineLen+1)
 	var (
 		rejected []Rejection
@@ -168,13 +192,13 @@ func parse(r io.Reader, in evidence.Input, hostKey string, emit func(Hit) error)
 		}
 		lineNo++
 
-		var h Hit
+		var row T
 		err := readErr
 		if errors.Is(err, io.EOF) {
 			err = nil // the last line had no newline
 		}
 		if err == nil {
-			h, err = parseRow(line, hostKey)
+			row, err = decode(line)
 		}
 		if err != nil {
 			if rejErr := reject(err); rejErr != nil {
@@ -182,16 +206,15 @@ func parse(r io.Reader, in evidence.Input, hostKey string, emit func(Hit) error)
 			}
 		} else {
 			sum := sha256.Sum256(line)
-			h.Ref = evidence.Ref{
+			row = attach(row, evidence.Ref{
 				InputSHA256:     in.SHA256,
 				CollectorSHA256: in.CollectorSHA256,
 				Offset:          offset,
 				Length:          int64(len(line)),
 				RecordSHA256:    hex.EncodeToString(sum[:]),
 				Line:            lineNo,
-				SourceIDs:       []string{h.HostKey},
-			}
-			if emitErr := emit(h); emitErr != nil {
+			})
+			if emitErr := emit(row); emitErr != nil {
 				return rejected, emitErr
 			}
 		}
@@ -232,30 +255,38 @@ var knownColumns = map[string]bool{
 	"Pid": true, "ProcessStartTime": true, "FilePath": true, "FileSHA256": true,
 }
 
+// decodeStrict decodes one JSONL row into dst, a struct of pointer members.
+// A null member decodes to a nil pointer, the same as an absent one, so nulls
+// are refused first. Only names in known may appear in an error message: any
+// other name is input from the row's author.
+func decodeStrict(line []byte, dst any, known map[string]bool) error {
+	var members map[string]jsontext.Value
+	if err := json.Unmarshal(line, &members); err != nil {
+		return jsonError(err)
+	}
+	for name, v := range members {
+		if v.Kind() == 'n' {
+			if known[name] {
+				return fmt.Errorf("%w: %s is null", ErrInvalidRow, name)
+			}
+			return fmt.Errorf("%w: unknown column", ErrInvalidRow)
+		}
+	}
+	if err := json.Unmarshal(line, dst, json.RejectUnknownMembers(true)); err != nil {
+		return jsonError(err)
+	}
+	return nil
+}
+
 // parseRow decodes and checks one row. encoding/json/v2 rejects duplicate
 // names, invalid UTF-8, names in another case and trailing data by default;
 // RejectUnknownMembers adds unknown columns. A nested value in a column fails
 // on its type. Nesting depth is bounded by MaxLineLen and by json/v2's own
 // depth limit, not by a check here.
 func parseRow(line []byte, hostKey string) (Hit, error) {
-	// First pass: a null column decodes to a nil pointer, the same as an
-	// absent one, so nulls are refused before the struct decode can hide them.
-	var members map[string]jsontext.Value
-	if err := json.Unmarshal(line, &members); err != nil {
-		return Hit{}, jsonError(err)
-	}
-	for name, v := range members {
-		if v.Kind() == 'n' {
-			if knownColumns[name] {
-				return Hit{}, fmt.Errorf("%w: %s is null", ErrInvalidRow, name)
-			}
-			return Hit{}, fmt.Errorf("%w: unknown column", ErrInvalidRow)
-		}
-	}
-
 	var rw row
-	if err := json.Unmarshal(line, &rw, json.RejectUnknownMembers(true)); err != nil {
-		return Hit{}, jsonError(err)
+	if err := decodeStrict(line, &rw, knownColumns); err != nil {
+		return Hit{}, err
 	}
 
 	h := Hit{HostKey: hostKey}
