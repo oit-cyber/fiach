@@ -7,8 +7,11 @@ import (
 	"github.com/oit-cyber/fiach/internal/actionlog"
 )
 
-// LogInit is the payload of the first log entry. It binds the log to one
-// customer and to one people list.
+// LogInit is the payload of the first log entry. CheckInit binds the log to
+// one customer through CustomerID. It checks only the form of PeopleSHA256
+// (64 lowercase hex) and never compares it with a people list. The value is
+// a record of the list at init, not a binding: a later people list that holds
+// the same log key verifies the same log.
 type LogInit struct {
 	CustomerID   string `json:"customer_id"`
 	PeopleSHA256 string `json:"people_sha256"`
