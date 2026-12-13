@@ -3,6 +3,8 @@
 //	fiach assess -zip C -asset-id A -inventory I -evidence S -out O (-collector B | -collector-sha256 H)
 //	fiach keygen -out K (-person NAME -roles R | -log)
 //	fiach plan -evidence S -zip-sha256 H -asset-id A -inventory I -people L -key K -actionlog G -logkey J -out P
+//	fiach approve -plan P -key K -people L -inventory I -request R -ticket T [-for D] -out O
+//	fiach respond -plan P -approval T -people L -inventory I -actionlog G -logkey J
 //
 // assess is read-only: it stores the collection zip in the evidence store at
 // S, checks it, and writes report.json and report.md to O. It never replaces
@@ -14,10 +16,19 @@
 // plan assesses a stored collection again, writes an operator-signed plan to
 // P (never replaced) and logs one proposal per item. It sends nothing.
 //
+// approve lets a second person read one plan item and sign a token for it
+// with their own key (-for sets the window, 1h by default, 4h at most). It
+// prints the people list SHA-256, the inventory SHA-256 and the item, then
+// writes the token to O (never replaced). It never opens the action log.
+//
+// respond checks the plan and the token, then runs the approved item through
+// the dry-run sink. The sink changes nothing on any host. respond logs an
+// intent and a result, and it refuses a request that already has an intent.
+//
 // Exit status: 0 for a complete collection with no findings (plan: no items),
 // 3 when a person must read the report or the plan (findings, items, or an
 // incomplete collection), 1 for an error and 2 for a usage error. An
-// incomplete collection is never 0.
+// incomplete collection is never 0. approve and respond return 0 on success.
 package main
 
 import (
@@ -57,6 +68,8 @@ const usageText = `usage:
   fiach assess -zip C -asset-id A -inventory I -evidence S -out O (-collector B | -collector-sha256 H)
   fiach keygen -out K (-person NAME -roles R | -log)
   fiach plan -evidence S -zip-sha256 H -asset-id A -inventory I -people L -key K -actionlog G -logkey J -out P
+  fiach approve -plan P -key K -people L -inventory I -request R -ticket T [-for D] -out O
+  fiach respond -plan P -approval T -people L -inventory I -actionlog G -logkey J
 `
 
 func run(args []string, stdout, stderr io.Writer, now func() time.Time) int {
@@ -75,6 +88,10 @@ func run(args []string, stdout, stderr io.Writer, now func() time.Time) int {
 		code, err = runKeygen(rest, stdout, stderr)
 	case "plan":
 		code, err = runPlan(rest, stdout, stderr, now)
+	case "approve":
+		code, err = runApprove(rest, stdout, stderr, now)
+	case "respond":
+		code, err = runRespond(rest, stdout, stderr, now)
 	default:
 		return say(stderr, exitUsage, "%s", usageText)
 	}
