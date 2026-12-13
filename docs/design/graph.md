@@ -313,7 +313,9 @@ Recommendation: A now, and an issue on graphdb for B.
   -query reach-ot|blast|credential|conduit|vuln [-hops N] [-max N] -out FILE`:
   JSON and Markdown, with the coverage section first. `graph load` marks
   each host that has a YARA finding, so `blast` needs no extra input.
-- `fiach cve build -cvelist DIR -out FILE` (release machine only).
+- `fiach cve build -cvelist DIR -out FILE -commit HASH -date DATE` (release
+  machine only). It runs no git: `release.sh` reads the commit and its UTC date
+  and passes them.
 
 `graph` loads the customer chain first (`loadChain`, as in `plan`, `approve`
 and `respond`). The graphdb tenant ID is the `customer_id` of the verified

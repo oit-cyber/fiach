@@ -206,5 +206,106 @@ else fail "action switches: an unmatched glob refused with another error: $(cat 
 if (check_no_action_switches "$T") 2>"$T/err"; then fail "action switches: a folder passed"
 else pass "action switches: a folder refused"; fi
 
+# --- CVE bundle: build_cve reads a scratch git checkout of the synthetic
+# cvelistV5 tree, and sign_kit signs with the throwaway key keya. The commit and
+# author dates are fixed, so the checkout has the same commit date on every run.
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
+export GIT_AUTHOR_DATE="2026-12-01T10:20:30+00:00" GIT_COMMITTER_DATE="2026-12-01T10:20:30+00:00"
+mkdir -p "$T/cve-scratch"
+make_checkout() { # DIR: a clean git checkout of the synthetic tree, top level at DIR
+	mkdir -p "$1"
+	cp -r "$ROOT/internal/cve/testdata/cvelist/." "$1/"
+	git -C "$1" init -q
+	git -C "$1" add -A
+	git -C "$1" commit -q -m synthetic
+}
+make_checkout "$T/cve-scratch/clean"
+want_commit="$(git -C "$T/cve-scratch/clean" rev-parse HEAD)"
+want_date="2026-12-01T10:20:30Z"
+
+# Each refusal runs against its own copy of the clean checkout, so one failed
+# case cannot change the next. A fresh copy of the clean one is the control.
+copy_checkout() { cp -r "$T/cve-scratch/clean" "$1"; }
+refuse_cve() { # NAME DIR WORDS: build_cve must refuse with WORDS in the error
+	local name="$1" dir="$2" words="$3"
+	if (CVELIST_DIR="$dir" build_cve "$T/cve-kit-refused") 2>"$T/err"; then fail "build_cve: $name was not refused"
+	elif grep -qF "$words" "$T/err"; then pass "build_cve: $name refused with the clear error"
+	else fail "build_cve: $name refused with another error: $(cat "$T/err")"; fi
+}
+if (unset CVELIST_DIR; build_cve "$T/cve-kit-refused") 2>"$T/err"; then fail "build_cve: an unset CVELIST_DIR was not refused"
+elif grep -q 'set CVELIST_DIR' "$T/err"; then pass "build_cve: an unset CVELIST_DIR refused with the clear error"
+else fail "build_cve: an unset CVELIST_DIR refused with another error: $(cat "$T/err")"; fi
+refuse_cve "an empty CVELIST_DIR" "" "set CVELIST_DIR"
+mkdir -p "$T/cve-scratch/plain"
+cp -r "$ROOT/internal/cve/testdata/cvelist/." "$T/cve-scratch/plain/"
+refuse_cve "a folder with no git checkout" "$T/cve-scratch/plain" "not a git checkout"
+refuse_cve "a folder below the top of a checkout" "$T/cve-scratch/clean/cves" "not the top of a git checkout"
+copy_checkout "$T/cve-scratch/modified"
+printf '\n' >>"$T/cve-scratch/modified/cves/delta.json"
+refuse_cve "a modified tracked file" "$T/cve-scratch/modified" "local changes or untracked"
+copy_checkout "$T/cve-scratch/untracked"
+echo extra >"$T/cve-scratch/untracked/extra.txt"
+refuse_cve "an untracked file" "$T/cve-scratch/untracked" "local changes or untracked"
+# Control: the clean checkout builds, so each refusal above came from its cause.
+mkdir -p "$T/cve-kit"
+if (CVELIST_DIR="$T/cve-scratch/clean" build_cve "$T/cve-kit") 2>"$T/err"; then pass "build_cve: the clean checkout builds"
+else fail "build_cve: control: the clean checkout was refused: $(cat "$T/err")"; fi
+if gzip -dc "$T/cve-kit/cve/cve.jsonl.gz" 2>/dev/null | grep -qF "$want_commit" &&
+	gzip -dc "$T/cve-kit/cve/cve.jsonl.gz" 2>/dev/null | grep -qF "$want_date"; then pass "build_cve: the bundle records the commit and its UTC date"
+else fail "build_cve: the bundle lacks the commit or its date"; fi
+if cmp -s "$T/cve-kit/cve/aliases.csv" "$ROOT/packaging/cve-aliases.csv"; then pass "build_cve: aliases.csv equals packaging/cve-aliases.csv"
+else fail "build_cve: aliases.csv differs from packaging/cve-aliases.csv"; fi
+# A second build into the same kit must not replace the bundle.
+if (CVELIST_DIR="$T/cve-scratch/clean" build_cve "$T/cve-kit") 2>"$T/err"; then fail "build_cve: an existing bundle was replaced"
+else pass "build_cve: an existing bundle is refused"; fi
+
+# --- sign_kit: the kit holds the bundle, the aliases and two other files.
+mkdir -p "$T/cve-kit/bin"
+echo readme >"$T/cve-kit/README.txt"
+echo bin >"$T/cve-kit/bin/fiach"
+write_sums "$T/cve-kit"
+if grep -q 'cve/cve.jsonl.gz.sig' "$T/cve-kit/SHA256SUMS"; then fail "write_sums: listed a signature before signing"
+else pass "write_sums: no .sig line before signing"; fi
+if [ "$(awk '{print $2}' "$T/cve-kit/SHA256SUMS")" = "$(awk '{print $2}' "$T/cve-kit/SHA256SUMS" | LC_ALL=C sort)" ]; then pass "write_sums: the paths are sorted"
+else fail "write_sums: the paths are not sorted"; fi
+
+# A signing key that is not the release key is refused before any signature.
+if (RELEASE_PUB="$T/pub-good"; sign_kit "$T/cve-kit" "$T/keyb.pub") 2>"$T/err"; then fail "sign_kit: a different key was not refused"
+elif grep -q 'RELEASE_KEY is not the key' "$T/err" && [ ! -e "$T/cve-kit/cve/cve.jsonl.gz.sig" ]; then pass "sign_kit: a different key refused before any signature"
+else fail "sign_kit: a different key refused with another error: $(cat "$T/err")"; fi
+# Environment variables cannot change a namespace: the script sets both fixed.
+if env CVE_NAMESPACE=evil RELEASE_NAMESPACE=evil bash -c 'source "$1"; RELEASE_PUB="$2"; sign_kit "$3" "$4"' _ "$REL" "$T/pub-good" "$T/cve-kit" "$T/keya.pub" 2>"$T/err"; then
+	pass "sign_kit: the same key signs"
+else fail "sign_kit: control: the release key was refused: $(cat "$T/err")"; fi
+
+printf 'fiach-release %s\n' "$(awk '{print $1, $2}' "$T/keya.pub")" >"$T/allowed"
+verify_sig() { # FILE SIG NAMESPACE
+	ssh-keygen -Y verify -f "$T/allowed" -I fiach-release -n "$3" -s "$2" <"$1" >/dev/null 2>&1
+}
+kit="$T/cve-kit"
+if verify_sig "$kit/cve/cve.jsonl.gz" "$kit/cve/cve.jsonl.gz.sig" fiach-cve@oit-cyber; then pass "sign_kit: the bundle signature verifies under fiach-cve@oit-cyber"
+else fail "sign_kit: the bundle signature does not verify under fiach-cve@oit-cyber"; fi
+if verify_sig "$kit/cve/cve.jsonl.gz" "$kit/cve/cve.jsonl.gz.sig" fiach-release@oit-cyber; then fail "sign_kit: the bundle signature verifies under fiach-release@oit-cyber"
+else pass "sign_kit: the bundle signature is refused under fiach-release@oit-cyber"; fi
+if verify_sig "$kit/SHA256SUMS" "$kit/SHA256SUMS.sig" fiach-release@oit-cyber; then pass "sign_kit: SHA256SUMS.sig verifies under fiach-release@oit-cyber"
+else fail "sign_kit: SHA256SUMS.sig does not verify under fiach-release@oit-cyber"; fi
+if verify_sig "$kit/SHA256SUMS" "$kit/SHA256SUMS.sig" fiach-cve@oit-cyber; then fail "sign_kit: SHA256SUMS.sig verifies under fiach-cve@oit-cyber"
+else pass "sign_kit: SHA256SUMS.sig is refused under fiach-cve@oit-cyber"; fi
+if grep -q ' cve/cve.jsonl.gz.sig$' "$kit/SHA256SUMS"; then pass "sign_kit: SHA256SUMS lists cve/cve.jsonl.gz.sig"
+else fail "sign_kit: SHA256SUMS does not list cve/cve.jsonl.gz.sig"; fi
+if grep -qE ' (SHA256SUMS|SHA256SUMS.sig)$' "$kit/SHA256SUMS"; then fail "sign_kit: SHA256SUMS lists itself or its signature"
+else pass "sign_kit: SHA256SUMS lists neither itself nor its signature"; fi
+if (cd "$kit" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then pass "sign_kit: sha256sum -c accepts SHA256SUMS"
+else fail "sign_kit: sha256sum -c refuses SHA256SUMS"; fi
+# Control: the check can fail. A changed bundle byte must be caught.
+cp "$kit/cve/cve.jsonl.gz" "$T/bundle-saved"
+echo x >>"$kit/cve/cve.jsonl.gz"
+if (cd "$kit" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then fail "sign_kit: control: sha256sum -c accepted a changed bundle"
+else pass "sign_kit: control: sha256sum -c refuses a changed bundle"; fi
+cp "$T/bundle-saved" "$kit/cve/cve.jsonl.gz"
+# A second signing must not replace a signature.
+if (RELEASE_PUB="$T/pub-good"; sign_kit "$kit" "$T/keya.pub") 2>"$T/err"; then fail "sign_kit: an existing signature was replaced"
+else pass "sign_kit: an existing signature is refused"; fi
+
 [ "$fails" -eq 0 ] || { echo "release-test: $fails failure(s)" >&2; exit 1; }
 echo "release-test: PASS"

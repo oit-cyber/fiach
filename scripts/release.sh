@@ -6,6 +6,8 @@
 #   release.sh check-go           refuse unless the Go version equals the toolchain line of go.mod
 #   release.sh compare-kit BINDIR SUMS  refuse unless the binaries in BINDIR equal the bin/ lines of SUMS
 #   release.sh sign-key KEYFILE   refuse unless KEYFILE holds the key of internal/release/release.pub
+#   release.sh sign-kit KITDIR KEYFILE  check KEYFILE, sign the CVE bundle, list its .sig, sign SHA256SUMS
+# The full kit needs CVELIST_DIR too: a clean git checkout of cvelistV5.
 # The build makes no network call: GOPROXY=off, GOTOOLCHAIN=local, and the
 # collectors take their base binaries from VR_CACHE.
 set -euo pipefail
@@ -217,6 +219,60 @@ build_collectors() {
 	build_collector Windows VelociraptorWindows "velociraptor-${VR_VERSION}-windows-amd64.exe" collector-windows.yaml.tmpl fiach-collector-windows-amd64.exe "$out"
 }
 
+# Fixed strings, never read from the environment: a namespace that a caller
+# could set would let a signature for one purpose pass for another.
+readonly CVE_NAMESPACE="fiach-cve@oit-cyber"
+readonly RELEASE_NAMESPACE="fiach-release@oit-cyber"
+
+# write_sums KITDIR: SHA256SUMS lists every file of the kit by relative path,
+# sorted, except SHA256SUMS and its signature. build_kit and sign_kit share it,
+# so the second list differs from the first only by the files that sign_kit adds.
+write_sums() {
+	local kit="$1" files
+	files="$(cd "$kit" && find . -type f ! -path ./SHA256SUMS ! -path ./SHA256SUMS.sig | sed 's#^\./##' | LC_ALL=C sort)" ||
+		die "could not list the files of $kit"
+	[ -n "$files" ] || die "no file in $kit"
+	(cd "$kit" && printf '%s\n' "$files" | xargs -d '\n' sha256sum >SHA256SUMS) || die "could not write SHA256SUMS in $kit"
+}
+
+# build_cve KITDIR: write cve/cve.jsonl.gz and cve/aliases.csv from the
+# cvelistV5 checkout CVELIST_DIR. The checkout must be the top of a git work
+# tree with no change and no untracked file, so that the commit and its date
+# describe the bytes that the bundle reads.
+build_cve() {
+	local kit="$1" dir top commit date
+	[ -n "${CVELIST_DIR:-}" ] || die "set CVELIST_DIR to a clean cvelistV5 git checkout"
+	[ -d "$CVELIST_DIR" ] || die "CVELIST_DIR is not a folder"
+	dir="$(cd "$CVELIST_DIR" && pwd -P)"
+	top="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null)" || die "CVELIST_DIR is not a git checkout"
+	[ "$(cd "$top" && pwd -P)" = "$dir" ] || die "CVELIST_DIR is not the top of a git checkout"
+	local status
+	status="$(git -C "$dir" status --porcelain)" || die "git status failed in CVELIST_DIR"
+	[ -z "$status" ] || die "CVELIST_DIR has local changes or untracked files"
+	commit="$(git -C "$dir" rev-parse HEAD)" || die "git rev-parse failed in CVELIST_DIR"
+	date="$(TZ=UTC git -C "$dir" log -1 --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ)" || die "git log failed in CVELIST_DIR"
+	[[ "$commit" =~ ^[0-9a-f]{40}$ ]] || die "the cvelistV5 commit is not 40 lowercase hex characters"
+	[[ "$date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || die "the cvelistV5 commit date is not RFC 3339 UTC"
+	mkdir -p "$kit/cve"
+	(cd "$ROOT" && GOTOOLCHAIN=local GOPROXY=off go run -mod=vendor ./cmd/fiach cve build \
+		-cvelist "$dir" -out "$kit/cve/cve.jsonl.gz" -commit "$commit" -date "$date") || die "fiach cve build failed"
+	cp "$ROOT/packaging/cve-aliases.csv" "$kit/cve/aliases.csv"
+}
+
+# sign_kit KITDIR KEYFILE: check the key first, then sign the CVE bundle in its
+# own namespace, list that signature in SHA256SUMS, and sign SHA256SUMS in the
+# release namespace. Neither signature replaces an earlier one.
+sign_kit() {
+	local kit="$1" key="$2"
+	verify_sign_key "$key"
+	[ -f "$kit/cve/cve.jsonl.gz" ] || die "no CVE bundle in $kit"
+	[ ! -e "$kit/cve/cve.jsonl.gz.sig" ] || die "$kit/cve/cve.jsonl.gz.sig exists: remove it first"
+	[ ! -e "$kit/SHA256SUMS.sig" ] || die "$kit/SHA256SUMS.sig exists: remove it first"
+	ssh-keygen -Y sign -f "$key" -n "$CVE_NAMESPACE" "$kit/cve/cve.jsonl.gz" || die "signing the CVE bundle failed"
+	write_sums "$kit"
+	ssh-keygen -Y sign -f "$key" -n "$RELEASE_NAMESPACE" "$kit/SHA256SUMS" || die "signing SHA256SUMS failed"
+}
+
 build_kit() {
 	[[ "${VERSION:-}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]] || die "set VERSION to a tag such as v1.2.3"
 	[ -n "${RULES:-}" ] || die "set RULES to the YARA rule file"
@@ -235,10 +291,8 @@ build_kit() {
 	cp artifacts/Custom.Fiach.*.yaml "$kit/artifacts/"
 	cp "$RULES" "$kit/rules/rules.yar"
 	cp packaging/README.txt "$kit/README.txt"
-	# Relative paths, sorted, and not SHA256SUMS itself.
-	local files
-	files="$(cd "$kit" && find . -type f | sed 's#^\./##' | LC_ALL=C sort)"
-	(cd "$kit" && printf '%s\n' "$files" | xargs -d '\n' sha256sum >SHA256SUMS)
+	build_cve "$kit"
+	write_sums "$kit"
 	echo "Kit: $kit"
 }
 
@@ -252,6 +306,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 	check-go) check_go_version ;;
 	compare-kit) [ -n "${2:-}" ] && [ -n "${3:-}" ] || die "usage: release.sh compare-kit BINDIR SUMS"; compare_with_kit "$2" "$3" ;;
 	sign-key) [ -n "${2:-}" ] || die "usage: release.sh sign-key KEYFILE"; verify_sign_key "$2" ;;
+	sign-kit) [ -n "${2:-}" ] && [ -n "${3:-}" ] || die "usage: release.sh sign-kit KITDIR KEYFILE"; sign_kit "$2" "$3" ;;
 	*) die "unknown mode: $1" ;;
 	esac
 fi

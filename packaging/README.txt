@@ -11,6 +11,7 @@ Contents
   collectors/                  the offline collectors for Linux and Windows
   artifacts/                   the Velociraptor artifact that the collectors run
   rules/rules.yar              the YARA rules inside the collectors
+  cve/                         a signed CVE bundle: every vulnerability result states the cvelistV5 commit date of that bundle
 
 1. Verify the kit before you use it
 -----------------------------------
