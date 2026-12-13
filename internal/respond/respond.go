@@ -115,8 +115,7 @@ func (DryRunSink) DryRun() bool { return true }
 
 // Send refuses any action other than kill-process, quarantine-file and isolate-host.
 func (DryRunSink) Send(_ context.Context, a Action) (Outcome, error) {
-	switch a.Item.Action {
-	case "kill-process", "quarantine-file", "isolate-host":
+	if plan.KnownAction(a.Item.Action) {
 		return Outcome{Sent: false, Lines: plan.Render(a.Item)}, nil
 	}
 	return Outcome{}, errors.New("respond: action kind is not supported")
