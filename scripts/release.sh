@@ -126,7 +126,7 @@ build_bins() {
 	local out="$1"
 	check_go_version
 	mkdir -p "$out"
-	export CGO_ENABLED=0 GOTOOLCHAIN=local GOPROXY=off GOFLAGS=-mod=readonly
+	export CGO_ENABLED=0 GOTOOLCHAIN=local GOPROXY=off GOFLAGS=-mod=vendor
 	local target goos goarch name
 	for target in linux/amd64/fiach-linux-amd64 windows/amd64/fiach-windows-amd64.exe darwin/arm64/fiach-darwin-arm64; do
 		goos="${target%%/*}"

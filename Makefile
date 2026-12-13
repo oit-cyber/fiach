@@ -1,6 +1,9 @@
 GO ?= go
 FUZZTIME ?= 60s
 
+# The vendored tree is the build input, so a build never fetches a module.
+export GOFLAGS = -mod=vendor
+
 .PHONY: all build test race lint fmt fuzz check release-test release release-check sign
 
 all: check
@@ -21,7 +24,7 @@ lint:
 
 # Fails when any file needs formatting, so CI cannot pass on unformatted code.
 fmt:
-	@out=$$(gofmt -s -l .); if [ -n "$$out" ]; then echo "gofmt -s needed:"; echo "$$out"; exit 1; fi
+	@out=$$(gofmt -s -l $$(find . -name '*.go' -not -path './vendor/*')); if [ -n "$$out" ]; then echo "gofmt -s needed:"; echo "$$out"; exit 1; fi
 
 # Runs every Fuzz target for FUZZTIME each. go test accepts one -fuzz
 # pattern per package, so the targets are listed and run one at a time.
