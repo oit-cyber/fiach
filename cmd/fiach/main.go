@@ -1,7 +1,11 @@
 // Command fiach is the Fiach triage kit. It makes no network calls.
 //
 //	fiach assess -zip C -asset-id A -inventory I -evidence S -out O (-collector B | -collector-sha256 H)
-//	fiach keygen -out K (-person NAME -roles R | -log)
+//	fiach keygen -out K (-person NAME -roles R | -log | -custodian)
+//	fiach customer make -id ID -name NAME -custodian-key HEX -out R
+//	fiach people init -customer R -log-key HEX -out L
+//	fiach people add -people L -key-id ID -person NAME -roles R -public-key HEX
+//	fiach people sign -people L -customer R -key K
 //	fiach plan -evidence S -zip-sha256 H -asset-id A -inventory I -people L -key K -actionlog G -logkey J -out P
 //	fiach approve -plan P -key K -people L -inventory I -request R -ticket T [-for D] -out O
 //	fiach approve -show -plan P -people L -inventory I -request R
@@ -12,7 +16,16 @@
 // an existing report.
 //
 // keygen makes an Ed25519 key in file K (mode 0600, never replaced) and
-// prints the people-list line for it.
+// prints the people-list line for it. With -custodian it makes the custodian
+// key and prints custodian_key,HEX,KEYID for the customer record.
+//
+// customer make writes the unsigned customer record to R (never replaced).
+// The release holder signs it with ssh-keygen -Y sign, which makes R.sig.
+//
+// people init starts a people list L for a customer. people add checks one
+// more row with the people list loader and then replaces L, and it refuses
+// when L.sig exists. people sign writes L.sig with the custodian key. init
+// and sign need R.sig and check it with the built-in release key.
 //
 // plan assesses a stored collection again, writes an operator-signed plan to
 // P (never replaced) and logs one proposal per item. It sends nothing.
@@ -70,7 +83,11 @@ func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr, time.Now)) }
 
 const usageText = `usage:
   fiach assess -zip C -asset-id A -inventory I -evidence S -out O (-collector B | -collector-sha256 H)
-  fiach keygen -out K (-person NAME -roles R | -log)
+  fiach keygen -out K (-person NAME -roles R | -log | -custodian)
+  fiach customer make -id ID -name NAME -custodian-key HEX -out R
+  fiach people init -customer R -log-key HEX -out L
+  fiach people add -people L -key-id ID -person NAME -roles R -public-key HEX
+  fiach people sign -people L -customer R -key K
   fiach plan -evidence S -zip-sha256 H -asset-id A -inventory I -people L -key K -actionlog G -logkey J -out P
   fiach approve -plan P -key K -people L -inventory I -request R -ticket T [-for D] -out O
   fiach approve -show -plan P -people L -inventory I -request R
@@ -91,6 +108,10 @@ func run(args []string, stdout, stderr io.Writer, now func() time.Time) int {
 		code = exitCode(r)
 	case "keygen":
 		code, err = runKeygen(rest, stdout, stderr)
+	case "customer":
+		code, err = runCustomer(rest, stdout, stderr, now)
+	case "people":
+		code, err = runPeople(rest, stdout, stderr, now)
 	case "plan":
 		code, err = runPlan(rest, stdout, stderr, now)
 	case "approve":

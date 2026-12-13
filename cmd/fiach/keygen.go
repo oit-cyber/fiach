@@ -19,16 +19,18 @@ import (
 var validRoles = map[string]bool{"operator": true, "approver": true, "operator+approver": true}
 
 // runKeygen writes a new Ed25519 seed to -out and prints the line that goes
-// in the people list: a person row, or the log_key line with -log.
+// in the people list: a person row, or the log_key line with -log. With
+// -custodian it prints the custodian_key line that the customer record needs.
 func runKeygen(args []string, stdout, stderr io.Writer) (int, error) {
 	fs := flag.NewFlagSet("fiach keygen", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var out, person, roles string
-	var isLog bool
+	var isLog, isCustodian bool
 	fs.StringVar(&out, "out", "", "key file to create (hex seed, mode 0600)")
 	fs.StringVar(&person, "person", "", "person name for the people list")
 	fs.StringVar(&roles, "roles", "", "operator, approver or operator+approver")
 	fs.BoolVar(&isLog, "log", false, "make the action log key and print its log_key line")
+	fs.BoolVar(&isCustodian, "custodian", false, "make the custodian key and print its custodian_key line")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage, fmt.Errorf("%w: %w", errUsage, err)
 	}
@@ -37,11 +39,13 @@ func runKeygen(args []string, stdout, stderr io.Writer) (int, error) {
 		return exitUsage, fmt.Errorf("%w: unexpected argument", errUsage)
 	case out == "":
 		return exitUsage, fmt.Errorf("%w: -out is required", errUsage)
+	case isCustodian && (isLog || person != "" || roles != ""):
+		return exitUsage, fmt.Errorf("%w: -custodian does not take -log, -person or -roles", errUsage)
 	case isLog && (person != "" || roles != ""):
 		return exitUsage, fmt.Errorf("%w: -log does not take -person or -roles", errUsage)
-	case !isLog && (person == "" || roles == ""):
-		return exitUsage, fmt.Errorf("%w: -person and -roles are required without -log", errUsage)
-	case !isLog && !validRoles[roles]:
+	case !isLog && !isCustodian && (person == "" || roles == ""):
+		return exitUsage, fmt.Errorf("%w: -person and -roles are required without -log or -custodian", errUsage)
+	case !isLog && !isCustodian && !validRoles[roles]:
 		return exitUsage, fmt.Errorf("%w: -roles must be operator, approver or operator+approver", errUsage)
 	}
 
@@ -51,9 +55,12 @@ func runKeygen(args []string, stdout, stderr io.Writer) (int, error) {
 	}
 	pubHex := hex.EncodeToString(pub)
 	var line string
-	if isLog {
+	switch {
+	case isLog:
 		line = "log_key," + pubHex + "\n"
-	} else {
+	case isCustodian:
+		line = "custodian_key," + pubHex + "," + envelope.KeyID(pub) + "\n"
+	default:
 		if line, err = personRow(pub, person, roles); err != nil {
 			return exitError, err
 		}
