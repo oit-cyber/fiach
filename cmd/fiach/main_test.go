@@ -184,3 +184,36 @@ func TestAssess_RefusesNoHardLinks(t *testing.T) {
 		t.Fatal("the report folder was made")
 	}
 }
+
+// usageLacks returns each command of the usage text that takes
+// -max-zip-bytes and whose line does not show it.
+func usageLacks(usage string) []string {
+	var out []string
+	for _, cmd := range []string{"fiach assess ", "fiach plan ", "fiach graph load "} {
+		found := false
+		for _, line := range strings.Split(usage, "\n") {
+			if strings.HasPrefix(strings.TrimSpace(line), cmd) {
+				found = true
+				if !strings.Contains(line, "[-max-zip-bytes N]") {
+					out = append(out, cmd)
+				}
+			}
+		}
+		if !found {
+			out = append(out, cmd+"(no line)")
+		}
+	}
+	return out
+}
+
+// Each command that reads a zip into the evidence store takes
+// -max-zip-bytes, and the usage text says so.
+func TestUsage_ShowsMaxZipBytes(t *testing.T) {
+	if lacks := usageLacks(usageText); len(lacks) != 0 {
+		t.Errorf("the usage text lacks [-max-zip-bytes N] for %q", lacks)
+	}
+	// Positive control: a line without the flag is caught.
+	if lacks := usageLacks(strings.ReplaceAll(usageText, " [-max-zip-bytes N]", "")); len(lacks) != 3 {
+		t.Errorf("control: lacks = %q, want all three", lacks)
+	}
+}

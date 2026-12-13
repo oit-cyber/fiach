@@ -1,6 +1,6 @@
 // Command fiach is the Fiach triage kit. It makes no network calls.
 //
-//	fiach assess -zip C -asset-id A -inventory I -evidence S -out O (-collector B | -collector-sha256 H)
+//	fiach assess -zip C -asset-id A -inventory I -evidence S -out O (-collector B | -collector-sha256 H) [-max-zip-bytes N]
 //	fiach keygen -out K (-person NAME -roles R | -log | -custodian)
 //	fiach keygen -store K
 //	fiach cve build -cvelist DIR -out FILE -commit HASH -date DATE
@@ -10,11 +10,11 @@
 //	fiach people sign -people L -customer R -key K
 //	fiach log init -actionlog G -logkey J -people L -customer R
 //	fiach log verify -actionlog G -people L -customer R [-head N:HASH]
-//	fiach plan -evidence S -zip-sha256 H -asset-id A -inventory I -people L -customer R -key K -actionlog G -logkey J -out P
+//	fiach plan -evidence S -zip-sha256 H -asset-id A -inventory I -people L -customer R -key K -actionlog G -logkey J -out P [-max-zip-bytes N]
 //	fiach approve -plan P -key K -people L -customer R -inventory I -request R -ticket T [-for D] -out O
 //	fiach approve -show -plan P -people L -customer R -inventory I -request R
 //	fiach respond -plan P -approval T -people L -customer R -inventory I -actionlog G -logkey J
-//	fiach graph load -people L -customer R -storekey K -store D -inventory I -zones Z -conduits C -evidence S -collections F [-cve B -cve-sig G [-aliases A]]
+//	fiach graph load -people L -customer R -storekey K -store D -inventory I -zones Z -conduits C -evidence S -collections F [-cve B -cve-sig G [-aliases A]] [-max-zip-bytes N]
 //	fiach graph paths -people L -customer R -storekey K -store D -query reach-ot|blast|credential|conduit|vuln [-hops N] [-max N] -out FILE
 //
 // assess is read-only: it stores the collection zip in the evidence store at
@@ -111,7 +111,7 @@ var errUsage = errors.New("usage")
 func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr, time.Now)) }
 
 const usageText = `usage:
-  fiach assess -zip C -asset-id A -inventory I -evidence S -out O (-collector B | -collector-sha256 H)
+  fiach assess -zip C -asset-id A -inventory I -evidence S -out O (-collector B | -collector-sha256 H) [-max-zip-bytes N]
   fiach keygen -out K (-person NAME -roles R | -log | -custodian)
   fiach keygen -store K
   fiach cve build -cvelist DIR -out FILE -commit HASH -date DATE
@@ -121,11 +121,11 @@ const usageText = `usage:
   fiach people sign -people L -customer R -key K
   fiach log init -actionlog G -logkey J -people L -customer R
   fiach log verify -actionlog G -people L -customer R [-head N:HASH]
-  fiach plan -evidence S -zip-sha256 H -asset-id A -inventory I -people L -customer R -key K -actionlog G -logkey J -out P
+  fiach plan -evidence S -zip-sha256 H -asset-id A -inventory I -people L -customer R -key K -actionlog G -logkey J -out P [-max-zip-bytes N]
   fiach approve -plan P -key K -people L -customer R -inventory I -request R -ticket T [-for D] -out O
   fiach approve -show -plan P -people L -customer R -inventory I -request R
   fiach respond -plan P -approval T -people L -customer R -inventory I -actionlog G -logkey J
-  fiach graph load -people L -customer R -storekey K -store D -inventory I -zones Z -conduits C -evidence S -collections F [-cve B -cve-sig G [-aliases A]]
+  fiach graph load -people L -customer R -storekey K -store D -inventory I -zones Z -conduits C -evidence S -collections F [-cve B -cve-sig G [-aliases A]] [-max-zip-bytes N]
   fiach graph paths -people L -customer R -storekey K -store D -query reach-ot|blast|credential|conduit|vuln [-hops N] [-max N] -out FILE
 `
 
