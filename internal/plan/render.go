@@ -27,10 +27,14 @@ func Render(it Item) []string {
 // the host.
 func renderDiff(it Item) []string {
 	head := fmt.Sprintf("host %q (IT)", it.AssetID)
+	// The approver must see why the item exists and how old the evidence is.
+	// Both lines come right after the head, in every action.
+	why := fmt.Sprintf("reason: %q", it.Reason)
+	seen := "evidence observed: " + it.ObservedAt.UTC().Format(time.RFC3339)
 	switch it.Action {
 	case "kill-process":
 		return []string{
-			head,
+			head, why, seen,
 			"action: kill process",
 			fmt.Sprintf("before: process %d started %s is running", it.Target.PID, it.Target.ProcessStart.UTC().Format(time.RFC3339)),
 			"after:  that process is stopped; nothing else on the host changes",
@@ -39,7 +43,7 @@ func renderDiff(it Item) []string {
 		}
 	case "quarantine-file":
 		return []string{
-			head,
+			head, why, seen,
 			"action: quarantine file",
 			fmt.Sprintf("before: file %q with SHA-256 %s is in place", it.Target.FilePath, it.Target.FileSHA256),
 			"after:  the file is moved to the quarantine store; the host keeps no copy in place",
@@ -48,14 +52,14 @@ func renderDiff(it Item) []string {
 		}
 	case "isolate-host":
 		return []string{
-			head,
+			head, why, seen,
 			"action: isolate host",
 			"before: the host has its normal network traffic",
 			"after:  all traffic stops except to the responder's collection channel",
 			"never:  no reboot, no process stop, no file change",
 		}
 	}
-	return []string{head, fmt.Sprintf("action: unknown %q; take no action", it.Action)}
+	return []string{head, why, seen, fmt.Sprintf("action: unknown %q; take no action", it.Action)}
 }
 
 func renderRefusal(it Item) []string {

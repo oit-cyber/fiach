@@ -4,6 +4,7 @@
 //	fiach keygen -out K (-person NAME -roles R | -log)
 //	fiach plan -evidence S -zip-sha256 H -asset-id A -inventory I -people L -key K -actionlog G -logkey J -out P
 //	fiach approve -plan P -key K -people L -inventory I -request R -ticket T [-for D] -out O
+//	fiach approve -show -plan P -people L -inventory I -request R
 //	fiach respond -plan P -approval T -people L -inventory I -actionlog G -logkey J
 //
 // assess is read-only: it stores the collection zip in the evidence store at
@@ -20,6 +21,9 @@
 // with their own key (-for sets the window, 1h by default, 4h at most). It
 // prints the people list SHA-256, the inventory SHA-256 and the item, then
 // writes the token to O (never replaced). It never opens the action log.
+// With -show, approve needs no key, ticket or output: it prints the same
+// lines, writes nothing and exits 0, so a person can read before signing.
+// On a hash mismatch it prints the plan value and the file value.
 //
 // respond checks the plan and the token, then runs the approved item through
 // the dry-run sink. The sink changes nothing on any host. respond logs an
@@ -69,6 +73,7 @@ const usageText = `usage:
   fiach keygen -out K (-person NAME -roles R | -log)
   fiach plan -evidence S -zip-sha256 H -asset-id A -inventory I -people L -key K -actionlog G -logkey J -out P
   fiach approve -plan P -key K -people L -inventory I -request R -ticket T [-for D] -out O
+  fiach approve -show -plan P -people L -inventory I -request R
   fiach respond -plan P -approval T -people L -inventory I -actionlog G -logkey J
 `
 

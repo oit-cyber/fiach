@@ -328,3 +328,90 @@ func TestRespond_UsageErrors(t *testing.T) {
 		t.Fatalf("extra argument: exit %d, want %d", code, exitUsage)
 	}
 }
+
+func (e respondEnv) showArgs(requestID string) []string {
+	return []string{"approve", "-show", "-plan", e.out, "-people", e.people,
+		"-inventory", fixtureInv, "-request", requestID}
+}
+
+func dirNames(t *testing.T, dir string) []string {
+	t.Helper()
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, ent := range ents {
+		names = append(names, ent.Name())
+	}
+	return names
+}
+
+// -show lets the approver read the item before any key is chosen.
+func TestApprove_ShowPrintsAndWritesNothing(t *testing.T) {
+	e := newRespondEnv(t)
+	s := e.planWith(t, fixtureInv, e.out)
+	item := firstNeedingApproval(t, s)
+	before := dirNames(t, e.dir)
+	code, stdout, stderr := runCLI(e.showArgs(item.RequestID))
+	if code != exitClean {
+		t.Fatalf("exit %d, %s", code, stderr)
+	}
+	for _, want := range []string{"People list SHA-256:", "Inventory SHA-256:", "Request: " + item.RequestID, "reason:", "evidence observed:"} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("stdout lacks %q:\n%s", want, stdout)
+		}
+	}
+	if after := dirNames(t, e.dir); strings.Join(before, ",") != strings.Join(after, ",") {
+		t.Fatalf("-show wrote files: before %v, after %v", before, after)
+	}
+}
+
+func TestApprove_ShowRefusesSigningFlags(t *testing.T) {
+	e := newRespondEnv(t)
+	s := e.planWith(t, fixtureInv, e.out)
+	id := firstNeedingApproval(t, s).RequestID
+	for name, extra := range map[string][]string{
+		"key":    {"-key", e.samKey},
+		"out":    {"-out", filepath.Join(e.dir, "t.json")},
+		"ticket": {"-ticket", "CHG-1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if code, _, _ := runCLI(append(e.showArgs(id), extra...)); code != exitUsage {
+				t.Fatalf("exit %d, want %d", code, exitUsage)
+			}
+		})
+	}
+}
+
+func TestApprove_ShowStillRefuses(t *testing.T) {
+	e := newRespondEnv(t)
+	s := e.planWith(t, fixtureInv, e.out)
+	id := firstNeedingApproval(t, s).RequestID
+	args := e.showArgs(id)
+	for i, a := range args {
+		if a == "-inventory" {
+			args[i+1] = e.otInventory(t)
+		}
+	}
+	if code, _, stderr := runCLI(args); code != exitError || !strings.Contains(stderr, "inventory_sha256") {
+		t.Fatalf("exit %d, %s", code, stderr)
+	}
+}
+
+// A mismatch must show both values, so the approver can see which file is wrong.
+func TestApprove_MismatchPrintsBothHashes(t *testing.T) {
+	e := newRespondEnv(t)
+	s := e.planWith(t, fixtureInv, e.out)
+	id := firstNeedingApproval(t, s).RequestID
+	other := e.otInventory(t)
+	code, _, stderr := runCLI(e.approveArgs(e.out, other, e.samKey, id, filepath.Join(e.dir, "token.json")))
+	if code != exitError {
+		t.Fatalf("exit %d", code)
+	}
+	for _, want := range []string{s.Body.InventorySHA256, sha256Hex(readFile(t, other))} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr lacks %s:\n%s", want, stderr)
+		}
+	}
+}

@@ -15,7 +15,7 @@ var renderStart = time.Date(2026, 12, 12, 9, 2, 11, 0, time.UTC)
 func renderItem(action string) Item {
 	it := Item{
 		AssetID: "WS-OFF-17", AssetClass: "it", Verdict: "needs-approval",
-		Action: action,
+		Action: action, Reason: "policy-needs-approval", ObservedAt: renderStart,
 	}
 	switch action {
 	case "kill-process":
@@ -227,5 +227,35 @@ func TestRender_AutoSaysNoAction(t *testing.T) {
 	it.Verdict = "auto"
 	if got := Render(it); len(got) != 1 || !strings.Contains(got[0], "no action") {
 		t.Errorf("got %q", got)
+	}
+}
+
+// The approver must see why the item exists and how old the evidence is.
+func TestRender_DiffShowsReasonAndEvidenceTime(t *testing.T) {
+	for _, a := range actions {
+		it := renderItem(a)
+		it.Reason = "odd\u202e reason"
+		got := Render(it)
+		text := joined(got)
+		for _, want := range []string{
+			fmt.Sprintf("reason: %q", it.Reason),
+			"evidence observed: 2026-12-12T09:02:11Z",
+		} {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s: missing %q in:\n%s", a, want, text)
+			}
+		}
+		if got[0] != `host "WS-OFF-17" (IT)` {
+			t.Errorf("%s: head line moved: %q", a, got[0])
+		}
+		for _, l := range got {
+			if strings.ContainsRune(l, '\u202e') {
+				t.Errorf("%s: raw U+202E in %q", a, l)
+			}
+			// IT diffs say "kill" by design. Only the new lines must pass.
+			if (strings.HasPrefix(l, "reason:") || strings.HasPrefix(l, "evidence observed:")) && violatesOT(l) {
+				t.Errorf("%s: OT checker flags %q", a, l)
+			}
+		}
 	}
 }
