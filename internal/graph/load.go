@@ -43,10 +43,15 @@ type LoadInput struct {
 	InventorySHA256 string
 	Zones           *zone.Register
 	// Bundle is nil for a load with no CVE pass.
-	Bundle      *cve.Bundle
-	Aliases     *cve.Aliases
-	Collections []CollectionRef
-	Limits      velociraptor.CollectionLimits
+	Bundle *cve.Bundle
+	// Aliases is the alias table, and AliasesSHA256 the hex SHA-256 of the
+	// alias file bytes. Both are empty when there is no alias file. The hash
+	// is part of the key that a CVE result is trusted by, so a changed table
+	// makes the stored matches stale.
+	Aliases       *cve.Aliases
+	AliasesSHA256 string
+	Collections   []CollectionRef
+	Limits        velociraptor.CollectionLimits
 }
 
 // CollectionRef names one stored zip and the asset that the responder says
@@ -109,6 +114,10 @@ func (in LoadInput) check() error {
 		return errors.New("graph: load needs collection limits")
 	case in.InventorySHA256 != "" && !evidence.IsSHA256Hex(in.InventorySHA256):
 		return errors.New("graph: the inventory hash is not a lowercase hex SHA-256")
+	case (in.Aliases == nil) != (in.AliasesSHA256 == ""):
+		return errors.New("graph: load needs the alias table and its hash together, or neither")
+	case in.AliasesSHA256 != "" && !evidence.IsSHA256Hex(in.AliasesSHA256):
+		return errors.New("graph: the alias file hash is not a lowercase hex SHA-256")
 	}
 	if _, clash := in.Zones.ByID(unknownZone); clash {
 		return fmt.Errorf("graph: the zone register uses the reserved zone ID %q", unknownZone)

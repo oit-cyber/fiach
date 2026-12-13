@@ -2,6 +2,7 @@ package cve
 
 import (
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -386,4 +387,12 @@ func FuzzCompareVersion(f *testing.F) {
 			t.Fatal("not reflexive")
 		}
 	})
+}
+
+// The matcher version is part of the trust key of a stored match, so an empty
+// version would make every matcher change invisible.
+func TestMatcherVersionIsSet(t *testing.T) {
+	if MatcherVersion == "" || strings.ContainsRune(MatcherVersion, 0x1f) {
+		t.Errorf("MatcherVersion = %q, want a non-empty text with no 0x1f", MatcherVersion)
+	}
 }

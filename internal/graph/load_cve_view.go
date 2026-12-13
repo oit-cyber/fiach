@@ -23,8 +23,8 @@ type CVEMatch struct {
 
 // CVEResult is what the CVE data says about one Software node.
 type CVEResult struct {
-	// Checked is true only when the bundle that Meta names checked this
-	// Software node. A false Checked means "not checked against the CVE
+	// Checked is true only when the basis that Meta names (bundle, alias
+	// table and matcher) checked this Software node. A false Checked means "not checked against the CVE
 	// data", never "no CVE is listed": the other fields are then empty.
 	Checked bool
 	// Commit and Date name the bundle of the result.
@@ -34,10 +34,11 @@ type CVEResult struct {
 }
 
 // CVEResultOf returns the CVE result of a Software node that Task 11 may
-// report. A Software node is trusted as checked only when its cve_commit
-// equals the commit of the Meta node, and an AFFECTED_BY edge is trusted only
-// when its own cve_commit equals it too. Anything else is stale: an older
-// bundle wrote it, or a load stopped before it wrote Meta. Stale edges stay
+// report. A Software node is trusted as checked only when its cve_basis
+// equals the basis of the Meta node, and an AFFECTED_BY edge is trusted only
+// when its own cve_basis equals it too. The basis covers the bundle commit,
+// the alias file and the matcher version. Anything else is stale: an older
+// basis wrote it, or a load stopped before it wrote Meta. Stale edges stay
 // in the store and are never read.
 func (s *Store) CVEResultOf(software uint64) (CVEResult, error) {
 	metas, err := s.gs.GetNodesByLabelForTenant(s.tenant, LabelMeta)
@@ -53,6 +54,10 @@ func (s *Store) CVEResultOf(software uint64) (CVEResult, error) {
 	if meta == nil {
 		return CVEResult{}, nil
 	}
+	basis, err := meta.Properties["basis"].AsString()
+	if err != nil || basis == "" {
+		return CVEResult{}, errors.New("graph: the Meta node has no basis")
+	}
 	commit, err := meta.Properties["commit"].AsString()
 	if err != nil || commit == "" {
 		return CVEResult{}, errors.New("graph: the Meta node has no commit")
@@ -61,7 +66,7 @@ func (s *Store) CVEResultOf(software uint64) (CVEResult, error) {
 	if err != nil {
 		return CVEResult{}, errors.New("graph: read a Software node")
 	}
-	if got, err := sw.Properties["cve_commit"].AsString(); err != nil || got != commit {
+	if got, err := sw.Properties["cve_basis"].AsString(); err != nil || got != basis {
 		return CVEResult{}, nil
 	}
 	date, err := meta.Properties["date"].AsString()
@@ -77,7 +82,7 @@ func (s *Store) CVEResultOf(software uint64) (CVEResult, error) {
 		if e.Type != EdgeAffectedBy {
 			continue
 		}
-		if got, err := e.Properties["cve_commit"].AsString(); err != nil || got != commit {
+		if got, err := e.Properties["cve_basis"].AsString(); err != nil || got != basis {
 			continue
 		}
 		m, err := s.cveMatch(e)

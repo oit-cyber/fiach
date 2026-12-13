@@ -1,6 +1,8 @@
 package graph
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -66,10 +68,10 @@ func (l *loader) addStoredProducts(s *Store) error {
 // load and the stored software of the complete Collections. It holds the
 // matches in memory and adds them to the plan only after Each returns nil,
 // because Each knows that the bytes are the verified bytes only at the end.
-// Each checked Software node and each AFFECTED_BY edge carries the bundle's
-// commit, and the Meta node comes last (see plan.meta), so that a reader
-// trusts a result only when the commit of the Software equals the commit of
-// Meta. A load with no bundle makes no match and writes no Meta node.
+// Each checked Software node and each AFFECTED_BY edge carries the basis of
+// the check (see cveBasis), and the Meta node comes last (see plan.meta), so
+// that a reader trusts a result only when the basis of the Software equals
+// the basis of Meta. A load with no bundle makes no match and writes no Meta node.
 func (l *loader) addMatches(s *Store) error {
 	if l.in.Bundle == nil {
 		return nil
@@ -109,6 +111,7 @@ func (l *loader) addMatches(s *Store) error {
 		return errors.New("graph: the CVE bundle gave no end record or no commit")
 	}
 	commit := storage.StringValue(end.Commit)
+	basis := storage.StringValue(cveBasis(end.Commit, l.in.AliasesSHA256))
 
 	for _, id := range slices.Sorted(maps.Keys(infos)) {
 		info := infos[id]
@@ -123,20 +126,21 @@ func (l *loader) addMatches(s *Store) error {
 		// The node is in the plan so that its AFFECTED_BY edges find it. A
 		// stored node has no property to change here: the stamp comes later.
 		l.p.node(LabelSoftware, key, nil)
-		l.p.stamps[key] = map[string]storage.Value{"cve_commit": commit}
+		l.p.stamps[key] = map[string]storage.Value{"cve_basis": basis}
 	}
 	for _, m := range matches {
 		from := nodeID{LabelSoftware, m.software}
 		to := nodeID{LabelVulnerability, Key(LabelVulnerability, m.cve)}
 		l.p.plainEdge(EdgeAffectedBy, from, to, map[string]storage.Value{
-			"match":      storage.StringValue(m.match.Status),
-			"rule":       storage.StringValue(m.match.Rule),
-			"fixed_in":   mustList(nonNil(m.match.FixedIn)),
-			"cve_id":     storage.StringValue(m.cve),
-			"cve_commit": commit,
+			"match":     storage.StringValue(m.match.Status),
+			"rule":      storage.StringValue(m.match.Rule),
+			"fixed_in":  mustList(nonNil(m.match.FixedIn)),
+			"cve_id":    storage.StringValue(m.cve),
+			"cve_basis": basis,
 		})
 	}
 	l.p.meta = map[string]storage.Value{
+		"basis":    basis,
 		"commit":   commit,
 		"date":     storage.StringValue(end.Date),
 		"records":  storage.IntValue(int64(end.Records)),
@@ -145,6 +149,15 @@ func (l *loader) addMatches(s *Store) error {
 	l.sum.CVE = true
 	l.sum.Vulnerabilities = len(infos)
 	return nil
+}
+
+// cveBasis is the key that a stored CVE result is trusted by: the hex SHA-256
+// of the bundle commit, the SHA-256 of the alias file and the matcher version,
+// each followed by 0x1f except the last. A new bundle, a new alias table or a
+// new matcher gives a new basis, so an older match is never read as current.
+func cveBasis(commit, aliasesSHA string) string {
+	sum := sha256.Sum256([]byte(commit + "\x1f" + aliasesSHA + "\x1f" + cve.MatcherVersion))
+	return hex.EncodeToString(sum[:])
 }
 
 // nonNil makes an empty list encode as [] and not as null.

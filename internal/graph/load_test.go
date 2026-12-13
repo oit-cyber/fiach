@@ -6,6 +6,8 @@ import (
 	"compress/gzip"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -585,6 +587,18 @@ func bundleFile(t testing.TB, records ...string) (*cve.Bundle, string, []byte) {
 	return bundleAt(t, commitOne, records...)
 }
 
+// basisOf spells out the trust key of a bundle commit and an alias file
+// hash: the hex SHA-256 of the three parts joined by 0x1f. It does not call
+// the code under test.
+func basisOf(commit string, aliasesSHA ...string) string {
+	sha := ""
+	if len(aliasesSHA) > 0 {
+		sha = aliasesSHA[0]
+	}
+	sum := sha256.Sum256([]byte(commit + "\x1f" + sha + "\x1f" + cve.MatcherVersion))
+	return hex.EncodeToString(sum[:])
+}
+
 const (
 	commitOne = "0123456789abcdef0123456789abcdef01234567"
 	commitTwo = "89abcdef0123456789abcdef0123456789abcdef"
@@ -651,8 +665,8 @@ func TestLoad_SoftwareMatchesBundle(t *testing.T) {
 	for _, ed := range e.edges(EdgeAffectedBy) {
 		from, to := e.endpoints(ed)
 		got[str(from.Properties, "name")+" -> "+str(to.Properties, "id")] = hit{str(ed.Properties, "match"), str(ed.Properties, "rule")}
-		if str(ed.Properties, "cve_commit") != commitOne || str(ed.Properties, "cve_id") != str(to.Properties, "id") {
-			t.Errorf("AFFECTED_BY edge carries cve_commit %q, cve_id %q", str(ed.Properties, "cve_commit"), str(ed.Properties, "cve_id"))
+		if str(ed.Properties, "cve_basis") != basisOf(commitOne) || str(ed.Properties, "cve_id") != str(to.Properties, "id") {
+			t.Errorf("AFFECTED_BY edge carries cve_basis %q, cve_id %q", str(ed.Properties, "cve_basis"), str(ed.Properties, "cve_id"))
 		}
 		if str(to.Properties, "id") == "CVE-2099-0100" {
 			if fixed := listOf[string](t, ed.Properties, "fixed_in"); !slices.Equal(fixed, []string{"2.0.0"}) {
@@ -838,7 +852,7 @@ func TestLoad_CVEResultIsTiedToItsBundle(t *testing.T) {
 		}
 		stale := 0
 		for _, ed := range e.edges(EdgeAffectedBy) {
-			if str(ed.Properties, "cve_commit") == commitOne {
+			if str(ed.Properties, "cve_basis") == basisOf(commitOne) {
 				stale++
 			}
 		}
@@ -866,7 +880,7 @@ func TestLoad_CVEResultIsTiedToItsBundle(t *testing.T) {
 		}
 		stamped := 0
 		for _, sw := range e.nodes(LabelSoftware) {
-			if str(sw.Properties, "cve_commit") == commitTwo {
+			if str(sw.Properties, "cve_basis") == basisOf(commitTwo) {
 				stamped++
 			}
 			if r, err := e.s.CVEResultOf(sw.ID); err != nil || (r.Checked && r.Commit == commitTwo) {
@@ -955,6 +969,59 @@ func TestLoad_CVEResultIsTiedToItsBundle(t *testing.T) {
 			t.Errorf("control: firmware = %+v (err %v)", r, err)
 		}
 	})
+}
+
+func TestLoad_CVEBasisFollowsTheAliasTable(t *testing.T) {
+	// The record names a product that only the alias table links to the
+	// collected editor.
+	const recAliased = `{"id":"CVE-2099-0400","affected":[{"source":"cna","vendor":"Aliased Vendor","product":"aliasedprod","versions":[{"version":"1.0.0","status":"affected","lessThan":"2.0.0","versionType":"semver"}]}]}`
+	aliasFile := func(vendor string) ([]byte, *cve.Aliases) {
+		raw := []byte("source,publisher,name,cve_vendor,cve_product\nwindows.programs,Example Software,Example Editor," + vendor + ",aliasedprod\n")
+		a, err := cve.LoadAliases(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw, a
+	}
+	sum := func(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
+	e := newLoadEnv(t)
+	bundle, _, _ := bundleAt(t, commitOne, recAliased)
+	rawOne, aliasOne := aliasFile("Aliased Vendor")
+	in := e.input(e.ref(buildZip(t, wsEng1, baseRows(t)), "WS-ENG-1"))
+	in.Bundle, in.Aliases, in.AliasesSHA256 = bundle, aliasOne, sum(rawOne)
+	if _, err := e.s.Load(in); err != nil {
+		t.Fatal(err)
+	}
+	if r := e.cveOf("Example Editor", "1.5.0"); !r.Checked || !slices.Equal(cveIDs(r), []string{"CVE-2099-0400"}) {
+		t.Fatalf("control: editor = %+v, want CVE-2099-0400 through the alias", r)
+	}
+	// The same commit, and an alias table that no longer links the editor.
+	rawTwo, aliasTwo := aliasFile("Other Vendor")
+	in.Aliases, in.AliasesSHA256 = aliasTwo, sum(rawTwo)
+	if _, err := e.s.Load(in); err != nil {
+		t.Fatal(err)
+	}
+	if r := e.cveOf("Example Editor", "1.5.0"); !r.Checked || len(r.Matches) != 0 {
+		t.Errorf("editor = %+v, want checked with no match: the old alias edge is stale", r)
+	}
+	stale := 0
+	for _, ed := range e.edges(EdgeAffectedBy) {
+		if str(ed.Properties, "cve_basis") == basisOf(commitOne, sum(rawOne)) {
+			stale++
+		}
+	}
+	if stale == 0 {
+		t.Error("control: the old edge is gone, so the test does not show that a stale edge is ignored")
+	}
+	// A load with aliases and no hash, or a hash and no aliases, is refused.
+	in.AliasesSHA256 = ""
+	if _, err := e.s.Load(in); err == nil {
+		t.Error("aliases with no hash were accepted")
+	}
+	in.Aliases, in.AliasesSHA256 = nil, sum(rawTwo)
+	if _, err := e.s.Load(in); err == nil {
+		t.Error("a hash with no aliases was accepted")
+	}
 }
 
 func TestLoad_NoBundleWritesNoCVEData(t *testing.T) {

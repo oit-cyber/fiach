@@ -25,6 +25,13 @@ const (
 	maxCPEBytes     = 1024
 )
 
+// MatcherVersion names the matching rules of MatchRecord and of the product
+// index. A caller that stores a match keeps this text beside it, and changes
+// of the rules must change it, so that a stored match from an older rule is
+// not trusted. It holds no 0x1f byte, which the stored trust key uses as a
+// separator.
+const MatcherVersion = "1"
+
 // Product is a collected Software row or an inventory firmware row. A later
 // step converts the row. Vendor holds the publisher or manufacturer.
 type Product struct {
