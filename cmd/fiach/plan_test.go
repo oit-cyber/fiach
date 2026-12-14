@@ -832,10 +832,13 @@ func TestPlan_LockRemovalFailureNamesTheLock(t *testing.T) {
 func TestPlan_LockRemovalFailureWithNoItems(t *testing.T) {
 	e := newPlanEnvFor(t, cleanZip(t), exitClean)
 	stubLockRemoval(t)
-	code, _, stderr := runCLI(e.args())
+	code, stdout, stderr := runCLI(e.args())
 	want := fmt.Sprintf("plan is published at %q %s, but the log lock was not removed", e.out, zeroText)
 	if code != exitError || !strings.Contains(stderr, want) || strings.Contains(stderr, "proposals are logged") {
 		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	if !headLine.MatchString(stdout) {
+		t.Fatalf("stdout holds no head line: %q", stdout)
 	}
 }
 
@@ -941,5 +944,95 @@ func TestPublishPlan_RefusesAnEmptyLog(t *testing.T) {
 		if _, statErr := os.Lstat(p); statErr == nil {
 			t.Fatalf("%s exists", p)
 		}
+	}
+}
+
+// stubRemoveFile makes the tmp removal fail and leave the file.
+func stubRemoveFile(t *testing.T) {
+	t.Helper()
+	orig := removeFile
+	removeFile = func(string) error { return errors.New("stub: remove failed") }
+	t.Cleanup(func() { removeFile = orig })
+}
+
+// The plan name comes from the operator, so a hostile name must reach the
+// message in the %q form only. U+202E is a right-to-left override.
+func TestPublishPlan_TmpRemovalFailureNamed(t *testing.T) {
+	const hostile = "plan\u202e\ngpj.json"
+	e := newPlanEnv(t)
+	e.out = filepath.Join(e.dir, hostile)
+	stubRemoveFile(t)
+	code, stdout, stderr := runCLI(e.args())
+	want := fmt.Sprintf("plan is published at %q %s, but removing the tmp file failed: stub: remove failed", e.out, loggedText)
+	if code != exitError || !strings.Contains(stderr, want) {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	// Control: the raw-name check can fail on a string that holds the name.
+	if !strings.Contains("x"+hostile, hostile) {
+		t.Fatal("control: the raw-name check cannot match")
+	}
+	if strings.Contains(stderr, hostile) {
+		t.Fatalf("stderr holds the raw plan name: %q", stderr)
+	}
+	if !headLine.MatchString(stdout) {
+		t.Fatalf("stdout holds no head line: %q", stdout)
+	}
+	// The plan is published, and the stub left the tmp file.
+	for _, p := range []string{e.out, e.out + ".tmp"} {
+		if _, err := os.Lstat(p); err != nil {
+			t.Fatalf("%q must exist: %v", p, err)
+		}
+	}
+}
+
+// stubCorruptingAppend replaces appendProposals for one test. It adds a
+// bad line to the log, so the log does not verify after the append.
+func stubCorruptingAppend(t *testing.T, logPath string) {
+	t.Helper()
+	orig := appendProposals
+	appendProposals = func(*actionlog.Log, plan.Signed, time.Time) error {
+		f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600) //nolint:gosec // G304: the test log path.
+		if err != nil {
+			return err
+		}
+		_, werr := f.WriteString("not a log entry\n")
+		return errors.Join(werr, f.Close())
+	}
+	t.Cleanup(func() { appendProposals = orig })
+}
+
+// A log that does not verify after the proposals must leave no plan and no
+// tmp file. With no items the text must not claim a logged proposal.
+func TestPublishPlan_NoItemsLogFailsVerifyAfter(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		noItems bool
+		want    string
+		deny    string
+	}{
+		{"no items", true, "no proposals were logged (the plan has no items) but the log does not verify afterwards; no plan written", "proposals are logged"},
+		// Control: the same failure with items says that proposals are logged.
+		{"items", false, "proposals are logged but the log does not verify afterwards; no plan written", "the plan has no items"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newPlanEnv(t)
+			raw, logKey, chain, signed := publishInputs(t, e)
+			if tc.noItems {
+				signed.Body.Items = nil
+			}
+			stubCorruptingAppend(t, e.actionLog)
+			head, err := publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), tc.deny) {
+				t.Fatalf("err = %v", err)
+			}
+			if head.Seq != 0 {
+				t.Fatalf("head = %+v, want none", head)
+			}
+			for _, p := range []string{e.out, e.out + ".tmp"} {
+				if _, statErr := os.Lstat(p); statErr == nil {
+					t.Fatalf("%s exists", p)
+				}
+			}
+		})
 	}
 }

@@ -240,20 +240,20 @@ func publishPlan(out string, raw []byte, logPath string, key ed25519.PrivateKey,
 		}
 		return changed, errors.Join(
 			fmt.Errorf("proposals not fully logged (%s); no plan written: %w", count, err),
-			afterErr, os.Remove(tmp))
+			afterErr, removeFile(tmp))
 	}
 	head, err := logHead(logPath, key, chain.Customer.CustomerID)
 	if err != nil {
-		return actionlog.Head{}, errors.Join(fmt.Errorf("%s but the log does not verify afterwards; no plan written: %w", loggedClause(len(s.Body.Items)), err), os.Remove(tmp))
+		return actionlog.Head{}, errors.Join(fmt.Errorf("%s but the log does not verify afterwards; no plan written: %w", loggedClause(len(s.Body.Items)), err), removeFile(tmp))
 	}
 	// Link fails when out exists, so a plan is never replaced. Rename would
 	// replace it without notice.
 	if err := os.Link(tmp, out); err != nil {
-		return head, errors.Join(fmt.Errorf("%s but the plan is not published: %q was not written (%w); %s; the tmp file is removed", loggedClause(len(s.Body.Items)), out, err, noPlanFileText(len(s.Body.Items))), os.Remove(tmp))
+		return head, errors.Join(fmt.Errorf("%s but the plan is not published: %q was not written (%w); %s; the tmp file is removed", loggedClause(len(s.Body.Items)), out, err, noPlanFileText(len(s.Body.Items))), removeFile(tmp))
 	}
 	published = true
 	state := loggedState(len(s.Body.Items))
-	if err := os.Remove(tmp); err != nil {
+	if err := removeFile(tmp); err != nil {
 		return head, fmt.Errorf("plan is published at %q %s, but removing the tmp file failed: %w", out, state, err)
 	}
 	if err := syncDir(filepath.Dir(out)); err != nil {
@@ -295,6 +295,11 @@ var syncDir = func(dir string) error {
 	}
 	return errors.Join(d.Sync(), d.Close())
 }
+
+// removeFile removes the tmp plan file. Only tests replace it: no test can
+// make the removal fail after the link, because the link needs the same
+// folder rights as the removal.
+var removeFile = os.Remove
 
 // lockLog takes the log lock. Only tests replace it.
 var lockLog = actionlog.Lock
