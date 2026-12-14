@@ -106,11 +106,15 @@ or overwrites an old .sig file. fiach inventory sign refuses when the .sig
 file exists. A plan made with the old inventory stays tied to the old file,
 because the plan binds its SHA-256.
 
+The inventory is an export of the customer's asset register. Its asset_id
+column holds the asset ID of the customer's asset register, so the approver
+can find each row in the register.
+
 The signature stops an edited row. It does not stop an old signed pair,
-because the custodian signed that pair too. For each case, the custodian
-writes the SHA-256 of the current inventory in the change ticket (for
-example, from "sha256sum inventory.csv"). The approver checks this value
-before approving (see the approver checks in the case steps below).
+because the custodian signed that pair too. The approver's asset register
+check stops it (see the approver checks in the case steps below). For each
+case, the custodian also writes the SHA-256 of the current inventory in the
+change ticket (for example, from "sha256sum inventory.csv"), as a record.
 
 The operator key, the approver key and the log key come from your team
 vault, not from the custodian.
@@ -140,13 +144,22 @@ laptop. For each case:
        fiach respond -plan plan.json -approval token.json -people people.csv -customer customer.json \
          -inventory inventory.csv -actionlog action.log -logkey log.key -head N:HASH
 
-     Before approving, the approver checks three lines that approve -show
-     prints: "Plan hash" must equal the value that fiach plan printed for
-     the operator (get it by phone or another channel, not from the case
-     folder), "Evidence SHA-256" must name the finding in the report, and
-     "Inventory SHA-256" must equal the value that the custodian wrote in
-     the change ticket. Refuse to approve if "Inventory SHA-256" differs:
-     the inventory may be an old signed pair.
+     Before approving, the approver checks what approve -show prints:
+     "Plan hash" must equal the value that fiach plan printed for the
+     operator (get it by phone or another channel, not from the case
+     folder), and "Evidence SHA-256" must name the finding in the report.
+
+     Then the approver opens the customer's asset register and finds the
+     asset that the "Asset register check" line names. Refuse to approve if
+     the register does not hold that asset. The register must show the same
+     class (IT), scope (in scope) and critical value, and the register must
+     give the same host name as the fqdn on that line: an old inventory can
+     give a register ID to a machine that has moved. Refuse to approve on
+     any difference: the inventory may be an old signed pair, and the
+     register is the copy the operator does not control.
+
+     "Inventory SHA-256" is a record: compare it with the value in the
+     change ticket, and report a difference to the custodian.
 
   4. After each command that writes the log, copy the line "Log head: N HASH"
      into the change ticket. Verify the log again with that head:
