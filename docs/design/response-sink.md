@@ -75,12 +75,16 @@ custodian ever signed for the customer. The approver's asset register
 check stops it (decided 2026-12-15, user;
 `docs/superpowers/specs/2026-12-15-approver-register-check-design.md`). The
 inventory is an export of the customer's asset register, and `fiach approve`
-ends with an `Asset register check` line for its target: class IT, in scope
-and the critical value of the inventory row. The approver finds the asset
-in the register, which the operator does not control, and refuses on a
-difference. An old inventory can cause harm only by showing an OT or
-out-of-scope asset as an IT target, and every such item reaches the
-approver in a release build. The `Inventory SHA-256:` line stays a record to
+ends with an `Asset register check` line for its target: the asset ID, the
+FQDN, class IT, in scope and the critical value of the inventory row. The
+approver finds the asset in the register, which the operator does not
+control, and refuses if the register lacks it or differs in any value,
+the host name included (an old row can map a register ID to a machine that
+has moved). An old inventory can cause a harmful action only by showing an
+OT or out-of-scope asset, or another host, as an IT target, and every such
+item reaches the approver in a release build. An old inventory can still
+change a report or the graph, because `assess` and `graph` do not check the
+signature; those outputs drive no action. The `Inventory SHA-256:` line stays a record to
 compare with the change ticket. A signed "current inventory" entry in the
 action log (option B) was dropped: the operator's log key signs it, so it
 adds nothing against an insider. Automatic actions (`fiach_auto` builds) skip

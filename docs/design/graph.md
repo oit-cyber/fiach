@@ -472,8 +472,9 @@ run covers `graph` on Windows.
   record.
 - Decided 2026-12-15 (user): the approver checks the target of each approval
   against the customer's asset register (`fiach approve` prints an
-  `Asset register check` line), so an old signed inventory cannot reach an
-  action. The inventory `asset_id` is the register's asset ID. The planned
+  `Asset register check` line with the asset ID and the FQDN), so an old
+  signed inventory must pass the approver's register check before it reaches
+  an action. The inventory `asset_id` is the register's asset ID. The planned
   signed "current inventory" entry in the action log is dropped. Automatic
   actions skip the approver; the automatic-sink task must close that gap.
 

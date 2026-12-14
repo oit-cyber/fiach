@@ -150,10 +150,13 @@ laptop. For each case:
      folder), and "Evidence SHA-256" must name the finding in the report.
 
      Then the approver opens the customer's asset register and finds the
-     asset that the "Asset register check" line names. The register must
-     show the same class (IT), scope (in scope) and critical value. Refuse
-     to approve on any difference: the inventory may be an old signed pair,
-     and the register is the copy the operator does not control.
+     asset that the "Asset register check" line names. Refuse to approve if
+     the register does not hold that asset. The register must show the same
+     class (IT), scope (in scope) and critical value, and the register must
+     give the same host name as the fqdn on that line: an old inventory can
+     give a register ID to a machine that has moved. Refuse to approve on
+     any difference: the inventory may be an old signed pair, and the
+     register is the copy the operator does not control.
 
      "Inventory SHA-256" is a record: compare it with the value in the
      change ticket, and report a difference to the custodian.

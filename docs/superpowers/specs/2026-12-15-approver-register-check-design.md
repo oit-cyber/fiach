@@ -88,7 +88,7 @@ insider operator alike, because neither controls the register.
 
   ```
   Asset register check (refuse to approve on any difference):
-    asset "WS-ENG-03": class IT, in scope, critical no
+    asset "WS-ENG-03" (fqdn "ws-eng-03.corp.example"): class IT, in scope, critical no
   ```
 
 - `approve` prints the checklist after the item diff, in `-show` mode and
@@ -112,3 +112,12 @@ insider operator alike, because neither controls the register.
 
 - The exact checklist wording, inside the shape above.
 - Whether the checklist function lives beside `Render` or in its own file.
+
+## Correction after the final review (2026-12-15)
+
+The checklist line also prints the FQDN of the inventory row. The
+collection is bound to the row through the host name and the HostID, so an
+old row can map a register ID to a machine that has moved (for example, a
+machine retagged as OT under a new ID while the old ID goes to a new IT
+laptop). The approver checks the host name as well as the ID, and refuses
+when the register does not hold the asset.

@@ -58,6 +58,8 @@ func TestReadme_ApproverChecksTheRegister(t *testing.T) {
 	for _, want := range []string{
 		"Asset register check",
 		"asset_id column holds the asset ID of the customer's asset register",
+		"Refuse to approve if the register does not hold that asset",
+		"the register must give the same host name as the fqdn on that line",
 	} {
 		if !strings.Contains(readme, want) {
 			t.Errorf("the README lacks %q", want)

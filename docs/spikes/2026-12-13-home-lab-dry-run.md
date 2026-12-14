@@ -311,7 +311,7 @@ fiach approve -plan plan-it.json -key sam.key -people people.csv \
 
 Expect `-show` to print the item and write nothing. The last lines are the
 `Asset register check`. The lab has no asset register, so check the asset,
-class, scope and critical value of that line against the row in
+fqdn, class, scope and critical value of that line against the row in
 `inventory-it.csv`. The approver refuses on a difference. The
 `Inventory SHA-256:` line is a record: compare it with the change ticket
 (for the lab, `sha256sum inventory-it.csv`). Expect the second command to print `Token: "token.json" (valid for 1h0m0s)`.

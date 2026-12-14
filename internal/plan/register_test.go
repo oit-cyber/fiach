@@ -39,7 +39,7 @@ func TestRegisterCheck_Lines(t *testing.T) {
 	}
 	want := []string{
 		"Asset register check (refuse to approve on any difference):",
-		`  asset "WS-ENG-03": class IT, in scope, critical no`,
+		`  asset "WS-ENG-03" (fqdn "ws-eng-03.corp.example"): class IT, in scope, critical no`,
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("got %q\nwant %q", got, want)
@@ -53,7 +53,7 @@ func TestRegisterCheck_Critical(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 2 || got[1] != `  asset "WS-OFF-17": class IT, in scope, critical yes` {
+	if len(got) != 2 || got[1] != `  asset "WS-OFF-17" (fqdn "ws-off-17.corp.example"): class IT, in scope, critical yes` {
 		t.Fatalf("got %q", got)
 	}
 }

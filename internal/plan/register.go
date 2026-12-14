@@ -18,13 +18,17 @@ func RegisterCheck(it Item, inv *asset.Inventory) ([]string, error) {
 	if err := CheckAsset(it, inv); err != nil {
 		return nil, err
 	}
+	row := inv.ByID(it.AssetID)
 	critical := "no"
-	if inv.ByID(it.AssetID).Critical {
+	if row.Critical {
 		critical = "yes"
 	}
-	// CheckAsset has already required class IT and in scope.
+	// The row's FQDN is the host the collection was bound to. An old row can
+	// map a register ID to a machine that has moved, so the approver checks
+	// the host name as well as the ID. CheckAsset has already required class
+	// IT and in scope.
 	return []string{
 		"Asset register check (refuse to approve on any difference):",
-		fmt.Sprintf("  asset %q: class IT, in scope, critical %s", it.AssetID, critical),
+		fmt.Sprintf("  asset %q (fqdn %q): class IT, in scope, critical %s", it.AssetID, row.FQDN, critical),
 	}, nil
 }

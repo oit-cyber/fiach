@@ -18,7 +18,7 @@ func TestApprove_PrintsRegisterCheck(t *testing.T) {
 	s := e.planWith(t, e.inv, e.out)
 	item := firstNeedingApproval(t, s)
 	block := registerHeading + "\n" +
-		`  asset "WS-OFF-17": class IT, in scope, critical no` + "\n"
+		`  asset "WS-OFF-17" (fqdn "ws-off-17.corp.example"): class IT, in scope, critical no` + "\n"
 	if item.AssetID != "WS-OFF-17" {
 		t.Fatalf("the fixture changed: the item's asset is %q", item.AssetID)
 	}
