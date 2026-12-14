@@ -14,8 +14,11 @@ import (
 const (
 	// TokenDomain is the signing domain. A plan can never pass as a token.
 	TokenDomain = "fiach/approval/v1/" //nolint:gosec // a domain prefix, not a credential
-	// MaxTokenBytes is the size limit on a token file.
-	MaxTokenBytes = 16 << 10
+	// MaxTokenBytes is the size limit on a token file. One token binds one
+	// plan item, so the bound must hold the longest file path that the plan
+	// accepts, in its worst JSON form. It equals plan.MaxPlanBytes. The
+	// approval package cannot import plan, so a test in cmd/fiach checks it.
+	MaxTokenBytes = 1 << 20
 	// MaxWindow is the longest time that one token stays valid.
 	MaxWindow = 4 * time.Hour
 
