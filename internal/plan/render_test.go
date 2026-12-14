@@ -22,6 +22,7 @@ func renderItem(action string) Item {
 		it.Target = approval.Target{Kind: "process", PID: 4312, ProcessStart: renderStart}
 	case "quarantine-file":
 		it.Target = approval.Target{Kind: "file", FilePath: `C:\x\a.exe`, FileSHA256: strings.Repeat("ab", 32)}
+		it.TargetOS = OSWindows
 	}
 	return it
 }

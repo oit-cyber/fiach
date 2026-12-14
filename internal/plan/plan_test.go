@@ -97,6 +97,7 @@ func testInput(t testing.TB, host asset.Asset, fs ...detect.Finding) Input {
 		ZipSHA256:       hex64("1"),
 		CollectorSHA256: hex64("2"),
 		InventorySHA256: hex64("3"),
+		HostOS:          OSWindows,
 		CustomerID:      "acme-water",
 		CustomerSHA256:  hex64("4"),
 		People:          testPeople(t),
@@ -348,6 +349,7 @@ func TestRead_Refuses(t *testing.T) {
 		"quarantine": func(it *Item) {
 			it.Action = "quarantine-file"
 			it.Target = approval.Target{Kind: "file", FilePath: "/x", FileSHA256: hex64("a")}
+			it.TargetOS = OSLinux
 		},
 		"isolate by file": func(it *Item) {
 			it.Action = "isolate-host"
@@ -516,6 +518,13 @@ func FuzzRead(f *testing.F) {
 		f.Fatal(err)
 	}
 	f.Add(raw)
+	qin := testInput(f, itHost(f), quarantineFinding(hex64("a"), hk))
+	qin.HostOS = OSLinux
+	qraw, _, err := Build(qin, kOp)
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(qraw)
 	f.Add(sealBody(f, kOp, pathOmittedBody(f)))
 	f.Add([]byte{})
 	f.Add([]byte("{}\n"))
@@ -535,6 +544,11 @@ func FuzzRead(f *testing.F) {
 			seen[it.RequestID] = true
 			if it.PathOmitted && (it.Target.Kind != "file" || it.Target.FilePath != "") {
 				t.Fatal("accepted a path_omitted item with a path or a non-file target")
+			}
+			if it.Verdict == policy.NeedsApproval.String() && it.Action == ActionQuarantine {
+				if _, ok := QuarantineDest(it.TargetOS, it.Target.FileSHA256); !ok {
+					t.Fatal("accepted a needs-approval quarantine item with no destination")
+				}
 			}
 		}
 	})

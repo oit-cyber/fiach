@@ -55,6 +55,36 @@ const (
 // a rule of the plan, so this package owns it.
 const ReasonPlanSizeLimit = "plan-size-limit"
 
+// ReasonUnknownOS is the reason of a quarantine item that Build refused
+// because the host OS has no known quarantine destination. Like
+// ReasonPlanSizeLimit, it is a rule of the plan, not of policy.Decide.
+const ReasonUnknownOS = "unknown-os"
+
+// The host OS values that the plan knows. They match the OS value of the
+// collector's client_info.json byte for byte. That value comes from the
+// host, so it is hostile: Build never folds case and never trims space.
+const (
+	OSWindows = "windows"
+	OSLinux   = "linux"
+)
+
+// QuarantineDest returns the path where the host moves a quarantined file,
+// and true. It returns false for any OS other than OSWindows or OSLinux, and
+// for a hash that is not 64 lowercase hex, so the path never holds a byte
+// that the host chose. The approver signs this path in the rendered diff.
+func QuarantineDest(os, sha256 string) (string, bool) {
+	if !isHex(sha256, 64) {
+		return "", false
+	}
+	switch os {
+	case OSWindows:
+		return `C:\ProgramData\Fiach\Quarantine\` + sha256 + ".quarantine", true
+	case OSLinux:
+		return "/var/lib/fiach/quarantine/" + sha256 + ".quarantine", true
+	}
+	return "", false
+}
+
 // ErrTooLarge means the plan is over MaxPlanBytes.
 var ErrTooLarge = errors.New("plan: the plan is larger than MaxPlanBytes")
 
@@ -99,6 +129,10 @@ type Item struct {
 	Action   string   `json:"action"`
 	// Target keeps the file path byte-exact.
 	Target approval.Target `json:"target"`
+	// TargetOS is the host OS that fixes the quarantine destination. Only a
+	// needs-approval quarantine item has it, and then QuarantineDest names
+	// the destination that the approver sees.
+	TargetOS string `json:"target_os,omitzero"`
 	// PathOmitted means Build removed Target.FilePath so that the plan fits
 	// MaxPlanBytes. The evidence record still holds the path.
 	PathOmitted  bool      `json:"path_omitted,omitzero"`
@@ -141,6 +175,9 @@ type Input struct {
 	ZipSHA256       string
 	CollectorSHA256 string
 	InventorySHA256 string
+	// HostOS is the OS that the collector reported. It is hostile input: only
+	// an exact OSWindows or OSLinux gives a quarantine destination.
+	HostOS string
 	// CustomerID and CustomerSHA256 come from the verified customer record.
 	CustomerID     string
 	CustomerSHA256 string
@@ -300,6 +337,7 @@ func withoutPath(it Item) Item {
 		it.Verdict = policy.Refuse.String()
 		it.Reason = ReasonPlanSizeLimit
 		it.Concerns = nil
+		it.TargetOS = "" // only a needs-approval item names a destination
 	}
 	return it
 }
@@ -364,7 +402,7 @@ func decide(in Input, f detect.Finding, rnd io.Reader) (Item, error) {
 		// is not part of its identity, and a long one would only fill the plan.
 		t.FilePath = ""
 	}
-	return Item{
+	it := Item{
 		RequestID: id, FindingID: f.ID, AssetID: assetID, HostKey: f.HostKey, AssetClass: class,
 		Verdict: d.Verdict.String(), Reason: string(d.Reason), Concerns: concerns, Action: action,
 		Target: approval.Target{
@@ -372,7 +410,16 @@ func decide(in Input, f detect.Finding, rnd io.Reader) (Item, error) {
 			FilePath: t.FilePath, FileSHA256: t.FileSHA256,
 		},
 		EvidenceHash: f.EvidenceHash, ObservedAt: f.ObservedAt.UTC(),
-	}, nil
+	}
+	if it.Verdict == policy.NeedsApproval.String() && action == ActionQuarantine {
+		if _, ok := QuarantineDest(in.HostOS, it.Target.FileSHA256); ok {
+			it.TargetOS = in.HostOS
+		} else {
+			// The approver cannot sign a destination that is not known.
+			it.Verdict, it.Reason, it.Concerns = policy.Refuse.String(), ReasonUnknownOS, nil
+		}
+	}
+	return it, nil
 }
 
 func randomID(r io.Reader) (string, error) {
@@ -494,6 +541,8 @@ func checkItem(it Item) string {
 		// A refused item may keep an inexact target as a record (policy
 		// reason target-not-exact), so only the other verdicts need one.
 		return it.Action + " needs an exact target"
+	case !targetOSValid(it):
+		return "target_os is set only on a needs-approval quarantine-file item, and must name a known OS"
 	case it.PathOmitted && it.Target.Kind != "file":
 		return "path_omitted needs a file target"
 	case it.PathOmitted && it.Target.FilePath != "":
@@ -512,11 +561,22 @@ func checkItem(it Item) string {
 	return ""
 }
 
+// targetOSValid reports whether target_os is set exactly when the item is a
+// needs-approval quarantine, and then names a destination.
+func targetOSValid(it Item) bool {
+	needs := it.Verdict == policy.NeedsApproval.String() && it.Action == ActionQuarantine
+	if !needs {
+		return it.TargetOS == ""
+	}
+	_, ok := QuarantineDest(it.TargetOS, it.Target.FileSHA256)
+	return ok
+}
+
 // reasonMatchesVerdict reports whether policy gives this verdict with this
 // reason. The table lives in policy, so it cannot drift from Decide. The one
-// reason that this package owns is checked here.
+// reasons that this package owns are checked here.
 func reasonMatchesVerdict(reason, verdict string) bool {
-	if reason == ReasonPlanSizeLimit {
+	if reason == ReasonPlanSizeLimit || reason == ReasonUnknownOS {
 		return verdict == policy.Refuse.String()
 	}
 	want, ok := policy.VerdictFor(policy.Reason(reason))

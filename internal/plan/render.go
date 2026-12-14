@@ -52,7 +52,7 @@ func renderDiff(it Item) []string {
 		return append(lead,
 			"action: quarantine file",
 			fmt.Sprintf("before: file %q with SHA-256 %q is in place", it.Target.FilePath, it.Target.FileSHA256),
-			"after:  the file is moved to the quarantine store; the host keeps no copy in place",
+			quarantineAfter(it),
 			"guard:  the file hash must match the SHA-256 above at move time",
 			"never:  no reboot, no process stop, no other file change",
 		)
@@ -65,6 +65,16 @@ func renderDiff(it Item) []string {
 		)
 	}
 	return append(lead, fmt.Sprintf("action: unknown %q; take no action", it.Action))
+}
+
+// quarantineAfter renders the destination that the approver signs. Read
+// refuses an item with no destination, but Render does not rely on that.
+func quarantineAfter(it Item) string {
+	dest, ok := QuarantineDest(it.TargetOS, it.Target.FileSHA256)
+	if !ok {
+		return "after:  the quarantine destination is not known; take no action"
+	}
+	return fmt.Sprintf("after:  a copy goes into the encrypted collector output; the file moves to %q and the host keeps no copy in place", dest)
 }
 
 const approvalLine = "approval: required by the triage policy; Fiach takes no automatic action"
@@ -124,6 +134,8 @@ func refusalLines(it Item) []string {
 		return []string{head, "The target is not exact. Take no action. Collect again with the full process or file identity."}
 	case ReasonPlanSizeLimit:
 		return []string{head, "The file path did not fit in the plan. Take no action. Collect the file again on its own, then make a new plan."}
+	case ReasonUnknownOS:
+		return []string{head, "The host OS is not known, so the quarantine destination is not known. Take no action. Collect again with a collector that reports the OS."}
 	case "stop-switch":
 		return []string{head, "The stop switch is on. Take no action until the operator clears it."}
 	}
