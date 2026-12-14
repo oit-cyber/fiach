@@ -297,8 +297,11 @@ scope in the given inventory. `-for` is at most 4 h. `not_before` is the
 current time. `approve` does not touch the action log; it may run on the
 approver's own laptop.
 
-`fiach approve -show` prints the item's diff and the file hashes and signs
-nothing.
+`fiach approve -show` prints the item's diff, the file hashes, and the plan,
+policy and evidence hashes that the token binds, and signs nothing. `approve`
+without `-show` prints the same lines before it signs. `fiach plan` prints
+the plan and policy hashes, so the operator can give them to the approver by
+another route; the evidence line uses the label of the findings report.
 
 ### Respond (`internal/respond`)
 
