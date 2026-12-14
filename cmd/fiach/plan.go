@@ -212,7 +212,7 @@ func publishPlan(out string, raw []byte, logPath string, key ed25519.PrivateKey,
 		if uerr == nil {
 			return
 		}
-		lock := logPath + ".lock"
+		lock := actionlog.LockPath(logPath)
 		if published {
 			err = errors.Join(err, fmt.Errorf("plan is published at %q %s, but the log lock was not removed: remove %q before the next plan or respond: %w",
 				out, loggedState(len(s.Body.Items)), lock, uerr))

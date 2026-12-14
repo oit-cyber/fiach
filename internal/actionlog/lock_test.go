@@ -8,6 +8,23 @@ import (
 	"testing"
 )
 
+func TestLockPath(t *testing.T) {
+	if got := LockPath("/x/action.log"); got != "/x/action.log.lock" {
+		t.Fatalf("LockPath = %q, want %q", got, "/x/action.log.lock")
+	}
+	path := filepath.Join(t.TempDir(), "log.jsonl")
+	unlock, err := Lock(path)
+	if err != nil {
+		t.Fatalf("Lock: %v", err)
+	}
+	if _, statErr := os.Stat(LockPath(path)); statErr != nil {
+		t.Fatalf("while Lock holds the log, LockPath must name the lock file: %v", statErr)
+	}
+	if err := unlock(); err != nil {
+		t.Fatalf("unlock: %v", err)
+	}
+}
+
 func TestLock_RefusesSecondHolderUntilUnlock(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "log.jsonl")
 	unlock, err := Lock(path)
