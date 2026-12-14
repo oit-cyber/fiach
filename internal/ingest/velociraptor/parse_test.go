@@ -212,7 +212,8 @@ func TestParse_KeepsHostilePathsExact(t *testing.T) {
 }
 
 // A rejection's error must not carry the hostile bytes: callers log it, and
-// 1000 kept rejections must not hold 1000 copies of a 64 KiB line.
+// 1000 kept rejections must not hold 1000 copies of a line of up to
+// MaxLineLen bytes (256 KiB).
 func TestParse_RejectionErrorsDoNotCopyInput(t *testing.T) {
 	marker := "zzMARKERzz" + strings.Repeat("q", 1000)
 	for name, line := range map[string]string{
@@ -409,15 +410,17 @@ func TestParse_LongWindowsPathAccepted(t *testing.T) {
 
 func TestParse_PathOneAboveLimitRejected(t *testing.T) {
 	line, _ := longPathFile(32767, 1)
-	hits, rej, err := parseAll(t, []byte(line+"\n"))
+	// A good line first, so the offset of the bad line is not the zero value.
+	hits, rej, err := parseAll(t, []byte(goodFile+"\n"+line+"\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(hits) != 0 || len(rej) != 1 {
-		t.Fatalf("hits=%d rej=%+v, want no hit and one rejection", len(hits), rej)
+	if len(hits) != 1 || len(rej) != 1 {
+		t.Fatalf("hits=%d rej=%+v, want one hit and one rejection", len(hits), rej)
 	}
-	if !errors.Is(rej[0].Err, ErrInvalidRow) || rej[0].Line != 1 || rej[0].Offset != 0 {
-		t.Errorf("rejection = %+v, want line 1 offset 0 ErrInvalidRow", rej[0])
+	wantOffset := int64(len(goodFile) + 1)
+	if !errors.Is(rej[0].Err, ErrInvalidRow) || rej[0].Line != 2 || rej[0].Offset != wantOffset {
+		t.Errorf("rejection = %+v, want line 2 offset %d ErrInvalidRow", rej[0], wantOffset)
 	}
 }
 
@@ -426,14 +429,16 @@ func TestParse_LineOneAboveLimitRejected(t *testing.T) {
 	if len(long) != MaxLineLen+1 {
 		t.Fatalf("test line is %d bytes, want %d", len(long), MaxLineLen+1)
 	}
-	hits, rej, err := parseAll(t, []byte(long+"\n"+goodFile+"\n"))
+	// A good line first, so the offset of the long line is not the zero value.
+	hits, rej, err := parseAll(t, []byte(goodFile+"\n"+long+"\n"+goodFile+"\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rej) != 1 || rej[0].Line != 1 || !errors.Is(rej[0].Err, ErrLineTooLong) {
-		t.Fatalf("rejections = %+v, want line 1 ErrLineTooLong", rej)
+	wantOffset := int64(len(goodFile) + 1)
+	if len(rej) != 1 || rej[0].Line != 2 || rej[0].Offset != wantOffset || !errors.Is(rej[0].Err, ErrLineTooLong) {
+		t.Fatalf("rejections = %+v, want line 2 offset %d ErrLineTooLong", rej, wantOffset)
 	}
-	if len(hits) != 1 || hits[0].Ref.Line != 2 {
-		t.Fatalf("hits = %+v, want the next line parsed", hits)
+	if len(hits) != 2 || hits[0].Ref.Line != 1 || hits[1].Ref.Line != 3 {
+		t.Fatalf("hits = %+v, want lines 1 and 3 parsed", hits)
 	}
 }

@@ -973,9 +973,10 @@ func TestPublishPlan_TmpRemovalFailureNamed(t *testing.T) {
 	if code != exitError || !strings.Contains(stderr, want) {
 		t.Fatalf("exit %d, stderr %s", code, stderr)
 	}
-	// Control: the raw-name check can fail on a string that holds the name.
-	if !strings.Contains("x"+hostile, hostile) {
-		t.Fatal("control: the raw-name check cannot match")
+	// Control: the same check finds the raw name in a message built with %s.
+	rawMsg := fmt.Sprintf("removing the tmp file %s failed", e.out+".tmp")
+	if !strings.Contains(rawMsg, hostile) {
+		t.Fatal("control: the raw-name check cannot match a raw message")
 	}
 	if strings.Contains(stderr, hostile) {
 		t.Fatalf("stderr holds the raw plan name: %q", stderr)
@@ -1057,9 +1058,8 @@ func TestPublishPlan_LinkFailureEscapesPaths(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("%q was not written (", e.out)) {
 		t.Fatalf("err = %v", err)
 	}
-	if strings.Contains(err.Error(), hostile) {
-		t.Fatalf("the error holds the raw plan name: %q", err)
-	}
+	// checkEscaped holds the control: its raw-name check finds a raw path.
+	checkEscaped(t, err.Error(), hostile, e.out)
 }
 
 // hostileName holds a right-to-left override and a newline. A raw copy in a

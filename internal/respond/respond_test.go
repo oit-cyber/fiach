@@ -978,4 +978,7 @@ func TestTokenRequestID_RefusesSignedNullBody(t *testing.T) {
 	if err == nil {
 		t.Fatalf("accepted a signed null body with request ID %q", id)
 	}
+	if !strings.Contains(err.Error(), "no request_id") {
+		t.Fatalf("err = %v, want the no request_id text", err)
+	}
 }
