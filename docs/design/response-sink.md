@@ -71,12 +71,22 @@ people list and of the inventory. The custodian signs the inventory, and
 `plan`, `approve` and `respond` refuse an inventory that the custodian did
 not sign or that changed after signing. This stops an edited row. It does
 not stop an old signed pair: `LoadInventory` accepts every pair that the
-custodian ever signed for the customer. The approver hash comparison is the
-only check against an old pair. The custodian writes the SHA-256 of the
-current inventory in the change ticket. The approver compares the
-`Inventory SHA-256:` line that `fiach approve -show` prints with the value
-in the ticket, and refuses on a difference. A wrong people list shows as a
-hash difference against the copies that site change control keeps.
+custodian ever signed for the customer. The approver's asset register
+check stops it (decided 2026-12-15, user;
+`docs/superpowers/specs/2026-12-15-approver-register-check-design.md`). The
+inventory is an export of the customer's asset register, and `fiach approve`
+ends with an `Asset register check` line for its target: class IT, in scope
+and the critical value of the inventory row. The approver finds the asset
+in the register, which the operator does not control, and refuses on a
+difference. An old inventory can cause harm only by showing an OT or
+out-of-scope asset as an IT target, and every such item reaches the
+approver in a release build. The `Inventory SHA-256:` line stays a record to
+compare with the change ticket. A signed "current inventory" entry in the
+action log (option B) was dropped: the operator's log key signs it, so it
+adds nothing against an insider. Automatic actions (`fiach_auto` builds) skip
+the approver, so the automatic-sink task must close this gap on its own. A
+wrong people list shows as a hash difference against the copies that site
+change control keeps.
 
 A custodian key signs the people list. The custodian key comes from the
 customer record, and the release key signs that record. The operator cannot

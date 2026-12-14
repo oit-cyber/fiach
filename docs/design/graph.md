@@ -470,15 +470,15 @@ run covers `graph` on Windows.
   signing, and an inventory signed for another customer. A change to the
   inventory is a new file with a new signature, and the old pair stays as a
   record.
+- Decided 2026-12-15 (user): the approver checks the target of each approval
+  against the customer's asset register (`fiach approve` prints an
+  `Asset register check` line), so an old signed inventory cannot reach an
+  action. The inventory `asset_id` is the register's asset ID. The planned
+  signed "current inventory" entry in the action log is dropped. Automatic
+  actions skip the approver; the automatic-sink task must close that gap.
 
 ## Open items
 
-- An old signed inventory stays valid: `LoadInventory` accepts every pair
-  that the custodian ever signed for the customer, and the approver hash
-  comparison against the change ticket is the only guard. A planned fix is a
-  signed entry in the action log that names the current inventory SHA-256,
-  which `plan` and `respond` enforce. It must land before any sink that acts
-  on a host.
 - Sign the zone register and the conduit list the way the people list is
   signed (custodian key), or leave them unsigned. This task leaves them
   unsigned.

@@ -44,3 +44,33 @@ func TestKitReadme_CVEFilesAreInTheKitFolder(t *testing.T) {
 		t.Error("control: a bare cve/ path passed")
 	}
 }
+
+// The approver's guard against an old signed inventory is the customer's
+// asset register, not the inventory hash in the change ticket. The README
+// wraps its text, so the checks read it with each run of white space as one
+// space.
+func TestReadme_ApproverChecksTheRegister(t *testing.T) {
+	data, err := os.ReadFile("../../packaging/README.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	readme := strings.Join(strings.Fields(string(data)), " ")
+	for _, want := range []string{
+		"Asset register check",
+		"asset_id column holds the asset ID of the customer's asset register",
+	} {
+		if !strings.Contains(readme, want) {
+			t.Errorf("the README lacks %q", want)
+		}
+	}
+	// Positive control for the absence check: the old text is found when it
+	// is there, so the check below can fail.
+	const old = `Refuse to approve if "Inventory SHA-256" differs`
+	if !strings.Contains(strings.Join(strings.Fields(`Refuse to approve if
+     "Inventory SHA-256" differs`), " "), old) {
+		t.Fatal("control: the normalised old text does not match")
+	}
+	if strings.Contains(readme, old) {
+		t.Errorf("the README still makes the inventory hash the guard: %q", old)
+	}
+}
