@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -369,4 +370,23 @@ func FuzzLoadPeopleSig(f *testing.F) {
 			t.Fatal("accepted a list that is not the valid seed")
 		}
 	})
+}
+
+// openPeopleSig must refuse a validly signed `null` body with ErrPeopleSig.
+func TestOpenPeopleSig_RefusesSignedNullBody(t *testing.T) {
+	rec := mustLoadRecord(t, "acme-water")
+	// Positive control: a good body signed by the same key opens.
+	good := mustSeal(t, custodianPriv, peopleSigBody{
+		Format: PeopleSigFormat, CustomerID: rec.CustomerID, PeopleSHA256: strings.Repeat("a", 64), SignedAt: at,
+	})
+	if _, err := openPeopleSig(good, rec); err != nil {
+		t.Fatalf("control: %v", err)
+	}
+	null, err := envelope.Seal(PeopleDomain, custodianPriv, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openPeopleSig(null, rec); !errors.Is(err, ErrPeopleSig) {
+		t.Fatalf("err = %v, want ErrPeopleSig", err)
+	}
 }

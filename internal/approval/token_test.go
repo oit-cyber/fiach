@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json/v2"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -542,5 +543,80 @@ func TestVerify_RefusesLookupThatSwapsSigner(t *testing.T) {
 	// Positive control: a lookup that answers the same way is accepted.
 	if _, err := verify(raw, p.Key, goodRequest(), personOf(t, p, kAlex), t0.Add(time.Minute)); err != nil {
 		t.Fatalf("control: %v", err)
+	}
+}
+
+// Verify must refuse a validly signed `null` body with ErrMalformed. The body
+// checks that stop it overlap (canonical form, format and more), so this test
+// pins the outcome and not one check.
+func TestVerify_RefusesSignedNullBody(t *testing.T) {
+	p := tokenPeople(t)
+	alex := personOf(t, p, kAlex)
+	now := t0.Add(time.Minute)
+	// Positive control: a good body in the same hand-built frame passes.
+	canon, err := json.Marshal(goodBody(), json.Deterministic(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Verify(frame(canon, kSam), p, goodRequest(), alex, now); err != nil {
+		t.Fatalf("control: good body in a hand-built frame: %v", err)
+	}
+	_, err = Verify(frame([]byte("null"), kSam), p, goodRequest(), alex, now)
+	if !errors.Is(err, envelope.ErrMalformed) {
+		t.Fatalf("err = %v, want ErrMalformed", err)
+	}
+}
+
+// Every leaf field of Request must change the result of requestDifference.
+// A new field that the helper does not compare fails here.
+func TestRequestDifference_CoversEveryField(t *testing.T) {
+	var walk func(v reflect.Value, path string)
+	walk = func(v reflect.Value, path string) {
+		typ := v.Type()
+		if typ == reflect.TypeFor[time.Time]() {
+			v.Set(reflect.ValueOf(t0.Add(time.Hour)))
+			return
+		}
+		switch typ.Kind() {
+		case reflect.Struct:
+			for i := range typ.NumField() {
+				walk(v.Field(i), path+"."+typ.Field(i).Name)
+			}
+			return
+		case reflect.String:
+			v.SetString("changed")
+		case reflect.Int64:
+			v.SetInt(v.Int() + 1)
+		default:
+			t.Errorf("%s: kind %s is not handled by this test", path, typ.Kind())
+		}
+	}
+	// Each leaf is changed alone, from a fixed base, so one miss shows by name.
+	var leaves func(v reflect.Value, path string) []string
+	leaves = func(v reflect.Value, path string) []string {
+		if v.Type() == reflect.TypeFor[time.Time]() || v.Kind() != reflect.Struct {
+			return []string{path}
+		}
+		var out []string
+		for i := range v.NumField() {
+			out = append(out, leaves(v.Field(i), path+"."+v.Type().Field(i).Name)...)
+		}
+		return out
+	}
+	base := goodRequest()
+	paths := leaves(reflect.ValueOf(base), "Request")
+	if len(paths) < 15 {
+		t.Fatalf("control: found %d leaf fields, want at least 15", len(paths))
+	}
+	for _, path := range paths {
+		got := goodRequest()
+		v := reflect.ValueOf(&got).Elem()
+		for _, name := range strings.Split(path, ".")[1:] {
+			v = v.FieldByName(name)
+		}
+		walk(v, path)
+		if requestDifference(base, got) == "" {
+			t.Errorf("requestDifference ignores %s", path)
+		}
 	}
 }

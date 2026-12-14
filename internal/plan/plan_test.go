@@ -968,3 +968,22 @@ func TestKnownAction(t *testing.T) {
 		}
 	}
 }
+
+// Read must refuse a validly signed `null` body with ErrMalformed. The body
+// checks that stop it overlap (canonical form and format), so this test pins
+// the outcome and not one check.
+func TestRead_RefusesSignedNullBody(t *testing.T) {
+	people := testPeople(t)
+	// Positive control: the same hand-built frame holds a good body and passes.
+	good, err := json.Marshal(goodBody(t), json.Deterministic(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Read(resign(kOp, good), people); err != nil {
+		t.Fatalf("control: good body in a hand-built frame: %v", err)
+	}
+	_, err = Read(resign(kOp, []byte("null")), people)
+	if !errors.Is(err, envelope.ErrMalformed) {
+		t.Fatalf("err = %v, want ErrMalformed", err)
+	}
+}
