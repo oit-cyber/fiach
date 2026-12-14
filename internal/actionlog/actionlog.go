@@ -40,6 +40,7 @@ import (
 	"time"
 
 	"github.com/oit-cyber/fiach/internal/evidence"
+	"github.com/oit-cyber/fiach/internal/oserr"
 )
 
 // Kind says whether an entry records an action about to be sent or the
@@ -143,16 +144,16 @@ func Open(path string, key ed25519.PrivateKey) (*Log, error) {
 	}
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0o600) //nolint:gosec // the path is operator configuration
 	if err != nil {
-		return nil, fmt.Errorf("actionlog: open: %w", err)
+		return nil, fmt.Errorf("actionlog: open %q: %w", path, oserr.Inner(err))
 	}
 	head, err := Verify(f, publicKey(key), VerifyOptions{})
 	if err != nil {
-		return nil, errors.Join(err, f.Close())
+		return nil, errors.Join(err, oserr.Inner(f.Close()))
 	}
 	if head.Seq == 0 {
 		// A new file is durable only once its directory entry is.
 		if err := syncDir(filepath.Dir(path)); err != nil {
-			return nil, errors.Join(err, f.Close())
+			return nil, errors.Join(err, oserr.Inner(f.Close()))
 		}
 	}
 	return &Log{f: f, key: key, head: head}, nil
@@ -196,11 +197,11 @@ func (l *Log) Append(kind Kind, at time.Time, payload any) (Head, error) {
 
 	if _, err := l.f.Write(out); err != nil {
 		l.broken = true
-		return Head{}, fmt.Errorf("actionlog: write: %w", err)
+		return Head{}, fmt.Errorf("actionlog: write: %w", oserr.Inner(err))
 	}
 	if err := l.f.Sync(); err != nil {
 		l.broken = true
-		return Head{}, fmt.Errorf("actionlog: sync: %w", err)
+		return Head{}, fmt.Errorf("actionlog: sync: %w", oserr.Inner(err))
 	}
 	l.head = Head{Seq: l.head.Seq + 1, Hash: hash}
 	return l.head, nil
@@ -215,7 +216,7 @@ func (l *Log) Close() error {
 	}
 	err := l.f.Close()
 	l.f = nil
-	return err
+	return oserr.Inner(err)
 }
 
 // Verify reads a whole log and checks every line: its form, its hash, its
@@ -246,7 +247,7 @@ func Verify(r io.Reader, pub ed25519.PublicKey, opts VerifyOptions) (Head, error
 		case errors.Is(err, bufio.ErrBufferFull):
 			return head, fmt.Errorf("%w: line %d: over %d bytes", ErrMalformed, n, MaxEntryBytes)
 		case err != nil:
-			return head, fmt.Errorf("actionlog: read: %w", err)
+			return head, fmt.Errorf("actionlog: read: %w", oserr.Inner(err))
 		}
 
 		e, err := verifyLine(raw[:len(raw)-1], pub)
@@ -359,19 +360,19 @@ func prevOf(h Head) string {
 func LoadKey(path string) (ed25519.PrivateKey, error) {
 	f, err := os.Open(path) //nolint:gosec // the path is operator configuration
 	if err != nil {
-		return nil, fmt.Errorf("actionlog: key: %w", err)
+		return nil, fmt.Errorf("actionlog: key %q: %w", path, oserr.Inner(err))
 	}
 	defer f.Close() //nolint:errcheck // read-only file
 	st, err := f.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("actionlog: key: %w", err)
+		return nil, fmt.Errorf("actionlog: key %q: %w", path, oserr.Inner(err))
 	}
 	if st.Mode().Perm()&0o077 != 0 {
 		return nil, errors.New("actionlog: key file is open to group or others")
 	}
 	b, err := io.ReadAll(io.LimitReader(f, 1024))
 	if err != nil {
-		return nil, fmt.Errorf("actionlog: key: %w", err)
+		return nil, fmt.Errorf("actionlog: key %q: %w", path, oserr.Inner(err))
 	}
 	seed, err := hex.DecodeString(strings.TrimSuffix(string(b), "\n"))
 	if err != nil || len(seed) != ed25519.SeedSize {
@@ -383,10 +384,10 @@ func LoadKey(path string) (ed25519.PrivateKey, error) {
 func syncDir(dir string) error {
 	d, err := os.Open(dir) //nolint:gosec // the directory of the configured log path
 	if err != nil {
-		return fmt.Errorf("actionlog: sync dir: %w", err)
+		return fmt.Errorf("actionlog: sync dir %q: %w", dir, oserr.Inner(err))
 	}
-	if err := d.Sync(); err != nil {
-		return errors.Join(fmt.Errorf("actionlog: sync dir: %w", err), d.Close())
+	if err := errors.Join(d.Sync(), d.Close()); err != nil {
+		return fmt.Errorf("actionlog: sync dir %q: %w", dir, oserr.Inner(err))
 	}
-	return d.Close()
+	return nil
 }
