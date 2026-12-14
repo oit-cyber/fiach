@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -73,6 +74,12 @@ type Result struct {
 	Passed, Skipped, Failed map[Key]bool
 	// Output keeps each test's output lines, because -json hides them.
 	Output map[Key][]string
+	// FailedPackages and PackageOutput hold failures that no test owns: a
+	// build failure (keyed by its ImportPath, which names the test binary
+	// too) and a package fail event (a timeout, a TestMain exit). Without
+	// them a failed run would report no cause.
+	FailedPackages map[string]bool
+	PackageOutput  map[string][]string
 }
 
 type event struct {
@@ -80,6 +87,8 @@ type event struct {
 	Package string `json:"Package"`
 	Test    string `json:"Test"`
 	Output  string `json:"Output"`
+	// ImportPath names the package of a build-output or build-fail event.
+	ImportPath string `json:"ImportPath"`
 }
 
 // ReadEvents reads go test -json output strictly: every line is a JSON
@@ -87,7 +96,10 @@ type event struct {
 // at least one test result. Events with no Test (package and build events)
 // carry no test result and are ignored.
 func ReadEvents(r io.Reader) (Result, error) {
-	res := Result{Passed: map[Key]bool{}, Skipped: map[Key]bool{}, Failed: map[Key]bool{}, Output: map[Key][]string{}}
+	res := Result{
+		Passed: map[Key]bool{}, Skipped: map[Key]bool{}, Failed: map[Key]bool{}, Output: map[Key][]string{},
+		FailedPackages: map[string]bool{}, PackageOutput: map[string][]string{},
+	}
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64<<10), maxLine)
 	results := 0
@@ -100,6 +112,7 @@ func ReadEvents(r io.Reader) (Result, error) {
 			return Result{}, fmt.Errorf("go test output: line %d: event has no Action", n)
 		}
 		if e.Test == "" {
+			packageEvent(&res, e)
 			continue
 		}
 		pkg, ok := strings.CutPrefix(e.Package, modulePrefix)
@@ -129,6 +142,20 @@ func ReadEvents(r io.Reader) (Result, error) {
 		return Result{}, errors.New("go test output: no test result, so the run proves nothing")
 	}
 	return res, nil
+}
+
+// packageEvent records an event that no test owns. Its key is the package
+// (or, for a build event, the import path) without the module prefix; it is
+// only displayed, so a path outside the module is kept and not refused.
+func packageEvent(res *Result, e event) {
+	key := cmp.Or(e.Package, e.ImportPath)
+	key = strings.TrimPrefix(key, modulePrefix)
+	switch e.Action {
+	case "output", "build-output":
+		res.PackageOutput[key] = append(res.PackageOutput[key], e.Output)
+	case "fail", "build-fail":
+		res.FailedPackages[key] = true
+	}
 }
 
 // Check returns one line for each violation, sorted:

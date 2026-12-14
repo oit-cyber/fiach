@@ -37,6 +37,10 @@ func TestRun(t *testing.T) {
 		{name: "unlisted skip", required: req, input: clean + ev("skip", "internal/graph", "TestB", ""), code: 1, out: "internal/graph TestB"},
 		{name: "bad input", required: req, input: "not json\n", code: 1, out: "line 1"},
 		{name: "bad list", required: "internal/graph\tTestA\n", input: clean, code: 1, out: "line 1"},
+		// A build failure and a timeout have no failed test, so the cause is
+		// only in package output and in the output of an unfinished test.
+		{name: "build failure", required: req, input: clean + buildFailure, code: 1, out: "cannot use"},
+		{name: "timeout", required: req, input: clean + timeout, code: 1, out: "panic: test timed out"},
 		{name: "extra argument", required: req, input: clean, args: []string{"extra"}, code: 1, out: "usage"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -188,3 +188,34 @@ func TestLists_AreValid(t *testing.T) {
 		}
 	}
 }
+
+// Real shapes from go 1.27: a build failure is keyed by ImportPath and has no
+// Test; a timed-out test has output but no final action, and only its package
+// gets a fail event.
+const (
+	buildFailure = `{"Action":"build-output","ImportPath":"` + mod + `internal/b [` + mod + `internal/b.test]","Output":"internal/b/b.go:3:23: cannot use \"x\" as int\n"}` + "\n" +
+		`{"Action":"build-fail","ImportPath":"` + mod + `internal/b [` + mod + `internal/b.test]"}` + "\n" +
+		`{"Action":"output","Package":"` + mod + `internal/b","Output":"FAIL\t` + mod + `internal/b [build failed]\n"}` + "\n" +
+		`{"Action":"fail","Package":"` + mod + `internal/b"}` + "\n"
+	timeout = `{"Action":"run","Package":"` + mod + `internal/t","Test":"TestSlow"}` + "\n" +
+		`{"Action":"output","Package":"` + mod + `internal/t","Test":"TestSlow","Output":"panic: test timed out after 1s\n"}` + "\n" +
+		`{"Action":"output","Package":"` + mod + `internal/t","Output":"FAIL\t` + mod + `internal/t\t1.004s\n"}` + "\n" +
+		`{"Action":"fail","Package":"` + mod + `internal/t"}` + "\n"
+)
+
+func TestReadEvents_PackageFailure(t *testing.T) {
+	res, err := ReadEvents(strings.NewReader(ev("pass", "internal/graph", "TestA", "") + buildFailure + timeout))
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := "internal/b [" + mod + "internal/b.test]"
+	if !res.FailedPackages[build] || !res.FailedPackages["internal/t"] || !res.FailedPackages["internal/b"] {
+		t.Fatalf("failed packages %v", res.FailedPackages)
+	}
+	if got := strings.Join(res.PackageOutput[build], ""); !strings.Contains(got, "cannot use") {
+		t.Errorf("build output %q", got)
+	}
+	if res.FailedPackages["internal/graph"] {
+		t.Error("a package with no fail event counted as failed")
+	}
+}

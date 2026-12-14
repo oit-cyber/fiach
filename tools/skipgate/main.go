@@ -14,6 +14,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -68,9 +69,7 @@ func gate(args []string, stdin io.Reader, flagOut io.Writer) (string, bool, erro
 	for key := range res.Failed {
 		failed = append(failed, key)
 	}
-	slices.SortFunc(failed, func(x, y Key) int {
-		return cmp.Or(cmp.Compare(x.Package, y.Package), cmp.Compare(x.Test, y.Test))
-	})
+	slices.SortFunc(failed, byKey)
 	// -json hides the output of a failed test, so the report carries it.
 	for _, key := range failed {
 		b.WriteString("--- FAIL: " + key.String() + "\n")
@@ -78,16 +77,35 @@ func gate(args []string, stdin io.Reader, flagOut io.Writer) (string, bool, erro
 			b.WriteString(line)
 		}
 	}
+	// A failed package with no failed test (a build failure, a timeout): print
+	// its own output and the output of each of its tests with no final action.
+	for _, pkg := range slices.Sorted(maps.Keys(res.FailedPackages)) {
+		b.WriteString("--- FAIL: package " + pkg + "\n")
+		for _, line := range res.PackageOutput[pkg] {
+			b.WriteString(line)
+		}
+		for _, key := range slices.SortedFunc(maps.Keys(res.Output), byKey) {
+			if key.Package == pkg && !res.Passed[key] && !res.Skipped[key] && !res.Failed[key] {
+				for _, line := range res.Output[key] {
+					b.WriteString(line)
+				}
+			}
+		}
+	}
 	violations := Check(res, skips, required)
 	for _, v := range violations {
 		b.WriteString("skipgate: " + v + "\n")
 	}
-	if len(failed) > 0 || len(violations) > 0 {
+	if len(failed) > 0 || len(res.FailedPackages) > 0 || len(violations) > 0 {
 		return b.String(), false, nil
 	}
 	fmt.Fprintf(&b, "skipgate: %d passed, %d permitted skips, %d required tests passed\n",
 		len(res.Passed), len(res.Skipped), len(required))
 	return b.String(), true, nil
+}
+
+func byKey(x, y Key) int {
+	return cmp.Or(cmp.Compare(x.Package, y.Package), cmp.Compare(x.Test, y.Test))
 }
 
 func loadFile(path string) (_ map[Key]string, err error) {
