@@ -112,7 +112,8 @@ func runApprove(args []string, stdout, stderr io.Writer, now func() time.Time) (
 	if err != nil {
 		return exitError, err
 	}
-	if err := plan.CheckAsset(item, inv); err != nil {
+	register, err := plan.RegisterCheck(item, inv)
+	if err != nil {
 		return exitError, fmt.Errorf("refused: %w", err)
 	}
 
@@ -130,6 +131,13 @@ func runApprove(args []string, stdout, stderr io.Writer, now func() time.Time) (
 	}
 	for _, line := range plan.Render(item) {
 		if err := writef(stdout, "  %s\n", line); err != nil {
+			return exitError, err
+		}
+	}
+	// The approver checks the target against the asset register last, after
+	// reading what the action does.
+	for _, line := range register {
+		if err := writef(stdout, "%s\n", line); err != nil {
 			return exitError, err
 		}
 	}
