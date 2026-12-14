@@ -115,27 +115,61 @@ func TestRead_TargetOSRules(t *testing.T) {
 	if _, err := Read(sealBody(t, kOp, fresh()), people); err != nil {
 		t.Fatalf("control: %v", err)
 	}
-	cases := map[string]func(*Body){
-		"needs-approval quarantine without target_os": func(b *Body) { b.Items[0].TargetOS = "" },
-		"quarantine with an unknown target_os":        func(b *Body) { b.Items[0].TargetOS = "darwin" },
-		"kill item with target_os":                    func(b *Body) { b.Items[1].TargetOS = "windows" },
-		"refused item with target_os": func(b *Body) {
-			b.Items[0].Verdict, b.Items[0].Reason = policy.Refuse.String(), string(policy.ReasonOutOfScope)
-		},
-		"unknown-os item needing approval": func(b *Body) { b.Items[0].Reason = ReasonUnknownOS },
+	// Each case names the rule that must refuse it, so a case cannot pass on
+	// another rule.
+	cases := map[string]struct {
+		edit func(*Body)
+		rule string
+	}{
+		"needs-approval quarantine without target_os": {func(b *Body) { b.Items[0].TargetOS = "" }, "target_os"},
+		"quarantine with an unknown target_os":        {func(b *Body) { b.Items[0].TargetOS = "darwin" }, "target_os"},
+		"kill item with target_os":                    {func(b *Body) { b.Items[1].TargetOS = "windows" }, "target_os"},
+		"refused item with target_os": {func(b *Body) {
+			b.Items[0].Verdict, b.Items[0].Reason, b.Items[0].Concerns = policy.Refuse.String(), string(policy.ReasonOutOfScope), nil
+		}, "target_os"},
+		"unknown-os item needing approval": {func(b *Body) { b.Items[0].Reason = ReasonUnknownOS }, "reason does not match verdict"},
+		"unknown-os reason on a kill item": {func(b *Body) {
+			b.Items[1].Verdict, b.Items[1].Reason, b.Items[1].Concerns = policy.Refuse.String(), ReasonUnknownOS, nil
+		}, "unknown-os"},
 	}
-	for name, edit := range cases {
+	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			b := fresh()
-			edit(&b)
+			c.edit(&b)
 			_, err := Read(sealBody(t, kOp, b), people)
-			if !errors.Is(err, envelope.ErrMalformed) {
-				t.Fatalf("err = %v, want ErrMalformed", err)
+			if !errors.Is(err, envelope.ErrMalformed) || !strings.Contains(err.Error(), c.rule) {
+				t.Fatalf("err = %v, want ErrMalformed naming %q", err, c.rule)
 			}
 			if strings.Contains(err.Error(), "darwin") {
 				t.Errorf("error carries input bytes: %q", err)
 			}
 		})
+	}
+}
+
+// The hint tells an operator why a plan from before target_os is refused.
+func TestRead_TargetOSRuleHintsAtOldPlans(t *testing.T) {
+	hk := asset.CollectionHostKey(hex64("1"))
+	in := testInput(t, itHost(t), quarantineFinding(hex64("a"), hk))
+	_, s, err := Build(in, kOp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := s.Body
+	b.Items = append([]Item(nil), b.Items...)
+	b.Items[0].TargetOS = ""
+	_, err = Read(sealBody(t, kOp, b), testPeople(t))
+	if err == nil || !strings.Contains(err.Error(), "a plan made before target_os existed must be made again") {
+		t.Fatalf("err = %v, want the old-plan hint", err)
+	}
+}
+
+// The fallback line is the safe text when an item has no destination.
+func TestRender_QuarantineWithoutDestinationSaysTakeNoAction(t *testing.T) {
+	it := renderItem("quarantine-file")
+	it.TargetOS = ""
+	if !strings.Contains(joined(Render(it)), "\nafter:  the quarantine destination is not known; take no action\n") {
+		t.Errorf("fallback line missing:\n%s", joined(Render(it)))
 	}
 }
 

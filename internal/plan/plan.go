@@ -542,7 +542,9 @@ func checkItem(it Item) string {
 		// reason target-not-exact), so only the other verdicts need one.
 		return it.Action + " needs an exact target"
 	case !targetOSValid(it):
-		return "target_os is set only on a needs-approval quarantine-file item, and must name a known OS"
+		return "target_os is set only on a needs-approval quarantine-file item, and must name a known OS; a plan made before target_os existed must be made again"
+	case it.Reason == ReasonUnknownOS && it.Action != ActionQuarantine:
+		return "unknown-os applies to a quarantine-file item only"
 	case it.PathOmitted && it.Target.Kind != "file":
 		return "path_omitted needs a file target"
 	case it.PathOmitted && it.Target.FilePath != "":
