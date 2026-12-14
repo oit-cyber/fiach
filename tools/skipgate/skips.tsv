@@ -1,0 +1,6 @@
+# Permitted skips: package (module-relative), test, reason. Tab-separated.
+# make test fails on a skip that is not here, and on an entry here that did
+# not skip. See tools/skipgate/main.go.
+internal/graph	TestGraph_NoNetworkChild	runs only as a child of TestGraph_NoNetwork, inside unshare -rn
+internal/graph	TestGraph_NoNetworkChildCanSeeDialFail	runs only as a child of TestGraph_NoNetwork, inside unshare -rn
+internal/assess	TestWriteFixtures	fixture generator; runs only when asked to write the fixtures
