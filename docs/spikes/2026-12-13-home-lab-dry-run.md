@@ -309,8 +309,10 @@ fiach approve -plan plan-it.json -key sam.key -people people.csv \
   -ticket CHG-1 -out token.json
 ```
 
-Expect `-show` to print the item and write nothing. Expect the second
-command to print `Token: "token.json" (valid for 1h0m0s)`.
+Expect `-show` to print the item and write nothing. Check that the
+`Inventory SHA-256:` line equals the SHA-256 that the custodian wrote in the
+change ticket (for the lab, `sha256sum inventory-it.csv`). The approver
+refuses on a difference. Expect the second command to print `Token: "token.json" (valid for 1h0m0s)`.
 
 Negative checks: the same command with `-key alex.key` gives exit 1,
 "signer does not hold the approver role". `approve` on an OT request gives

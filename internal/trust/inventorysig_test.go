@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/oit-cyber/fiach/internal/envelope"
 	"github.com/oit-cyber/fiach/internal/sshsig/sshsigtest"
@@ -115,7 +116,85 @@ func TestInventorySig_EmptyAndOversizeSigRefused(t *testing.T) {
 	rec := mustLoadRecord(t, "a")
 	inv := inventoryBytes(t)
 	wantInventoryRefusal(t, inv, []byte{}, rec, ErrInventorySig)
-	wantInventoryRefusal(t, inv, make([]byte, MaxInventorySigBytes+1), rec, ErrInventorySig)
+	// The rule text proves the size check refused it: any other refusal of
+	// these bytes (no newline, bad JSON) would pass a bare ErrInventorySig.
+	// The size is fixed, not derived from the limit: a size of limit+1 would
+	// follow a raised limit and keep the test green.
+	const oversize = 1 << 20
+	err := refusalOf(t, inv, make([]byte, oversize), rec, ErrInventorySig)
+	if !strings.Contains(err.Error(), "over the size limit") {
+		t.Fatalf("err = %v, want the rule 'over the size limit'", err)
+	}
+}
+
+func TestInventorySig_NonCanonicalBodiesRefused(t *testing.T) {
+	rec := mustLoadRecord(t, "a")
+	inv := inventoryBytes(t)
+	valid := inventorySigBody{
+		Format: InventorySigFormat, CustomerID: rec.CustomerID, InventorySHA256: sha256Hex(inv), SignedAt: at,
+	}
+	seal := func(body any) []byte {
+		t.Helper()
+		sig, err := envelope.Seal(InventoryDomain, custodianPriv, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sig
+	}
+	withFormat := valid
+	withFormat.Format = PeopleSigFormat
+	upper := valid
+	upper.InventorySHA256 = strings.ToUpper(upper.InventorySHA256)
+	offset := valid
+	offset.SignedAt = at.In(time.FixedZone("AEDT", 11*3600))
+	unknown := struct {
+		inventorySigBody
+		Extra string `json:"extra"`
+	}{valid, "x"}
+
+	// Positive control: the valid body is accepted, so each refusal below
+	// comes from its own defect.
+	if _, err := LoadInventory(inv, seal(valid), rec); err != nil {
+		t.Fatalf("control: valid body refused: %v", err)
+	}
+	for _, c := range []struct {
+		name string
+		body any
+	}{
+		{"null body", nil},
+		{"unknown member", unknown},
+		{"signed_at not UTC", offset},
+		{"people-sig format", withFormat},
+		{"uppercase hex", upper},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			wantInventoryRefusal(t, inv, seal(c.body), rec, ErrInventorySig)
+		})
+	}
+}
+
+func TestInventorySig_OperatorSealedEnvelopeRefused(t *testing.T) {
+	rec := mustLoadRecord(t, "a")
+	inv := inventoryBytes(t)
+	edited := bytes.Replace(inv, []byte("IT"), []byte("OT"), 1)
+	if bytes.Equal(edited, inv) {
+		t.Fatal("test input has no IT row to change")
+	}
+	// A valid body for the edited CSV, sealed by a key that is not the custodian key.
+	sig, err := envelope.Seal(InventoryDomain, operatorPriv, inventorySigBody{
+		Format: InventorySigFormat, CustomerID: rec.CustomerID, InventorySHA256: sha256Hex(edited), SignedAt: at,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = refusalOf(t, edited, sig, rec, ErrInventorySig)
+	if !errors.Is(err, envelope.ErrUnknownKey) {
+		t.Fatalf("err = %v, want envelope.ErrUnknownKey", err)
+	}
+	// Positive control: the custodian key seals the same body and loads.
+	if _, err := LoadInventory(edited, sealInventorySig(t, edited, rec), rec); err != nil {
+		t.Fatalf("control: custodian-sealed body refused: %v", err)
+	}
 }
 
 func TestSignInventory_RefusesNonCustodianKey(t *testing.T) {

@@ -927,9 +927,9 @@ func TestPlan_EmptyLogRefuses(t *testing.T) {
 	}
 }
 
-// A signed inventory never holds a rejected row, so plan has no warning to
-// give: an inventory with a row that the custodian did not sign is refused.
-func TestPlan_RejectedInventoryRowRefused(t *testing.T) {
+// A row added after signing is refused: the inventory no longer matches the
+// custodian signature, so plan has no rejected row to warn about.
+func TestPlan_UnsignedRowAddedRefused(t *testing.T) {
 	e := newPlanEnv(t)
 	inv := string(readFile(t, fixtureInv)) + "BAD-1,,bad.example,NOT-A-ZONE,no,yes,\n"
 	if err := os.WriteFile(e.inv, []byte(inv), 0o600); err != nil {
