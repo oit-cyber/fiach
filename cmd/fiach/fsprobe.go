@@ -8,6 +8,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+
+	"github.com/oit-cyber/fiach/internal/oserr"
 )
 
 // linkFile makes the hard link that the probe tests. Only tests replace it.
@@ -27,7 +29,7 @@ func requireHardLinks(dir string) error {
 	p1 := filepath.Join(dir, first)
 	f, err := os.OpenFile(p1, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // G304: the operator's folder and a random name.
 	if err != nil {
-		return fmt.Errorf("create link probe in %q: %w", dir, err)
+		return fmt.Errorf("create link probe in %q: %w", dir, oserr.Inner(err))
 	}
 	if err := f.Close(); err != nil {
 		return errors.Join(fmt.Errorf("close link probe: %w", err), removeProbe(p1))
@@ -80,7 +82,7 @@ func probeName() (string, error) {
 // because a left-over probe file is a fault the operator must see.
 func removeProbe(path string) error {
 	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("remove link probe: %w", err)
+		return fmt.Errorf("remove link probe %q: %w", path, oserr.Inner(err))
 	}
 	return nil
 }

@@ -13,6 +13,7 @@ import (
 
 	"github.com/oit-cyber/fiach/internal/actionlog"
 	"github.com/oit-cyber/fiach/internal/approval"
+	"github.com/oit-cyber/fiach/internal/oserr"
 	"github.com/oit-cyber/fiach/internal/trust"
 )
 
@@ -101,7 +102,7 @@ func runPeopleAdd(args []string, stdout, stderr io.Writer) (int, error) {
 	if _, err := os.Lstat(list + ".sig"); err == nil {
 		return exitError, fmt.Errorf("%q exists: a signed people list must not change", list+".sig")
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return exitError, fmt.Errorf("check people list signature: %w", err)
+		return exitError, fmt.Errorf("check people list signature %q: %w", list+".sig", oserr.Inner(err))
 	}
 	old, err := readLimited(list, approval.MaxPeopleBytes, "people list")
 	if err != nil {
@@ -129,21 +130,21 @@ func runPeopleAdd(args []string, stdout, stderr io.Writer) (int, error) {
 func replaceChecked(path string, body []byte) (err error) {
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".people-*.tmp")
 	if err != nil {
-		return fmt.Errorf("create temporary file: %w", err)
+		return fmt.Errorf("create temporary file in %q: %w", filepath.Dir(path), oserr.Inner(err))
 	}
 	defer func() {
 		if err != nil {
-			err = errors.Join(err, os.Remove(tmp.Name()))
+			err = errors.Join(err, removedTmp(path, os.Remove(tmp.Name())))
 		}
 	}()
 	if _, err := tmp.Write(body); err != nil {
-		return errors.Join(fmt.Errorf("write temporary file: %w", err), tmp.Close())
+		return errors.Join(fmt.Errorf("write temporary file for %q: %w", path, oserr.Inner(err)), oserr.Inner(tmp.Close()))
 	}
 	if err := tmp.Sync(); err != nil {
-		return errors.Join(fmt.Errorf("sync temporary file: %w", err), tmp.Close())
+		return errors.Join(fmt.Errorf("sync temporary file for %q: %w", path, oserr.Inner(err)), oserr.Inner(tmp.Close()))
 	}
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temporary file: %w", err)
+		return fmt.Errorf("close temporary file for %q: %w", path, oserr.Inner(err))
 	}
 	if _, err := approval.LoadPeople(bytes.NewReader(body)); err != nil {
 		return fmt.Errorf("the people list loader refuses the new list: %w", err)
@@ -153,9 +154,18 @@ func replaceChecked(path string, body []byte) (err error) {
 		return fmt.Errorf("%q exists: a signed people list must not change", path+".sig")
 	}
 	if err := os.Rename(tmp.Name(), path); err != nil {
-		return fmt.Errorf("replace people list: %w", err)
+		return fmt.Errorf("replace people list %q: %w", path, oserr.Inner(err))
 	}
 	return nil
+}
+
+// removedTmp names the people list that the failed write was for, and drops
+// the raw path of the temporary file from the removal error.
+func removedTmp(path string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("remove the temporary file for %q: %w", path, oserr.Inner(err))
 }
 
 // runPeopleSign signs the people list with the custodian key and writes L.sig.

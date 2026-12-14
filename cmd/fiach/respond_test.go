@@ -539,7 +539,7 @@ func TestApprove_SecondRunRefusesExistingOut(t *testing.T) {
 		t.Fatalf("second approve: exit %d, want %d", code, exitError)
 	}
 	// The error names the existing file, so another exit 1 fault cannot pass.
-	if !strings.Contains(stderr, "create file: open "+token+": file exists") {
+	if !strings.Contains(stderr, "create file "+strconv.Quote(token)+": file exists") {
 		t.Fatalf("second approve: stderr does not name the existing file: %s", stderr)
 	}
 	if !bytes.Equal(first, readFile(t, token)) {

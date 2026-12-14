@@ -9,6 +9,7 @@ import (
 	"os"
 
 	"github.com/oit-cyber/fiach/internal/cve"
+	"github.com/oit-cyber/fiach/internal/oserr"
 )
 
 // runCVE dispatches the cve subcommands. The one subcommand is build.
@@ -54,7 +55,7 @@ func runCVEBuild(args []string, stdout, stderr io.Writer) (int, error) {
 func buildBundleFile(cvelist, out, commit, date string) (end cve.End, err error) {
 	f, err := os.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // G304: the operator's -out path.
 	if err != nil {
-		return cve.End{}, fmt.Errorf("create bundle file: %w", err)
+		return cve.End{}, fmt.Errorf("create bundle file %q: %w", out, oserr.Inner(err))
 	}
 	defer func() {
 		if err == nil {
@@ -62,7 +63,7 @@ func buildBundleFile(cvelist, out, commit, date string) (end cve.End, err error)
 		}
 		err = errors.Join(err, f.Close())
 		if rmErr := os.Remove(out); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-			err = errors.Join(err, fmt.Errorf("remove partial bundle: %w", rmErr))
+			err = errors.Join(err, fmt.Errorf("remove partial bundle %q: %w", out, oserr.Inner(rmErr)))
 		}
 	}()
 	bw := bufio.NewWriter(f)
@@ -70,13 +71,13 @@ func buildBundleFile(cvelist, out, commit, date string) (end cve.End, err error)
 		return cve.End{}, err
 	}
 	if err = bw.Flush(); err != nil {
-		return cve.End{}, fmt.Errorf("write bundle file: %w", err)
+		return cve.End{}, fmt.Errorf("write bundle file %q: %w", out, oserr.Inner(err))
 	}
 	if err = f.Sync(); err != nil {
-		return cve.End{}, fmt.Errorf("sync bundle file: %w", err)
+		return cve.End{}, fmt.Errorf("sync bundle file %q: %w", out, oserr.Inner(err))
 	}
 	if err = f.Close(); err != nil {
-		return cve.End{}, fmt.Errorf("close bundle file: %w", err)
+		return cve.End{}, fmt.Errorf("close bundle file %q: %w", out, oserr.Inner(err))
 	}
 	return end, nil
 }

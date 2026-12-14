@@ -17,6 +17,7 @@ import (
 	"github.com/oit-cyber/fiach/internal/evidence"
 	"github.com/oit-cyber/fiach/internal/graph"
 	"github.com/oit-cyber/fiach/internal/ingest/velociraptor"
+	"github.com/oit-cyber/fiach/internal/oserr"
 	"github.com/oit-cyber/fiach/internal/pathreport"
 	"github.com/oit-cyber/fiach/internal/trust"
 	"github.com/oit-cyber/fiach/internal/zone"
@@ -94,19 +95,19 @@ func tenantOf(c trust.Chain) string { return c.Customer.CustomerID }
 func loadStoreKey(path string) (key [32]byte, err error) {
 	f, err := os.Open(path) //nolint:gosec // G304: the operator names the key file.
 	if err != nil {
-		return key, fmt.Errorf("store key: %w", err)
+		return key, fmt.Errorf("store key %q: %w", path, oserr.Inner(err))
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
 	st, err := f.Stat()
 	if err != nil {
-		return key, fmt.Errorf("store key: %w", err)
+		return key, fmt.Errorf("store key %q: %w", path, oserr.Inner(err))
 	}
 	if st.Mode().Perm()&0o077 != 0 {
 		return key, errors.New("store key: the file is open to group or others")
 	}
 	b, err := io.ReadAll(io.LimitReader(f, maxStoreKeyBytes))
 	if err != nil {
-		return key, fmt.Errorf("store key: %w", err)
+		return key, fmt.Errorf("store key %q: %w", path, oserr.Inner(err))
 	}
 	text, ok := strings.CutSuffix(string(b), "\n")
 	raw, decodeErr := hex.DecodeString(text)
@@ -481,7 +482,7 @@ func runGraphPaths(args []string, stdout, stderr io.Writer, now func() time.Time
 		if _, err := os.Lstat(p); err == nil {
 			return exitError, fmt.Errorf("%q exists: choose a new -out", p)
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return exitError, fmt.Errorf("check report file: %w", err)
+			return exitError, fmt.Errorf("check report file %q: %w", p, oserr.Inner(err))
 		}
 	}
 	s, err := openGraph(f.graphFlags)
