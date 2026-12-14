@@ -171,7 +171,9 @@ func runPlan(args []string, stdout, stderr io.Writer, now func() time.Time) (int
 		return exitError, err
 	}
 
-	if _, err := fmt.Fprintf(stdout, "Plan: %q (%d items)\n", f.out, len(signed.Body.Items)); err != nil {
+	// The operator gives the plan hash to the approver by another route;
+	// approve prints the same value, so a changed plan shows.
+	if _, err := fmt.Fprintf(stdout, "Plan: %q (%d items)\nPlan hash: %s\nPolicy hash: %s\n", f.out, len(signed.Body.Items), signed.Hash, signed.Body.PolicyHash); err != nil {
 		return exitError, fmt.Errorf("write result: %w", err)
 	}
 	for _, it := range signed.Body.Items {

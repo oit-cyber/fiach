@@ -115,6 +115,11 @@ laptop. For each case:
        fiach respond -plan plan.json -approval token.json -people people.csv -customer customer.json \
          -inventory inventory.csv -actionlog action.log -logkey log.key
 
+     Before approving, the approver checks two lines that approve prints:
+     "Plan hash" must equal the value that fiach plan printed for the
+     operator (get it by phone or another channel, not from the case
+     folder), and "Evidence SHA-256" must name the finding in the report.
+
   4. After each command that writes the log, copy the line "Log head: N HASH"
      into the change ticket. Verify the log again with that head:
 

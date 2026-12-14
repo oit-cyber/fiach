@@ -125,6 +125,12 @@ func runApprove(args []string, stdout, stderr io.Writer, now func() time.Time) (
 	if err := writef(stdout, "Customer: %q (%s)\n", chain.Customer.CustomerName, chain.Customer.CustomerID); err != nil {
 		return exitError, err
 	}
+	// The token binds these three, so the approver sees them before the
+	// diff. Read checks the policy and evidence hashes as 64 lowercase hex and
+	// computes the plan hash, so none needs an escape.
+	if err := writef(stdout, "Plan hash: %s\nPolicy hash: %s\nEvidence SHA-256: %s\n", req.PlanHash, req.PolicyHash, req.EvidenceHash); err != nil {
+		return exitError, err
+	}
 	for _, line := range plan.Render(item) {
 		if err := writef(stdout, "  %s\n", line); err != nil {
 			return exitError, err
