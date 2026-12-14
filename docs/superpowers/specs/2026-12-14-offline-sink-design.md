@@ -129,9 +129,9 @@ chosen).
   before the CSV bytes reach `asset.Load`, in the order `trust.Load` uses for
   people.
 - `plan`, `approve` and `respond` require the signature. `assess` and `graph`
-  accept an unsigned inventory and print `inventory: not signed` on stderr,
-  because they take no action. **Design call**: the first hour of triage must
-  not wait for a custodian.
+  do not read it: they take no action, they have no customer record to check
+  it against, and their reports already record the inventory SHA-256.
+  **Design call**: the first hour of triage must not wait for a custodian.
 - `docs/design/graph.md` records the decision and closes its open item.
 
 ### 2. Quarantine destination in the plan (issue #7)
