@@ -959,3 +959,23 @@ func TestExecute_NilClockRefused(t *testing.T) {
 		t.Errorf("control sink calls = %d, want 1", fx.sink.calls)
 	}
 }
+
+// tokenRequestID must refuse a validly signed `null` token body. It must not
+// return an empty request ID with a nil error.
+func TestTokenRequestID_RefusesSignedNullBody(t *testing.T) {
+	fx := newFixture(t)
+	// Positive control: the good token gives its request ID.
+	id, err := tokenRequestID(fx.cfg)
+	if err != nil || id != fx.item.RequestID {
+		t.Fatalf("control: id = %q, err = %v", id, err)
+	}
+	null, err := envelope.Seal(approval.TokenDomain, kSam, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.cfg.Token = null
+	id, err = tokenRequestID(fx.cfg)
+	if err == nil {
+		t.Fatalf("accepted a signed null body with request ID %q", id)
+	}
+}
