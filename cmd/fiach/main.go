@@ -8,6 +8,7 @@
 //	fiach people init -customer R -log-key HEX -out L
 //	fiach people add -people L -key-id ID -person NAME -roles R -public-key HEX
 //	fiach people sign -people L -customer R -key K
+//	fiach inventory sign -inventory I -customer R -key K
 //	fiach log init -actionlog G -logkey J -people L -customer R
 //	fiach log verify -actionlog G -people L -customer R [-head N:HASH]
 //	fiach plan -evidence S -zip-sha256 H -asset-id A -inventory I -people L -customer R -key K -actionlog G -logkey J -out P [-max-zip-bytes N]
@@ -120,6 +121,7 @@ const usageText = `usage:
   fiach people init -customer R -log-key HEX -out L
   fiach people add -people L -key-id ID -person NAME -roles R -public-key HEX
   fiach people sign -people L -customer R -key K
+  fiach inventory sign -inventory I -customer R -key K
   fiach log init -actionlog G -logkey J -people L -customer R
   fiach log verify -actionlog G -people L -customer R [-head N:HASH]
   fiach plan -evidence S -zip-sha256 H -asset-id A -inventory I -people L -customer R -key K -actionlog G -logkey J -out P [-max-zip-bytes N]
@@ -150,6 +152,8 @@ func run(args []string, stdout, stderr io.Writer, now func() time.Time) int {
 		code, err = runCustomer(rest, stdout, stderr, now)
 	case "people":
 		code, err = runPeople(rest, stdout, stderr, now)
+	case "inventory":
+		code, err = runInventory(rest, stdout, stderr, now)
 	case "log":
 		code, err = runLog(rest, stdout, stderr, now)
 	case "plan":
