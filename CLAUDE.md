@@ -51,4 +51,8 @@ to known-good. Design: `docs/design/hunter-killer.md`. Spikes: `docs/spikes/`.
   control that proves the check can fail.
 - `make check` (gofmt, build, vet, golangci-lint, tests) must pass before a
   commit. `make fuzz` before a parser change merges.
+- `make test` fails on a skipped test unless `tools/skipgate/skips.tsv` lists
+  it with a reason, and on a listed skip that no longer skips. A test that
+  proves a rule here goes in `tools/skipgate/required.tsv`, so a skip, a
+  rename or a deletion of it fails the run.
 - Conventional commits, one logical change per commit.
