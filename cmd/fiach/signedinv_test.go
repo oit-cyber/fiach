@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -48,6 +49,13 @@ func TestSignedInventory_UnsignedRefused(t *testing.T) {
 			}
 			if !bytes.Equal(logBefore, readFile(t, e.actionLog)) {
 				t.Error("the refusal changed the action log")
+			}
+			if c.name == "plan" {
+				for _, p := range []string{e.out, e.out + ".tmp"} {
+					if _, err := os.Lstat(p); err == nil {
+						t.Errorf("a refused plan left %s", filepath.Base(p))
+					}
+				}
 			}
 		})
 	}
@@ -110,6 +118,7 @@ func TestSignedInventory_ValidAccepted(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			e := newRespondEnv(t)
 			args := c.prepare(t, e)
+			logBefore := readFile(t, e.actionLog)
 			code, _, stderr := runCLI(args)
 			if code != exitClean && code != exitAttention {
 				t.Fatalf("exit %d, stderr %s", code, stderr)
@@ -117,8 +126,33 @@ func TestSignedInventory_ValidAccepted(t *testing.T) {
 			if strings.Contains(stderr, "signature") || strings.Contains(stderr, "changed since") {
 				t.Errorf("stderr: %s", stderr)
 			}
-			if c.logs && len(readFile(t, e.actionLog)) == 0 {
-				t.Error("the action log is empty")
+			// The control for the "log unchanged" checks: the same comparison
+			// reports a change after a valid run, so it can fail.
+			if c.logs && bytes.Equal(logBefore, readFile(t, e.actionLog)) {
+				t.Error("a valid run did not change the action log, so the unchanged-log checks prove nothing")
+			}
+		})
+	}
+}
+
+// An inventory that the custodian signed for another customer is refused
+// when the record is customer A's. The valid run is the control.
+func TestSignedInventory_OtherCustomerRefused(t *testing.T) {
+	for _, c := range signedInvCases() {
+		t.Run(c.name, func(t *testing.T) {
+			e := newRespondEnv(t)
+			args := c.prepare(t, e)
+			_, _, invB := e.otherCustomer(t)
+			logBefore := readFile(t, e.actionLog)
+			code, _, stderr := runCLI(withFlag(t, args, "-inventory", invB))
+			if code != exitError || !strings.Contains(stderr, "another customer") {
+				t.Fatalf("exit %d, stderr %s", code, stderr)
+			}
+			if !bytes.Equal(logBefore, readFile(t, e.actionLog)) {
+				t.Error("the refusal changed the action log")
+			}
+			if code, _, stderr := runCLI(args); code != exitClean && code != exitAttention {
+				t.Fatalf("control: exit %d, stderr %s", code, stderr)
 			}
 		})
 	}
