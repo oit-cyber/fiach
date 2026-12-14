@@ -375,3 +375,65 @@ func fuzzParse(t *testing.T, data []byte, hostKey string) {
 		}
 	}
 }
+
+// longPathFile is a valid file row whose FilePath holds n copies of a 3-byte
+// character written as a JSON escape, then extra ASCII bytes. The row is
+// valid in every other column. It is a file row because a process row has no
+// path column.
+func longPathFile(n, extra int) (line string, path string) {
+	path = strings.Repeat("中", n) + strings.Repeat("a", extra)
+	esc := strings.Repeat("\\u4e2d", n) + strings.Repeat("a", extra)
+	return strings.Replace(goodFile, `"/tmp/x"`, `"`+esc+`"`, 1), path
+}
+
+// A Windows long path holds up to 32767 UTF-16 units, which is 98301 UTF-8
+// bytes at most. The row must import, and its line, with JSON escapes, is about 196 KB.
+func TestParse_LongWindowsPathAccepted(t *testing.T) {
+	line, path := longPathFile(32767, 0)
+	if len(path) != MaxPathLen {
+		t.Fatalf("test path is %d bytes, want MaxPathLen %d", len(path), MaxPathLen)
+	}
+	// 6 bytes of escape for each 3-byte character: the line must be above
+	// 128 KiB and within MaxLineLen, so a lower MaxLineLen fails this test.
+	if len(line) <= 128<<10 || len(line) > MaxLineLen {
+		t.Fatalf("test line is %d bytes, want above 128 KiB and at most MaxLineLen", len(line))
+	}
+	hits, rej, err := parseAll(t, []byte(line+"\n"))
+	if err != nil || len(rej) != 0 || len(hits) != 1 {
+		t.Fatalf("hits=%d rej=%+v err=%v", len(hits), rej, err)
+	}
+	if hits[0].Target.FilePath != path {
+		t.Errorf("FilePath differs from the input path (len %d)", len(hits[0].Target.FilePath))
+	}
+}
+
+func TestParse_PathOneAboveLimitRejected(t *testing.T) {
+	line, _ := longPathFile(32767, 1)
+	hits, rej, err := parseAll(t, []byte(line+"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 0 || len(rej) != 1 {
+		t.Fatalf("hits=%d rej=%+v, want no hit and one rejection", len(hits), rej)
+	}
+	if !errors.Is(rej[0].Err, ErrInvalidRow) || rej[0].Line != 1 || rej[0].Offset != 0 {
+		t.Errorf("rejection = %+v, want line 1 offset 0 ErrInvalidRow", rej[0])
+	}
+}
+
+func TestParse_LineOneAboveLimitRejected(t *testing.T) {
+	long := `{"ClientId":"` + strings.Repeat("A", MaxLineLen+1-len(`{"ClientId":""}`)) + `"}`
+	if len(long) != MaxLineLen+1 {
+		t.Fatalf("test line is %d bytes, want %d", len(long), MaxLineLen+1)
+	}
+	hits, rej, err := parseAll(t, []byte(long+"\n"+goodFile+"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rej) != 1 || rej[0].Line != 1 || !errors.Is(rej[0].Err, ErrLineTooLong) {
+		t.Fatalf("rejections = %+v, want line 1 ErrLineTooLong", rej)
+	}
+	if len(hits) != 1 || hits[0].Ref.Line != 2 {
+		t.Fatalf("hits = %+v, want the next line parsed", hits)
+	}
+}
