@@ -163,7 +163,28 @@ func mustRun(t *testing.T, args ...string) (int, string, string) {
 func (e planEnv) args() []string {
 	return []string{"plan", "-evidence", e.store, "-zip-sha256", e.zipSHA, "-asset-id", "WS-OFF-17",
 		"-inventory", fixtureInv, "-people", e.people, "-customer", e.customer, "-key", e.opKey,
-		"-actionlog", e.actionLog, "-logkey", e.logKey, "-out", e.out}
+		"-actionlog", e.actionLog, "-logkey", e.logKey, "-head", headArg(e.actionLog, e.logKey), "-out", e.out}
+}
+
+// headArg returns the head of the log as N:HASH, as the change ticket holds
+// it. When the log cannot be read, it returns a well-formed head that no log
+// holds, so that a test of a missing or bad log still reaches that check.
+func headArg(logPath, logKeyPath string) string {
+	none := "1:" + strings.Repeat("0", 64)
+	key, err := actionlog.LoadKey(logKeyPath)
+	if err != nil {
+		return none
+	}
+	f, err := os.Open(logPath) //nolint:gosec // G304: a path the test builds.
+	if err != nil {
+		return none
+	}
+	defer f.Close() //nolint:errcheck // read-only file
+	h, err := actionlog.Verify(f, ed25519.PublicKey(key[ed25519.SeedSize:]), actionlog.VerifyOptions{})
+	if err != nil || h.Seq == 0 {
+		return none
+	}
+	return fmt.Sprintf("%d:%s", h.Seq, h.Hash)
 }
 
 func TestPlan_EndToEnd(t *testing.T) {
@@ -222,8 +243,7 @@ func TestPlan_RefusesLogKeyMismatch(t *testing.T) {
 	e := newPlanEnv(t)
 	other := filepath.Join(e.dir, "other.key")
 	mustRun(t, "keygen", "-out", other, "-log")
-	args := e.args()
-	args[len(args)-3] = other // the -logkey value
+	args := withFlag(t, e.args(), "-logkey", other)
 	if code, _, stderr := runCLI(args); code != exitError || !strings.Contains(stderr, "log_key") {
 		t.Fatalf("exit %d, stderr %s", code, stderr)
 	}
@@ -234,9 +254,8 @@ func TestPlan_RefusesLogKeyMismatch(t *testing.T) {
 
 func TestPlan_RefusesSameSeed(t *testing.T) {
 	e := newPlanEnv(t)
-	args := e.args()
 	// The same-seed rule must name itself before the people list check.
-	args[len(args)-3] = e.opKey
+	args := withFlag(t, e.args(), "-logkey", e.opKey)
 	if code, _, stderr := runCLI(args); code != exitError || !strings.Contains(stderr, "same seed") {
 		t.Fatalf("exit %d, stderr %s", code, stderr)
 	}
@@ -506,7 +525,7 @@ func TestPublishPlan_NeverReplacesExistingOut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	head, err := publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
+	head, err := publishPlan(e.out, raw, e.actionLog, actionlog.Head{}, logKey, chain, signed, signed.Body.CreatedAt)
 	if err == nil || !strings.Contains(err.Error(), "proposals are logged but the plan is not published") {
 		t.Fatalf("err = %v", err)
 	}
@@ -708,7 +727,7 @@ func TestPublishPlan_PartialLogReturnsHead(t *testing.T) {
 	e := newPlanEnv(t)
 	raw, logKey, chain, signed := publishInputs(t, e)
 	stubAppend(t, 1)
-	head, err := publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
+	head, err := publishPlan(e.out, raw, e.actionLog, actionlog.Head{}, logKey, chain, signed, signed.Body.CreatedAt)
 	if err == nil || !strings.Contains(err.Error(), "(1 of 2)") {
 		t.Fatalf("err = %v", err)
 	}
@@ -731,7 +750,7 @@ func TestPublishPlan_NoneLoggedReturnsNoHead(t *testing.T) {
 	orig := appendProposals
 	appendProposals = func(*actionlog.Log, plan.Signed, time.Time) error { return errors.New("stub: append failed") }
 	t.Cleanup(func() { appendProposals = orig })
-	head, err := publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
+	head, err := publishPlan(e.out, raw, e.actionLog, actionlog.Head{}, logKey, chain, signed, signed.Body.CreatedAt)
 	if err == nil || !strings.Contains(err.Error(), "(0 of 2)") {
 		t.Fatalf("err = %v", err)
 	}
@@ -855,7 +874,7 @@ func TestPublishPlan_LinkFailureWithNoItems(t *testing.T) {
 	if err := os.WriteFile(e.out, []byte("existing"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
+	_, err := publishPlan(e.out, raw, e.actionLog, actionlog.Head{}, logKey, chain, signed, signed.Body.CreatedAt)
 	if err == nil || !strings.Contains(err.Error(), "no proposals were logged (the plan has no items)") ||
 		!strings.Contains(err.Error(), "this plan was not written and the log holds no request ID for it") ||
 		strings.Contains(err.Error(), "no plan file exists") ||
@@ -863,7 +882,7 @@ func TestPublishPlan_LinkFailureWithNoItems(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 	// Control: with items, the same failure says that proposals are logged.
-	_, err = publishPlan(e.out, raw, e.actionLog, logKey, chain, withItems, withItems.Body.CreatedAt)
+	_, err = publishPlan(e.out, raw, e.actionLog, actionlog.Head{}, logKey, chain, withItems, withItems.Body.CreatedAt)
 	if err == nil || !strings.Contains(err.Error(), "proposals are logged") ||
 		!strings.Contains(err.Error(), "this plan was not written and the request IDs in the log have no plan file from this run") {
 		t.Fatalf("control: err = %v", err)
@@ -935,7 +954,7 @@ func TestPublishPlan_RefusesAnEmptyLog(t *testing.T) {
 	if err := os.WriteFile(e.actionLog, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
+	_, err := publishPlan(e.out, raw, e.actionLog, actionlog.Head{}, logKey, chain, signed, signed.Body.CreatedAt)
 	if err == nil || !strings.Contains(err.Error(), "action log does not verify") || !strings.Contains(err.Error(), "trust: log init refused") {
 		t.Fatalf("err = %v", err)
 	}
@@ -1028,7 +1047,7 @@ func TestPublishPlan_NoItemsLogFailsVerifyAfter(t *testing.T) {
 				signed.Body.Items = nil
 			}
 			stubCorruptingAppend(t, e.actionLog)
-			head, err := publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
+			head, err := publishPlan(e.out, raw, e.actionLog, actionlog.Head{}, logKey, chain, signed, signed.Body.CreatedAt)
 			if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), tc.deny) {
 				t.Fatalf("err = %v", err)
 			}
@@ -1054,7 +1073,7 @@ func TestPublishPlan_LinkFailureEscapesPaths(t *testing.T) {
 	if err := os.WriteFile(e.out, []byte("existing"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
+	_, err := publishPlan(e.out, raw, e.actionLog, actionlog.Head{}, logKey, chain, signed, signed.Body.CreatedAt)
 	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("%q was not written (", e.out)) {
 		t.Fatalf("err = %v", err)
 	}
@@ -1112,7 +1131,7 @@ func TestPublishPlan_TmpRemovalJoinSitesEscapeThePath(t *testing.T) {
 			e.out = filepath.Join(e.dir, "plan"+hostileName+".json")
 			setup(t, e)
 			stubRemoveFile(t)
-			_, err := publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
+			_, err := publishPlan(e.out, raw, e.actionLog, actionlog.Head{}, logKey, chain, signed, signed.Body.CreatedAt)
 			if err == nil {
 				t.Fatal("no error")
 			}
@@ -1137,7 +1156,7 @@ func TestPublishPlan_LinkFailureTmpText(t *testing.T) {
 			if failRemove {
 				stubRemoveFile(t)
 			}
-			_, err := publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
+			_, err := publishPlan(e.out, raw, e.actionLog, actionlog.Head{}, logKey, chain, signed, signed.Body.CreatedAt)
 			if err == nil {
 				t.Fatal("no error")
 			}
@@ -1169,7 +1188,7 @@ func TestPublishPlan_UnlockFailureEscapesTheLockPath(t *testing.T) {
 				}
 			}
 			stubLockRemoval(t)
-			_, err := publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
+			_, err := publishPlan(e.out, raw, e.actionLog, actionlog.Head{}, logKey, chain, signed, signed.Body.CreatedAt)
 			if err == nil {
 				t.Fatal("no error")
 			}
@@ -1187,7 +1206,7 @@ func TestPublishPlan_WriteNewFailureEscapesTheTmpPath(t *testing.T) {
 	if err := os.WriteFile(e.out+".tmp", []byte("left over"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
+	_, err := publishPlan(e.out, raw, e.actionLog, actionlog.Head{}, logKey, chain, signed, signed.Body.CreatedAt)
 	if err == nil {
 		t.Fatal("no error")
 	}
@@ -1204,7 +1223,7 @@ func TestPublishPlan_SyncFailureEscapesTheFolder(t *testing.T) {
 	}
 	e.out = filepath.Join(dir, "plan.json")
 	stubSyncDir(t)
-	_, err := publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
+	_, err := publishPlan(e.out, raw, e.actionLog, actionlog.Head{}, logKey, chain, signed, signed.Body.CreatedAt)
 	if err == nil {
 		t.Fatal("no error")
 	}

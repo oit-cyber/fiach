@@ -328,6 +328,12 @@ the action log, the sink and the time, and runs in this order:
    that inventory.
 3. Read the action log with `actionlog.Verify` and refuse if any `intent`
    entry already holds the request ID, or if no `proposal` entry holds it.
+   The log must hold the checkpoint `-head N:HASH`, the last head in the
+   change ticket. A log cut at the end still verifies, so without the
+   checkpoint an older copy of the log, from before an intent, would let a
+   used token pass again. The checkpoint stops a person who puts back an
+   old copy; it does not stop a holder of the log key who also gives an
+   old head (see the log key risk in `packaging.md`).
 4. Append the `intent` entry (request ID, plan hash, token hash, approver key
    ID, change ticket, dry-run true).
 5. Call the sink.
@@ -343,7 +349,7 @@ the action log, the sink and the time, and runs in this order:
 If step 4 fails, the sink is never called. A dry-run consumes the token: a
 later real delivery needs a new token.
 
-`fiach respond -plan P -approval T -people L -customer C -inventory I -actionlog A -logkey K` prints the
+`fiach respond -plan P -approval T -people L -customer C -inventory I -actionlog A -logkey K -head N:HASH` prints the
 outcome. The `respond` package gets no network code in task 8.
 
 ### Exit status

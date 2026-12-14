@@ -9,6 +9,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/oit-cyber/fiach/internal/actionlog"
 )
 
 // Issue #11, item 2: an action log path with a newline and a right-to-left
@@ -20,7 +22,7 @@ func TestLogHead_OpenErrorEscapesPath(t *testing.T) {
 	}
 	path := filepath.Join(notDir, "log") // the parent is a file: ENOTDIR, not ErrNotExist
 	key := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
-	_, err := logHead(path, key, "acme-water")
+	_, err := logHead(path, key, "acme-water", actionlog.Head{})
 	if err == nil {
 		t.Fatal("no error")
 	}

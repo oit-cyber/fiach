@@ -20,6 +20,7 @@ import (
 	"github.com/oit-cyber/fiach/internal/approval"
 	"github.com/oit-cyber/fiach/internal/asset"
 	"github.com/oit-cyber/fiach/internal/envelope"
+	"github.com/oit-cyber/fiach/internal/evidence"
 	"github.com/oit-cyber/fiach/internal/oserr"
 	"github.com/oit-cyber/fiach/internal/plan"
 	"github.com/oit-cyber/fiach/internal/trust"
@@ -148,9 +149,13 @@ type Config struct {
 	// CustomerID and CustomerSHA256 come from the verified customer record.
 	CustomerID, CustomerSHA256 string
 	LogPath                    string
-	LogKey                     ed25519.PrivateKey
-	Sink                       Sink
-	Now                        func() time.Time
+	// Checkpoint is the log head from the change ticket. The log must hold
+	// it: a log cut back to before an intent would otherwise pass the scan,
+	// and a used token would pass again.
+	Checkpoint actionlog.Head
+	LogKey     ed25519.PrivateKey
+	Sink       Sink
+	Now        func() time.Time
 }
 
 // Execute runs the checks in order, then writes the intent, calls the sink
@@ -169,6 +174,11 @@ func Execute(ctx context.Context, cfg Config) (_ Outcome, err error) {
 	// in a signed log. Refused before any read or write of the log.
 	if cfg.Now == nil {
 		return Outcome{}, errors.New("respond: Config.Now is nil")
+	}
+	// Without the head from the change ticket, a log cut back to before an
+	// intent passes the scan. Refused before any read or write of the log.
+	if cfg.Checkpoint.Seq == 0 || !evidence.IsSHA256Hex(cfg.Checkpoint.Hash) {
+		return Outcome{}, errors.New("respond: no log checkpoint: give the log head from the change ticket")
 	}
 	// First, so that a wrong key never reads or writes the log.
 	if len(cfg.LogKey) != ed25519.PrivateKeySize || !ed25519.PublicKey(cfg.LogKey[ed25519.SeedSize:]).Equal(cfg.People.LogKey()) {
@@ -308,16 +318,16 @@ func checkLog(cfg Config, requestID, planHash string) error {
 		return fmt.Errorf("respond: read action log %q: %w", cfg.LogPath, oserr.Inner(err))
 	}
 	defer f.Close() //nolint:errcheck // read-only file
-	return scanLog(f, cfg.People.LogKey(), cfg.CustomerID, requestID, planHash)
+	return scanLog(f, cfg.People.LogKey(), cfg.Checkpoint, cfg.CustomerID, requestID, planHash)
 }
 
 // scanLog counts a proposal only when it names this request, this plan hash
 // and the needs-approval verdict. A proposal for another plan is no proposal
 // for this one. An intent counts as used on request_id alone, so a replay is
 // never easier than before.
-func scanLog(r io.Reader, pub ed25519.PublicKey, customerID, requestID, planHash string) error {
+func scanLog(r io.Reader, pub ed25519.PublicKey, checkpoint actionlog.Head, customerID, requestID, planHash string) error {
 	var proposed, used, initOK bool
-	_, err := actionlog.Verify(r, pub, actionlog.VerifyOptions{Visit: func(e actionlog.Entry) error {
+	_, err := actionlog.Verify(r, pub, actionlog.VerifyOptions{Checkpoint: checkpoint, Visit: func(e actionlog.Entry) error {
 		// Entry 1 binds the log to a customer. Check it before any scan, so a
 		// log made for another customer never counts a proposal.
 		if e.Seq == 1 {
