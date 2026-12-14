@@ -283,6 +283,8 @@ func randomID(r io.Reader) (string, error) {
 // frame and signature, operator role, strict decode, canonical form, then
 // each field. It never repairs: any difference is an error.
 func Read(raw []byte, people *approval.People) (Signed, error) {
+	// Check the size before envelope.Open. Open refuses an oversize file too,
+	// but its error does not wrap ErrTooLarge, which callers test for.
 	if len(raw) > MaxPlanBytes {
 		return Signed{}, fmt.Errorf("%w: %w", envelope.ErrMalformed, ErrTooLarge)
 	}

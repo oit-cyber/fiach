@@ -801,8 +801,8 @@ func TestRead_VerdictReasonPairs(t *testing.T) {
 		"unknown reason":                    {policy.Refuse, "no-such-reason"},
 	} {
 		_, err := Read(sealBody(t, kOp, reasonItem(t, c.v, c.r)), people)
-		if err == nil || !strings.Contains(err.Error(), rule) {
-			t.Errorf("%s: err = %v", name, err)
+		if err == nil || !strings.Contains(err.Error(), rule) || !errors.Is(err, envelope.ErrMalformed) {
+			t.Errorf("%s: err = %v, want ErrMalformed with %q", name, err, rule)
 		}
 	}
 }
