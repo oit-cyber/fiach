@@ -97,7 +97,7 @@ func runRespond(args []string, stdout, stderr io.Writer, now func() time.Time) (
 	}
 	// The same three lines that approve prints, so that the operator sees
 	// the checked hashes before anything is shown for the sink.
-	if err := writef(stdout, "People list SHA-256: %s\nInventory SHA-256: %s\nRequest: %s\n", chain.People.SHA256(), inv.SHA256(), out.RequestID); err != nil {
+	if err := writeCheckedHashes(stdout, chain.People.SHA256(), inv.SHA256(), out.RequestID); err != nil {
 		return exitError, err
 	}
 	for _, line := range out.Lines {
@@ -114,6 +114,8 @@ func runRespond(args []string, stdout, stderr io.Writer, now func() time.Time) (
 func finishRespond(stdout io.Writer, out respond.Outcome) (int, error) {
 	switch out.Delivery {
 	case respond.DeliverySent:
+		// A sent action needs no extra line: the request, the sink lines and
+		// the log head already say what ran.
 	case respond.DeliveryNotSent:
 		if err := writef(stdout, "Dry run: nothing was sent to any host.\n"); err != nil {
 			return exitError, err

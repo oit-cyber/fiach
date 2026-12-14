@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -153,10 +151,9 @@ func runPlan(args []string, stdout, stderr io.Writer, now func() time.Time) (int
 		return exitError, err
 	}
 
-	invSum := sha256.Sum256(invBytes)
 	raw, signed, err := plan.Build(plan.Input{
 		Findings: a.Findings, Host: a.Host, Policy: triagePolicy(), Now: at, ToolVersion: version(),
-		ZipSHA256: a.ZipSHA256, CollectorSHA256: collector, InventorySHA256: hex.EncodeToString(invSum[:]),
+		ZipSHA256: a.ZipSHA256, CollectorSHA256: collector, InventorySHA256: inv.SHA256(),
 		CustomerID: chain.Customer.CustomerID, CustomerSHA256: chain.RecordSHA256,
 		People: people, Rand: rand.Reader,
 	}, opKey)
