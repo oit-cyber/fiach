@@ -157,8 +157,21 @@ chosen).
 
 Three artifacts, one for each action: `Custom.Fiach.Kill`,
 `Custom.Fiach.Quarantine`, `Custom.Fiach.Isolate`. Each has fixed VQL text in
-the repo. Every target value is an artifact parameter. Fiach never writes
-VQL.
+the repo, in `artifacts/actions/`, a folder apart from the triage artifacts,
+because `--definitions` loads every artifact in its folder and the triage
+collector must never hold an action artifact. Every target value is an
+artifact parameter. Fiach never writes VQL.
+
+VQL rules from the spike (`docs/spikes/2026-12-14-offline-collector-spike.md`),
+each pinned by a test on the artifact text where a text test can catch it:
+
+- Every check and every action step is an eager `LET x <= ...`. A lazy
+  `LET x = ...` runs again at each reference, so a check can give a different
+  answer after the action, and an unreferenced action step never runs.
+- Every action step appears in the final row.
+- `pslist()` gives `CreateTime` as text: compare through
+  `timestamp(epoch=...)`.
+- `upload()` returns `sha256` in lower case.
 
 Common checks, in this order, before any change:
 
@@ -203,14 +216,15 @@ Each artifact emits one final row: `checks` (each check, pass or fail),
   time limit from the context.
 - The spec is written by a JSON encoder, never by text templates (JSON is
   valid YAML). Parameter values go in as JSON strings.
-- Output encryption: the collector encrypts its output to a per-case X.509
-  certificate whose private key stays on the analyst laptop. A new command,
-  `fiach case keygen -out case`, writes `case.key` (mode 0600) and
-  `case.crt`; `respond` takes `-case-cert case.crt` and `outcome` takes
-  `-case-key case.key`. **Design call**, subject to spike question 4. If the
-  spike shows that offline decryption does not work, the design comes back
-  to the user before any code, because the fallback (an unencrypted output on
-  an encrypted stick, or a password scheme) is a security choice.
+- Output encryption: `EncryptionScheme: X509` with an empty `public_key`
+  encrypts to the frontend certificate of the Velociraptor config that builds
+  the collector (spike rule 6). So the case key is a Velociraptor config: a
+  new command, `fiach case keygen -out case.yaml`, runs `velociraptor config
+  generate` and writes the config with mode 0600. `respond` builds with
+  `-case case.yaml`; `outcome` decrypts with the same file. The config never
+  goes on the stick with a collector. **Design call**, confirmed on Linux by
+  the spike.
+- The spec booleans are JSON booleans (`false`, not `"N"`).
 - The collector file name is `fiach-<request_id>-<os>[.exe]`. The request ID
   is hex, so the name carries no hostile bytes.
 - `NotAfter` is the token's `not_after`.
@@ -228,8 +242,12 @@ Each artifact emits one final row: `checks` (each check, pass or fail),
 -actionlog ... -logkey ... -head N:HASH -request REQ`
 
 1. Store the output zip in the evidence store first (input SHA-256 recorded).
-2. Decrypt and parse with a new strict parser for the collector output:
-   size and depth limits, reject never repair, a fuzz target.
+2. Decrypt through a `velociraptor query` with the case config and the
+   `collector` accessor (`velociraptor unzip` fails on X.509 output, spike
+   rule 5). The query reads only the result rows and the upload index, with
+   the zip path passed by `--env`, and writes them to stdout as JSON lines.
+   Fiach then parses those lines with a new strict parser: size and depth
+   limits, reject never repair, a fuzz target.
 3. Check the log: a `result` entry with `delivery: built` for REQ, no earlier
    `outcome` for REQ.
 4. Check the output: the collection's HostID equals the inventory row, the
@@ -268,9 +286,12 @@ case.
 
 ## Spike before the plan
 
-These cannot be checked from the code. A throwaway spike on the lab hosts
-answers them before the implementation plan. If an answer is no, this design
-changes first.
+These cannot be checked from the code. A throwaway spike answers them before
+the implementation plan. If an answer is no, this design changes first.
+
+Status 2026-12-14: questions 1 to 4 answered yes on Linux
+(`docs/spikes/2026-12-14-offline-collector-spike.md`). Question 5 and all of
+Windows go to the lab run, before the PR that adds the matching artifact.
 
 1. Does `velociraptor collector SPEC` accept parameters for a custom artifact
    and bake them into the collector? Which VQL gives the host's HostID and
