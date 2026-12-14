@@ -263,9 +263,17 @@ cp inventory-it.csv edited.csv
 cp inventory-it.csv.sig edited.csv.sig
 ```
 
-Edit `edited.csv` so that the host has `zone_class` OT. Run the `plan`
-command from step 7 with `-inventory edited.csv` and `-out plan-edited.json`.
-Expect exit 1 and a message that the inventory changed after it was signed.
+Edit `edited.csv` so that the host has `zone_class` OT. Run this `plan`
+command, with the same values as step 7:
+
+```sh
+fiach plan -evidence store -zip-sha256 ZIP_SHA -asset-id ASSET \
+  -inventory edited.csv -people people.csv -customer customer.json \
+  -key alex.key -actionlog action.log -logkey log.key -head N:HASH \
+  -out plan-edited.json
+```
+
+Expect exit 1 and the line `fiach plan: trust: inventory changed since it was signed`.
 Delete `edited.csv` and `edited.csv.sig` after the check.
 
 The `fqdn` and `host_id` must equal the collection: read them with
