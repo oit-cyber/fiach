@@ -758,12 +758,16 @@ func TestPlan_PartialLogPrintsHead(t *testing.T) {
 func stubSyncDir(t *testing.T) {
 	t.Helper()
 	orig := syncDir
-	syncDir = func(string) error { return errors.New("stub: sync failed") }
+	// A real *os.PathError, as Sync and Open give, so it prints the folder raw.
+	syncDir = func(dir string) error {
+		return &os.PathError{Op: "sync", Path: dir, Err: errors.New("stub: sync failed")}
+	}
 	t.Cleanup(func() { syncDir = orig })
 }
 
 // stubLockRemoval makes the lock return an unlock that fails and leaves the
-// lock file, as a real removal failure does.
+// lock file, as a real removal failure does. The error is a real
+// *os.PathError, as os.Remove gives, so it prints the lock path raw.
 func stubLockRemoval(t *testing.T) {
 	t.Helper()
 	orig := lockLog
@@ -773,7 +777,7 @@ func stubLockRemoval(t *testing.T) {
 			return nil, err
 		}
 		return func() error {
-			return errors.Join(errors.New("stub: unlock failed"), unlock())
+			return errors.Join(&os.PathError{Op: "remove", Path: actionlog.LockPath(path), Err: errors.New("stub: unlock failed")}, unlock())
 		}, nil
 	}
 	t.Cleanup(func() { lockLog = orig })
@@ -1056,4 +1060,153 @@ func TestPublishPlan_LinkFailureEscapesPaths(t *testing.T) {
 	if strings.Contains(err.Error(), hostile) {
 		t.Fatalf("the error holds the raw plan name: %q", err)
 	}
+}
+
+// hostileName holds a right-to-left override and a newline. A raw copy in a
+// message can hide the real name from the reader.
+const hostileName = "evil\u202e\ngpj"
+
+// copyFile copies a file, for a hostile-named copy of the log.
+func copyFile(t *testing.T, from, to string) {
+	t.Helper()
+	if err := os.WriteFile(to, readFile(t, from), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// checkEscaped fails when msg holds a raw hostile name, or lacks the %q form
+// of each named path. The control shows that the raw check can fail: the
+// same hostile name printed with %s through a real *os.PathError is found.
+func checkEscaped(t *testing.T, msg string, hostile string, named ...string) {
+	t.Helper()
+	raw := (&os.PathError{Op: "remove", Path: "/x/" + hostile, Err: errors.New("e")}).Error()
+	if !strings.Contains(raw, hostile) {
+		t.Fatal("control: the raw-name check cannot match a raw PathError")
+	}
+	if strings.Contains(msg, hostile) {
+		t.Fatalf("message holds the raw hostile name: %q", msg)
+	}
+	for _, n := range named {
+		if !strings.Contains(msg, fmt.Sprintf("%q", n)) {
+			t.Fatalf("message lacks %q: %q", n, msg)
+		}
+	}
+}
+
+// The tmp removal error joins the main error, so the tmp path must be escaped
+// there too. Each case reaches one Join site in publishPlan.
+func TestPublishPlan_TmpRemovalJoinSitesEscapeThePath(t *testing.T) {
+	cases := map[string]func(t *testing.T, e planEnv){
+		"proposals not logged": func(t *testing.T, _ planEnv) { stubAppend(t, 1) },
+		"log fails verify":     func(t *testing.T, e planEnv) { stubCorruptingAppend(t, e.actionLog) },
+		"link fails": func(t *testing.T, e planEnv) {
+			if err := os.WriteFile(e.out, []byte("existing"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for name, setup := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := newPlanEnv(t)
+			raw, logKey, chain, signed := publishInputs(t, e)
+			e.out = filepath.Join(e.dir, "plan"+hostileName+".json")
+			setup(t, e)
+			stubRemoveFile(t)
+			_, err := publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
+			if err == nil {
+				t.Fatal("no error")
+			}
+			checkEscaped(t, err.Error(), hostileName, e.out+".tmp")
+			if !strings.Contains(err.Error(), "stub: remove failed") {
+				t.Fatalf("the removal failure is missing: %q", err)
+			}
+		})
+	}
+}
+
+// The text must follow the removal result: "is removed" is false when the
+// removal failed. Control: a good removal says it is removed.
+func TestPublishPlan_LinkFailureTmpText(t *testing.T) {
+	for _, failRemove := range []bool{true, false} {
+		t.Run(fmt.Sprintf("failRemove=%v", failRemove), func(t *testing.T) {
+			e := newPlanEnv(t)
+			raw, logKey, chain, signed := publishInputs(t, e)
+			if err := os.WriteFile(e.out, []byte("existing"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if failRemove {
+				stubRemoveFile(t)
+			}
+			_, err := publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
+			if err == nil {
+				t.Fatal("no error")
+			}
+			removed := strings.Contains(err.Error(), "the tmp file is removed")
+			notRemoved := strings.Contains(err.Error(), "the tmp file is not removed")
+			if failRemove && (removed || !notRemoved) {
+				t.Fatalf("failed removal: %v", err)
+			}
+			if !failRemove && (!removed || notRemoved) {
+				t.Fatalf("control, good removal: %v", err)
+			}
+		})
+	}
+}
+
+// The unlock error is a *os.PathError for the lock, so the lock path must
+// appear once, in the %q form.
+func TestPublishPlan_UnlockFailureEscapesTheLockPath(t *testing.T) {
+	for _, publish := range []bool{true, false} {
+		t.Run(fmt.Sprintf("publish=%v", publish), func(t *testing.T) {
+			e := newPlanEnv(t)
+			raw, logKey, chain, signed := publishInputs(t, e)
+			hostileLog := filepath.Join(e.dir, "log"+hostileName+".jsonl")
+			copyFile(t, e.actionLog, hostileLog)
+			e.actionLog = hostileLog
+			if !publish {
+				if err := os.WriteFile(e.out, []byte("existing"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stubLockRemoval(t)
+			_, err := publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
+			if err == nil {
+				t.Fatal("no error")
+			}
+			checkEscaped(t, err.Error(), hostileName, actionlog.LockPath(e.actionLog))
+		})
+	}
+}
+
+// A run after a failed tmp removal finds the tmp file, and writeNew fails
+// with a *os.PathError for the tmp path.
+func TestPublishPlan_WriteNewFailureEscapesTheTmpPath(t *testing.T) {
+	e := newPlanEnv(t)
+	raw, logKey, chain, signed := publishInputs(t, e)
+	e.out = filepath.Join(e.dir, "plan"+hostileName+".json")
+	if err := os.WriteFile(e.out+".tmp", []byte("left over"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
+	if err == nil {
+		t.Fatal("no error")
+	}
+	checkEscaped(t, err.Error(), hostileName, e.out+".tmp")
+}
+
+// The folder sync error is a *os.PathError for the folder.
+func TestPublishPlan_SyncFailureEscapesTheFolder(t *testing.T) {
+	e := newPlanEnv(t)
+	raw, logKey, chain, signed := publishInputs(t, e)
+	dir := filepath.Join(e.dir, "dir"+hostileName)
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	e.out = filepath.Join(dir, "plan.json")
+	stubSyncDir(t)
+	_, err := publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
+	if err == nil {
+		t.Fatal("no error")
+	}
+	checkEscaped(t, err.Error(), hostileName, dir)
 }
