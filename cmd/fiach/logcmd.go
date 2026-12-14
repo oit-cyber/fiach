@@ -161,7 +161,7 @@ func runLogVerify(args []string, stdout, stderr io.Writer) (int, error) {
 func verifyLog(path string, chain trust.Chain, checkpoint actionlog.Head) (_ map[actionlog.Kind]int, _ actionlog.Head, err error) {
 	f, err := os.Open(path) //nolint:gosec // G304: the operator names the log.
 	if err != nil {
-		return nil, actionlog.Head{}, fmt.Errorf("open action log: %w", err)
+		return nil, actionlog.Head{}, fmt.Errorf("open action log %q: %w", path, oserr.Inner(err))
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
 	counts := map[actionlog.Kind]int{}

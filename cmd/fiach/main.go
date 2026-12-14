@@ -94,6 +94,7 @@ import (
 	"github.com/oit-cyber/fiach/internal/asset"
 	"github.com/oit-cyber/fiach/internal/evidence"
 	"github.com/oit-cyber/fiach/internal/ingest/velociraptor"
+	"github.com/oit-cyber/fiach/internal/oserr"
 	"github.com/oit-cyber/fiach/internal/report"
 )
 
@@ -253,7 +254,7 @@ func runAssess(args []string, stdout, stderr io.Writer, now func() time.Time) (r
 		return report.Report{}, err
 	}
 	if err := os.MkdirAll(f.out, 0o700); err != nil {
-		return report.Report{}, fmt.Errorf("create report directory: %w", err)
+		return report.Report{}, fmt.Errorf("create report directory %q: %w", f.out, oserr.Inner(err))
 	}
 	// Refuse before the run, so an existing report is never half replaced.
 	if err := noReportIn(f.out); err != nil {
@@ -262,7 +263,7 @@ func runAssess(args []string, stdout, stderr io.Writer, now func() time.Time) (r
 
 	zf, err := os.Open(f.zip)
 	if err != nil {
-		return report.Report{}, fmt.Errorf("open zip: %w", err)
+		return report.Report{}, fmt.Errorf("open zip %q: %w", f.zip, oserr.Inner(err))
 	}
 	r, runErr := assess.Run(zf, assess.Config{
 		Store:           store,
@@ -291,12 +292,12 @@ func runAssess(args []string, stdout, stderr io.Writer, now func() time.Time) (r
 func hashFile(path string) (_ string, err error) {
 	f, err := os.Open(path) //nolint:gosec // G304: the operator names the collector binary.
 	if err != nil {
-		return "", fmt.Errorf("open collector: %w", err)
+		return "", fmt.Errorf("open collector %q: %w", path, oserr.Inner(err))
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
-		return "", fmt.Errorf("hash collector: %w", err)
+		return "", fmt.Errorf("hash collector %q: %w", path, oserr.Inner(err))
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
@@ -306,12 +307,12 @@ func hashFile(path string) (_ string, err error) {
 func readInventory(path string) (_ []byte, err error) {
 	f, err := os.Open(path) //nolint:gosec // G304: the operator names the inventory.
 	if err != nil {
-		return nil, fmt.Errorf("read inventory: %w", err)
+		return nil, fmt.Errorf("read inventory %q: %w", path, oserr.Inner(err))
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
 	data, err := io.ReadAll(io.LimitReader(f, asset.MaxInventoryBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read inventory: %w", err)
+		return nil, fmt.Errorf("read inventory %q: %w", path, oserr.Inner(err))
 	}
 	if len(data) > asset.MaxInventoryBytes {
 		return nil, fmt.Errorf("inventory exceeds %d bytes", asset.MaxInventoryBytes)
@@ -344,7 +345,7 @@ func noReportIn(dir string) error {
 			return fmt.Errorf("%q already holds %s: choose a new -out directory", dir, name)
 		}
 		if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("check report directory: %w", err)
+			return fmt.Errorf("check report directory %q: %w", dir, oserr.Inner(err))
 		}
 	}
 	return nil
@@ -368,14 +369,14 @@ func writeReports(dir string, r report.Report) error {
 func writeNew(path string, body []byte) (err error) {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // G304: report path under the operator's -out.
 	if err != nil {
-		return fmt.Errorf("create file: %w", err)
+		return fmt.Errorf("create file %q: %w", path, oserr.Inner(err))
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
 	if _, err := f.Write(body); err != nil {
-		return fmt.Errorf("write file: %w", err)
+		return fmt.Errorf("write file %q: %w", path, oserr.Inner(err))
 	}
 	if err := f.Sync(); err != nil {
-		return fmt.Errorf("sync file: %w", err)
+		return fmt.Errorf("sync file %q: %w", path, oserr.Inner(err))
 	}
 	return nil
 }

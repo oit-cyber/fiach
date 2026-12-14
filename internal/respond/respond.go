@@ -20,6 +20,7 @@ import (
 	"github.com/oit-cyber/fiach/internal/approval"
 	"github.com/oit-cyber/fiach/internal/asset"
 	"github.com/oit-cyber/fiach/internal/envelope"
+	"github.com/oit-cyber/fiach/internal/oserr"
 	"github.com/oit-cyber/fiach/internal/plan"
 	"github.com/oit-cyber/fiach/internal/trust"
 )
@@ -304,7 +305,7 @@ func checkLog(cfg Config, requestID, planHash string) error {
 		return ErrNoLogInit
 	}
 	if err != nil {
-		return fmt.Errorf("respond: read action log: %w", err)
+		return fmt.Errorf("respond: read action log %q: %w", cfg.LogPath, oserr.Inner(err))
 	}
 	defer f.Close() //nolint:errcheck // read-only file
 	return scanLog(f, cfg.People.LogKey(), cfg.CustomerID, requestID, planHash)

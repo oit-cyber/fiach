@@ -10,6 +10,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+
+	"github.com/oit-cyber/fiach/internal/oserr"
 )
 
 // ErrWrongTenant means the store folder does not belong to this tenant and
@@ -50,11 +52,11 @@ func checkTenantMarker(dir string, key [32]byte, tenant string) error {
 		return err
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("graph: create store folder: %w", err)
+		return fmt.Errorf("graph: create store folder %q: %w", dir, oserr.Inner(err))
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return fmt.Errorf("graph: read store folder: %w", err)
+		return fmt.Errorf("graph: read store folder %q: %w", dir, oserr.Inner(err))
 	}
 	if len(entries) > 0 {
 		return ErrWrongTenant
@@ -67,19 +69,19 @@ func checkTenantMarker(dir string, key [32]byte, tenant string) error {
 func readTenantMarker(path string) (b []byte, err error) {
 	f, err := os.Open(path) //nolint:gosec // G304: the operator names the store folder.
 	if err != nil {
-		return nil, fmt.Errorf("graph: read tenant marker: %w", err)
+		return nil, fmt.Errorf("graph: read tenant marker %q: %w", path, oserr.Inner(err))
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
 	st, err := f.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("graph: read tenant marker: %w", err)
+		return nil, fmt.Errorf("graph: read tenant marker %q: %w", path, oserr.Inner(err))
 	}
 	if !st.Mode().IsRegular() {
 		return nil, errors.New("graph: the tenant marker is not a regular file")
 	}
 	b, err = io.ReadAll(io.LimitReader(f, tenantMarkerLen+1))
 	if err != nil {
-		return nil, fmt.Errorf("graph: read tenant marker: %w", err)
+		return nil, fmt.Errorf("graph: read tenant marker %q: %w", path, oserr.Inner(err))
 	}
 	return b, nil
 }
@@ -109,14 +111,14 @@ func wellFormedMarker(b []byte) bool {
 func writeTenantMarker(path string, line []byte) (err error) {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // G304: the operator names the store folder.
 	if err != nil {
-		return fmt.Errorf("graph: create tenant marker: %w", err)
+		return fmt.Errorf("graph: create tenant marker %q: %w", path, oserr.Inner(err))
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
 	if _, err := f.Write(line); err != nil {
-		return fmt.Errorf("graph: write tenant marker: %w", err)
+		return fmt.Errorf("graph: write tenant marker %q: %w", path, oserr.Inner(err))
 	}
 	if err := f.Sync(); err != nil {
-		return fmt.Errorf("graph: sync tenant marker: %w", err)
+		return fmt.Errorf("graph: sync tenant marker %q: %w", path, oserr.Inner(err))
 	}
 	return nil
 }

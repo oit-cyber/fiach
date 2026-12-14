@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/oit-cyber/fiach/internal/oserr"
 )
 
 // idPattern is a CVE ID. The sequence number is at most nine digits, so it
@@ -164,10 +166,10 @@ func Build(cvelistRoot, commit, date string, w io.Writer) (End, error) {
 		return End{}, err
 	}
 	if err := out.w.Flush(); err != nil {
-		return End{}, fmt.Errorf("cve: write bundle: %w", err)
+		return End{}, fmt.Errorf("cve: write bundle: %w", oserr.Inner(err))
 	}
 	if err := zw.Close(); err != nil {
-		return End{}, fmt.Errorf("cve: write bundle: %w", err)
+		return End{}, fmt.Errorf("cve: write bundle: %w", oserr.Inner(err))
 	}
 	return end, nil
 }
@@ -297,7 +299,7 @@ func (l *lineWriter) write(v any, what string) error {
 		return fmt.Errorf("%w: bundle is larger than %d bytes", ErrLimit, maxBundleBytes)
 	}
 	if _, err := l.w.Write(append(line, '\n')); err != nil {
-		return fmt.Errorf("cve: write bundle: %w", err)
+		return fmt.Errorf("cve: write bundle: %w", oserr.Inner(err))
 	}
 	return nil
 }

@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/oit-cyber/fiach/internal/oserr"
 )
 
 // MaxRecordLen bounds one record read through a Ref, so a hostile Ref cannot
@@ -91,7 +93,7 @@ func Open(root string, maxSize int64) (*Store, error) {
 	}
 	for _, dir := range []string{"tmp", "inputs"} {
 		if err := os.MkdirAll(filepath.Join(root, dir), 0o700); err != nil {
-			return nil, fmt.Errorf("evidence: create %s: %w", dir, err)
+			return nil, fmt.Errorf("evidence: create %q: %w", filepath.Join(root, dir), oserr.Inner(err))
 		}
 	}
 	return &Store{root: root, maxSize: maxSize}, nil
@@ -107,14 +109,14 @@ func (s *Store) Put(r io.Reader, collectorSHA256 string) (in Input, err error) {
 
 	tmp, err := os.CreateTemp(filepath.Join(s.root, "tmp"), "put-*")
 	if err != nil {
-		return Input{}, fmt.Errorf("evidence: temp file: %w", err)
+		return Input{}, fmt.Errorf("evidence: temp file: %w", oserr.Inner(err))
 	}
 	tmpPath := tmp.Name()
 	defer func() {
 		// Once renamed into place the temp path is gone, so this removes
 		// only a file that a failed Put left behind.
 		if rmErr := os.Remove(tmpPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) && err == nil {
-			err = fmt.Errorf("evidence: remove temp file: %w", rmErr)
+			err = fmt.Errorf("evidence: remove temp file: %w", oserr.Inner(rmErr))
 		}
 	}()
 
@@ -125,19 +127,19 @@ func (s *Store) Put(r io.Reader, collectorSHA256 string) (in Input, err error) {
 	closeErr := tmp.Close()
 	switch {
 	case copyErr != nil:
-		return Input{}, fmt.Errorf("evidence: read input: %w", copyErr)
+		return Input{}, fmt.Errorf("evidence: read input: %w", oserr.Inner(copyErr))
 	case n > s.maxSize:
 		return Input{}, fmt.Errorf("%w: more than %d bytes", ErrTooLarge, s.maxSize)
 	case syncErr != nil:
-		return Input{}, fmt.Errorf("evidence: sync temp file: %w", syncErr)
+		return Input{}, fmt.Errorf("evidence: sync temp file: %w", oserr.Inner(syncErr))
 	case closeErr != nil:
-		return Input{}, fmt.Errorf("evidence: close temp file: %w", closeErr)
+		return Input{}, fmt.Errorf("evidence: close temp file: %w", oserr.Inner(closeErr))
 	}
 
 	in = Input{SHA256: hex.EncodeToString(h.Sum(nil)), CollectorSHA256: collectorSHA256, Size: n}
 	dest := s.inputPath(in.SHA256)
 	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
-		return Input{}, fmt.Errorf("evidence: create input dir: %w", err)
+		return Input{}, fmt.Errorf("evidence: create input dir: %w", oserr.Inner(err))
 	}
 	if err := s.recordCollector(in.SHA256, collectorSHA256); err != nil {
 		return Input{}, err
@@ -162,13 +164,13 @@ func (s *Store) Put(r io.Reader, collectorSHA256 string) (in Input, err error) {
 // then reports existed=true. The caller still removes tmpPath.
 func publish(tmpPath, dest string) (existed bool, err error) {
 	if err := os.Chmod(tmpPath, 0o400); err != nil {
-		return false, fmt.Errorf("evidence: make %s read-only: %w", filepath.Base(dest), err)
+		return false, fmt.Errorf("evidence: make %q read-only: %w", filepath.Base(dest), oserr.Inner(err))
 	}
 	switch err := os.Link(tmpPath, dest); {
 	case errors.Is(err, os.ErrExist):
 		return true, nil
 	case err != nil:
-		return false, fmt.Errorf("evidence: link %s into place: %w", filepath.Base(dest), err)
+		return false, fmt.Errorf("evidence: link %q into place: %w", filepath.Base(dest), oserr.Inner(err))
 	}
 	return false, syncDir(filepath.Dir(dest))
 }
@@ -178,16 +180,16 @@ func publish(tmpPath, dest string) (existed bool, err error) {
 func verifyStored(path, wantSHA string) (err error) {
 	f, err := os.Open(path) //nolint:gosec // G304: path built by inputPath from a computed hash.
 	if err != nil {
-		return fmt.Errorf("evidence: open stored input: %w", err)
+		return fmt.Errorf("evidence: open stored input: %w", oserr.Inner(err))
 	}
 	defer func() {
 		if closeErr := f.Close(); closeErr != nil && err == nil {
-			err = fmt.Errorf("evidence: close stored input: %w", closeErr)
+			err = fmt.Errorf("evidence: close stored input: %w", oserr.Inner(closeErr))
 		}
 	}()
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
-		return fmt.Errorf("evidence: read stored input: %w", err)
+		return fmt.Errorf("evidence: read stored input: %w", oserr.Inner(err))
 	}
 	if hex.EncodeToString(h.Sum(nil)) != wantSHA {
 		return fmt.Errorf("%w: %s", ErrStoreCorrupt, wantSHA)
@@ -230,30 +232,30 @@ func (s *Store) recordCollector(inputSHA, collectorSHA string) error {
 func (s *Store) writeRecord(path string, set []string, replace bool) (err error) {
 	tmp, err := os.CreateTemp(filepath.Join(s.root, "tmp"), "collector-*")
 	if err != nil {
-		return fmt.Errorf("evidence: temp collector record: %w", err)
+		return fmt.Errorf("evidence: temp collector record: %w", oserr.Inner(err))
 	}
 	tmpPath := tmp.Name()
 	defer func() {
 		// A rename moved the temp file, so only a Link or a failure leaves it.
 		if rmErr := os.Remove(tmpPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) && err == nil {
-			err = fmt.Errorf("evidence: remove temp collector record: %w", rmErr)
+			err = fmt.Errorf("evidence: remove temp collector record: %w", oserr.Inner(rmErr))
 		}
 	}()
 	_, writeErr := tmp.WriteString(strings.Join(set, "\n"))
 	syncErr := tmp.Sync()
 	closeErr := tmp.Close()
 	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
-		return fmt.Errorf("evidence: write collector record: %w", err)
+		return fmt.Errorf("evidence: write collector record: %w", oserr.Inner(err))
 	}
 	if !replace {
 		_, err := publish(tmpPath, path)
 		return err
 	}
 	if err := os.Chmod(tmpPath, 0o400); err != nil {
-		return fmt.Errorf("evidence: make the collector record read-only: %w", err)
+		return fmt.Errorf("evidence: make the collector record read-only: %w", oserr.Inner(err))
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
-		return fmt.Errorf("evidence: replace the collector record: %w", err)
+		return fmt.Errorf("evidence: replace the collector record: %w", oserr.Inner(err))
 	}
 	return syncDir(filepath.Dir(path))
 }
@@ -274,7 +276,7 @@ func (s *Store) Collectors(inputSHA string) ([]string, error) {
 		return nil, fmt.Errorf("%w: %s", ErrNotFound, inputSHA)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("evidence: input %s: read collector record: %w", inputSHA, err)
+		return nil, fmt.Errorf("evidence: input %s: read collector record: %w", inputSHA, oserr.Inner(err))
 	}
 	set := strings.Split(string(b), "\n")
 	for i, c := range set {
@@ -314,17 +316,17 @@ func (s *Store) Read(ref Ref) (_ []byte, err error) {
 
 	f, err := os.Open(s.inputPath(ref.InputSHA256)) //nolint:gosec // G304: hash validated above, as for ReadFile.
 	if err != nil {
-		return nil, fmt.Errorf("evidence: open input %s: %w", ref.InputSHA256, err)
+		return nil, fmt.Errorf("evidence: open input %s: %w", ref.InputSHA256, oserr.Inner(err))
 	}
 	defer func() {
 		if closeErr := f.Close(); closeErr != nil && err == nil {
-			err = fmt.Errorf("evidence: close input: %w", closeErr)
+			err = fmt.Errorf("evidence: close input: %w", oserr.Inner(closeErr))
 		}
 	}()
 
 	fi, err := f.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("evidence: stat input: %w", err)
+		return nil, fmt.Errorf("evidence: stat input: %w", oserr.Inner(err))
 	}
 	if ref.Offset+ref.Length > fi.Size() {
 		return nil, fmt.Errorf("%w: bytes %d+%d past end of %d-byte input", ErrInvalidRef, ref.Offset, ref.Length, fi.Size())
@@ -332,7 +334,7 @@ func (s *Store) Read(ref Ref) (_ []byte, err error) {
 
 	buf := make([]byte, ref.Length)
 	if _, err := f.ReadAt(buf, ref.Offset); err != nil {
-		return nil, fmt.Errorf("evidence: read record: %w", err)
+		return nil, fmt.Errorf("evidence: read record: %w", oserr.Inner(err))
 	}
 	got := sha256.Sum256(buf)
 	if hex.EncodeToString(got[:]) != ref.RecordSHA256 {
@@ -382,12 +384,12 @@ func IsSHA256Hex(s string) bool {
 func syncDir(dir string) error {
 	d, err := os.Open(dir) //nolint:gosec // G304: dir is the parent of a store path built from a validated hash.
 	if err != nil {
-		return fmt.Errorf("evidence: open dir for sync: %w", err)
+		return fmt.Errorf("evidence: open dir %q for sync: %w", dir, oserr.Inner(err))
 	}
 	syncErr := d.Sync()
 	closeErr := d.Close()
 	if err := errors.Join(syncErr, closeErr); err != nil {
-		return fmt.Errorf("evidence: sync dir %s: %w", dir, err)
+		return fmt.Errorf("evidence: sync dir %q: %w", dir, oserr.Inner(err))
 	}
 	return nil
 }
@@ -405,22 +407,22 @@ func (s *Store) OpenInput(sha string) (_ *os.File, err error) {
 		return nil, fmt.Errorf("%w: %s", ErrNotFound, sha)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("evidence: open input %s: %w", sha, err)
+		return nil, fmt.Errorf("evidence: open input %s: %w", sha, oserr.Inner(err))
 	}
 	defer func() {
 		if err != nil {
-			err = errors.Join(err, f.Close())
+			err = errors.Join(err, oserr.Inner(f.Close()))
 		}
 	}()
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
-		return nil, fmt.Errorf("evidence: read stored input: %w", err)
+		return nil, fmt.Errorf("evidence: read stored input: %w", oserr.Inner(err))
 	}
 	if hex.EncodeToString(h.Sum(nil)) != sha {
 		return nil, fmt.Errorf("%w: %s", ErrStoreCorrupt, sha)
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return nil, fmt.Errorf("evidence: rewind stored input: %w", err)
+		return nil, fmt.Errorf("evidence: rewind stored input: %w", oserr.Inner(err))
 	}
 	return f, nil
 }

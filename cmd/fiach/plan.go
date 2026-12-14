@@ -108,7 +108,7 @@ func runPlan(args []string, stdout, stderr io.Writer, now func() time.Time) (int
 			}
 			return exitError, fmt.Errorf("%q exists: choose a new -out file", p)
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return exitError, fmt.Errorf("check plan file: %w", err)
+			return exitError, fmt.Errorf("check plan file %q: %w", p, oserr.Inner(err))
 		}
 	}
 
@@ -300,9 +300,9 @@ func noPlanFileText(items int) string {
 var syncDir = func(dir string) error {
 	d, err := os.Open(dir) //nolint:gosec // G304: the directory of the operator's -out.
 	if err != nil {
-		return fmt.Errorf("sync plan directory: %w", err)
+		return fmt.Errorf("sync plan directory %q: %w", dir, oserr.Inner(err))
 	}
-	return errors.Join(d.Sync(), d.Close())
+	return errors.Join(oserr.Inner(d.Sync()), oserr.Inner(d.Close()))
 }
 
 // removeFile removes the tmp plan file. Only tests replace it: no test can
