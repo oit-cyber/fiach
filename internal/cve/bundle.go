@@ -22,6 +22,7 @@ import (
 	"io/fs"
 	"os"
 
+	"github.com/oit-cyber/fiach/internal/oserr"
 	"github.com/oit-cyber/fiach/internal/sshsig"
 )
 
@@ -114,15 +115,15 @@ type Bundle struct {
 func Open(path string, sig []byte, release ed25519.PublicKey) (*Bundle, error) {
 	f, err := os.Open(path) //nolint:gosec // the operator names the bundle
 	if err != nil {
-		return nil, fmt.Errorf("cve: open bundle: %w", err)
+		return nil, fmt.Errorf("cve: open bundle %q: %w", path, oserr.Inner(err))
 	}
 	b := &Bundle{f: f}
 	fail := func(err error) (*Bundle, error) {
-		return nil, errors.Join(err, f.Close())
+		return nil, errors.Join(err, oserr.Inner(f.Close()))
 	}
 	st, err := f.Stat()
 	if err != nil {
-		return fail(fmt.Errorf("cve: stat bundle: %w", err))
+		return fail(fmt.Errorf("cve: stat bundle %q: %w", path, oserr.Inner(err)))
 	}
 	if !st.Mode().IsRegular() {
 		return fail(fmt.Errorf("%w: bundle is not a regular file", ErrFormat))
@@ -161,7 +162,7 @@ func (b *Bundle) Close() error { return b.f.Close() }
 // number of records, or if fn returns an error.
 func (b *Bundle) Each(fn func(Record) error) (End, error) {
 	if _, err := b.f.Seek(0, io.SeekStart); err != nil {
-		return End{}, fmt.Errorf("cve: rewind bundle: %w", err)
+		return End{}, fmt.Errorf("cve: rewind bundle: %w", oserr.Inner(err))
 	}
 	h := sha512.New()
 	raw := &capReader{r: io.TeeReader(b.f, h), left: maxBundleBytes, what: "bundle file"}
@@ -172,7 +173,7 @@ func (b *Bundle) Each(fn func(Record) error) (End, error) {
 	// gzip stops at the end of its stream. Hash what is left, so the digest
 	// covers the whole file.
 	if _, err := io.Copy(io.Discard, raw); err != nil {
-		return End{}, err
+		return End{}, oserr.Inner(err)
 	}
 	var got [sha512.Size]byte
 	h.Sum(got[:0])
@@ -298,7 +299,7 @@ func gzipError(err error, n int) error {
 		return err
 	}
 	if pe, ok := errors.AsType[*fs.PathError](err); ok {
-		return fmt.Errorf("cve: read bundle: %w", pe)
+		return fmt.Errorf("cve: read bundle: %w", oserr.Inner(pe))
 	}
 	// flate errors hold an offset and no input bytes, so the rule is named
 	// here and the error value is dropped.
