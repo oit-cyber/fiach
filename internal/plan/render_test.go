@@ -14,7 +14,7 @@ var renderStart = time.Date(2026, 12, 12, 9, 2, 11, 0, time.UTC)
 
 func renderItem(action string) Item {
 	it := Item{
-		AssetID: "WS-OFF-17", AssetClass: "it", Verdict: "needs-approval",
+		AssetID: "WS-OFF-17", HostKey: "HK-1", AssetClass: "it", Verdict: "needs-approval",
 		Action: action, Reason: "policy-needs-approval", ObservedAt: renderStart,
 	}
 	switch action {
@@ -64,10 +64,10 @@ func TestRender_EscapesAssetID(t *testing.T) {
 		mod  func(*Item)
 		head string
 	}{
-		"diff":    {func(*Item) {}, "host " + quoted + " (IT)"},
-		"refusal": {func(it *Item) { it.Verdict, it.Reason = "refuse", "out-of-scope" }, "host " + quoted + `: refused ("out-of-scope")`},
-		"unknown": {func(it *Item) { it.Action = "nope" }, "host " + quoted + " (IT)"},
-		"auto":    {func(it *Item) { it.Verdict = "auto" }, "host " + quoted + ": no action"},
+		"diff":    {func(*Item) {}, "host " + quoted + ` key "HK-1" (IT)`},
+		"refusal": {func(it *Item) { it.Verdict, it.Reason = "refuse", "out-of-scope" }, "host " + quoted + ` key "HK-1": refused ("out-of-scope")`},
+		"unknown": {func(it *Item) { it.Action = "nope" }, "host " + quoted + ` key "HK-1" (IT)`},
+		"auto":    {func(it *Item) { it.Verdict = "auto" }, "host " + quoted + ` key "HK-1": no action`},
 	} {
 		it := renderItem("isolate-host")
 		it.AssetID = id
@@ -88,9 +88,27 @@ func isBidi(r rune) bool {
 	return (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069)
 }
 
+// hostileFields names each item field that Render can print. Each entry
+// puts U+202E and U+2067 in one field and reads that field back, so a control
+// can prove the scan sees a raw override in that field's position.
+var hostileFields = []struct {
+	name string
+	set  func(*Item, string)
+	raw  func(Item) string
+}{
+	{"AssetID", func(it *Item, h string) { it.AssetID = "H" + h }, func(it Item) string { return it.AssetID }},
+	{"HostKey", func(it *Item, h string) { it.HostKey = "K" + h }, func(it Item) string { return it.HostKey }},
+	{"FilePath", func(it *Item, h string) { it.Target.FilePath = `C:\x` + h + `.exe` }, func(it Item) string { return it.Target.FilePath }},
+	{"FileSHA256", func(it *Item, h string) { it.Target.FileSHA256 = "ab" + h }, func(it Item) string { return it.Target.FileSHA256 }},
+	{"Reason", func(it *Item, h string) { it.Reason = "r" + h }, func(it Item) string { return it.Reason }},
+	{"Action", func(it *Item, h string) { it.Action = "a" + h }, func(it Item) string { return it.Action }},
+	{"Concerns", func(it *Item, h string) { it.Concerns = []string{"c" + h} }, func(it Item) string { return strings.Join(it.Concerns, "") }},
+}
+
 // Each hostile field holds U+202E and U+2067. The control scan on the raw
-// item proves the scan can see the rune, so a clean output line means the
-// rune was escaped or dropped.
+// item proves the scan can see the rune in that field, so a clean output line
+// means the rune was escaped or dropped. Each field also runs alone, so one
+// printed raw field cannot hide behind the others.
 func TestRender_NoRawBidi(t *testing.T) {
 	const hostile = "\u202e\u2067"
 	for _, a := range actions {
@@ -100,25 +118,70 @@ func TestRender_NoRawBidi(t *testing.T) {
 			{"refuse", "out-of-scope"},
 			{"auto", "all-checks-passed"},
 		} {
-			name := a + "/" + c.verdict + "/" + c.reason
-			it := renderItem(a)
-			it.AssetID = "H" + hostile
-			it.HostKey = "K" + hostile
-			it.Target.FilePath = `C:\x` + hostile + `.exe`
-			it.Verdict, it.Reason = c.verdict, c.reason
-			if c.reason == "ot-or-unknown-asset" {
-				it.AssetClass = ClassOT
-			}
-			raw := []string{it.AssetID, it.HostKey, it.Target.FilePath}
-			if !slices.ContainsFunc(raw, func(s string) bool { return strings.IndexFunc(s, isBidi) >= 0 }) {
-				t.Fatalf("%s: control scan does not find the rune in the raw item", name)
-			}
-			for _, l := range Render(it) {
-				if strings.IndexFunc(l, isBidi) >= 0 {
-					t.Errorf("%s: raw bidi rune in %q", name, l)
+			for _, only := range append([]string{""}, fieldNames()...) {
+				name := a + "/" + c.verdict + "/" + c.reason + "/" + only
+				it := renderItem(a)
+				it.Verdict, it.Reason = c.verdict, c.reason
+				if c.reason == "ot-or-unknown-asset" {
+					it.AssetClass = ClassOT
+				}
+				for _, f := range hostileFields {
+					if only != "" && f.name != only {
+						continue
+					}
+					f.set(&it, hostile)
+					if strings.IndexFunc(f.raw(it), isBidi) < 0 {
+						t.Fatalf("%s: control scan does not find the rune in raw %s", name, f.name)
+					}
+				}
+				for _, l := range Render(it) {
+					if strings.IndexFunc(l, isBidi) >= 0 {
+						t.Errorf("%s: raw bidi rune in %q", name, l)
+					}
 				}
 			}
 		}
+	}
+}
+
+func fieldNames() []string {
+	names := make([]string, len(hostileFields))
+	for i, f := range hostileFields {
+		names[i] = f.name
+	}
+	return names
+}
+
+// The approver must see the host key the signature binds, in its %q form, on
+// every kind of item.
+func TestRender_ShowsHostKey(t *testing.T) {
+	const key = "K\u202e\"1"
+	want := fmt.Sprintf("%q", key)
+	for name, mod := range map[string]func(*Item){
+		"diff":    func(*Item) {},
+		"unknown": func(it *Item) { it.Action = "nope" },
+		"refusal": func(it *Item) { it.Verdict, it.Reason = "refuse", "out-of-scope" },
+		"ot":      func(it *Item) { it.Verdict, it.Reason, it.AssetClass = "refuse", "ot-or-unknown-asset", ClassOT },
+		"auto":    func(it *Item) { it.Verdict = "auto" },
+	} {
+		it := renderItem("kill-process")
+		it.HostKey = key
+		mod(&it)
+		if text := joined(Render(it)); !strings.Contains(text, "key "+want) {
+			t.Errorf("%s: missing key %s in:\n%s", name, want, text)
+		}
+	}
+}
+
+func TestRender_FileSHA256Escaped(t *testing.T) {
+	it := renderItem("quarantine-file")
+	it.Target.FileSHA256 = "ab\u202ecd"
+	text := joined(Render(it))
+	if want := fmt.Sprintf("%q", it.Target.FileSHA256); !strings.Contains(text, "SHA-256 "+want) {
+		t.Errorf("escaped hash missing:\n%s", text)
+	}
+	if strings.ContainsRune(text, '\u202e') {
+		t.Errorf("raw U+202E in:\n%s", text)
 	}
 }
 
@@ -300,7 +363,7 @@ func TestRender_DiffShowsApprovalConcernsAndEvidenceTime(t *testing.T) {
 		if strings.Contains(text, "reason:") || strings.Contains(text, "odd") {
 			t.Errorf("%s: the reason is still shown:\n%s", a, text)
 		}
-		if got[0] != `host "WS-OFF-17" (IT)` || got[1] != wantApprovalLine {
+		if got[0] != `host "WS-OFF-17" key "HK-1" (IT)` || got[1] != wantApprovalLine {
 			t.Errorf("%s: head lines moved: %q", a, got[:2])
 		}
 		for _, l := range got {
