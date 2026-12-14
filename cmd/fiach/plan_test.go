@@ -217,6 +217,22 @@ func TestPlan_EndToEnd(t *testing.T) {
 			t.Fatalf("stdout lacks item %s %s:\n%s", it.RequestID, it.Verdict, stdout)
 		}
 	}
+	// The collection OS must reach the plan. Without the HostOS wiring, the
+	// quarantine item is refused as unknown-os.
+	quarantines := 0
+	for _, it := range s.Body.Items {
+		if it.Action != plan.ActionQuarantine {
+			continue
+		}
+		quarantines++
+		dest, _ := plan.QuarantineDest(plan.OSWindows, it.Target.FileSHA256)
+		if it.Verdict != "needs-approval" || it.TargetOS != plan.OSWindows || !strings.Contains(stdout, fmt.Sprintf("the file moves to %q", dest)) {
+			t.Fatalf("quarantine item = %s/%q, want needs-approval/windows with the destination in stdout:\n%s", it.Verdict, it.TargetOS, stdout)
+		}
+	}
+	if quarantines == 0 {
+		t.Fatal("the fixture has no quarantine item, so the test proves nothing")
+	}
 	lg := readFile(t, e.actionLog)
 	if n := bytes.Count(lg, []byte("\n")); n != len(s.Body.Items)+1 {
 		t.Fatalf("log has %d lines, want the init entry and %d proposals", n, len(s.Body.Items))
