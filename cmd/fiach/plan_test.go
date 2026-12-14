@@ -951,7 +951,9 @@ func TestPublishPlan_RefusesAnEmptyLog(t *testing.T) {
 func stubRemoveFile(t *testing.T) {
 	t.Helper()
 	orig := removeFile
-	removeFile = func(string) error { return errors.New("stub: remove failed") }
+	removeFile = func(path string) error {
+		return &os.PathError{Op: "remove", Path: path, Err: errors.New("stub: remove failed")}
+	}
 	t.Cleanup(func() { removeFile = orig })
 }
 
@@ -963,7 +965,7 @@ func TestPublishPlan_TmpRemovalFailureNamed(t *testing.T) {
 	e.out = filepath.Join(e.dir, hostile)
 	stubRemoveFile(t)
 	code, stdout, stderr := runCLI(e.args())
-	want := fmt.Sprintf("plan is published at %q %s, but removing the tmp file failed: stub: remove failed", e.out, loggedText)
+	want := fmt.Sprintf("plan is published at %q %s, but removing the tmp file %q failed: stub: remove failed", e.out, loggedText, e.out+".tmp")
 	if code != exitError || !strings.Contains(stderr, want) {
 		t.Fatalf("exit %d, stderr %s", code, stderr)
 	}
@@ -1034,5 +1036,24 @@ func TestPublishPlan_NoItemsLogFailsVerifyAfter(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The link error is an *os.LinkError, and its text holds both raw paths. The
+// message must name them with %q only.
+func TestPublishPlan_LinkFailureEscapesPaths(t *testing.T) {
+	const hostile = "plan\u202e\ngpj.json"
+	e := newPlanEnv(t)
+	e.out = filepath.Join(e.dir, hostile)
+	raw, logKey, chain, signed := publishInputs(t, e)
+	if err := os.WriteFile(e.out, []byte("existing"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := publishPlan(e.out, raw, e.actionLog, logKey, chain, signed, signed.Body.CreatedAt)
+	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("%q was not written (", e.out)) {
+		t.Fatalf("err = %v", err)
+	}
+	if strings.Contains(err.Error(), hostile) {
+		t.Fatalf("the error holds the raw plan name: %q", err)
 	}
 }

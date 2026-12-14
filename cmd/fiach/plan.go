@@ -249,17 +249,32 @@ func publishPlan(out string, raw []byte, logPath string, key ed25519.PrivateKey,
 	// Link fails when out exists, so a plan is never replaced. Rename would
 	// replace it without notice.
 	if err := os.Link(tmp, out); err != nil {
-		return head, errors.Join(fmt.Errorf("%s but the plan is not published: %q was not written (%w); %s; the tmp file is removed", loggedClause(len(s.Body.Items)), out, err, noPlanFileText(len(s.Body.Items))), removeFile(tmp))
+		return head, errors.Join(fmt.Errorf("%s but the plan is not published: %q was not written (%w); %s; the tmp file is removed", loggedClause(len(s.Body.Items)), out, innerError(err), noPlanFileText(len(s.Body.Items))), removeFile(tmp))
 	}
 	published = true
 	state := loggedState(len(s.Body.Items))
 	if err := removeFile(tmp); err != nil {
-		return head, fmt.Errorf("plan is published at %q %s, but removing the tmp file failed: %w", out, state, err)
+		return head, fmt.Errorf("plan is published at %q %s, but removing the tmp file %q failed: %w", out, state, tmp, innerError(err))
 	}
 	if err := syncDir(filepath.Dir(out)); err != nil {
 		return head, fmt.Errorf("plan is published at %q %s, but the folder sync failed: %w", out, state, err)
 	}
 	return head, nil
+}
+
+// innerError drops the path from a file system error. A *os.PathError or
+// *os.LinkError prints its paths raw, and a path can hold hostile bytes. The
+// caller names the path with %q. Any other error stays as it is.
+func innerError(err error) error {
+	var pe *os.PathError
+	if errors.As(err, &pe) {
+		return pe.Err
+	}
+	var le *os.LinkError
+	if errors.As(err, &le) {
+		return le.Err
+	}
+	return err
 }
 
 // loggedState says what the log holds, for a message after the plan exists.
