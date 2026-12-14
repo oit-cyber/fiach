@@ -66,14 +66,20 @@ Fiach builds for one exact target) is a later task.
 
 For task 8 the operator is a person who can make mistakes, and the plan
 command can have defects. The operator is not treated as an adversary. The
-approver is the check: the token binds the SHA-256 of the people list and of
-the inventory, and the approver's own `approve` run checks the asset class
-against the approver's own copy of the inventory. A wrong list or a wrong
-class then shows as a hash difference the approver can see against the
-copies that site change control keeps.
+approver is the check for the plan. The token binds the SHA-256 of the
+people list and of the inventory. The custodian signs the inventory, and
+`plan`, `approve` and `respond` refuse an inventory that the custodian did
+not sign or that changed after signing. This stops an edited row. It does
+not stop an old signed pair: `LoadInventory` accepts every pair that the
+custodian ever signed for the customer. The approver hash comparison is the
+only check against an old pair. The custodian writes the SHA-256 of the
+current inventory in the change ticket. The approver compares the
+`Inventory SHA-256:` line that `fiach approve -show` prints with the value
+in the ticket, and refuses on a difference. A wrong people list shows as a
+hash difference against the copies that site change control keeps.
 
-Deferred to the packaging task: a custodian key signs the people list, and
-the release build carries the custodian public key, so the operator cannot
+A custodian key signs the people list. The custodian key comes from the
+customer record, and the release key signs that record. The operator cannot
 add a person. An operator who controls the laptop can still replace the
 binary; the signed binary from packaging addresses that.
 

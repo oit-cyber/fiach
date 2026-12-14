@@ -462,10 +462,25 @@ run covers `graph` on Windows.
 - The hop limit default within 4 to 8, if the lab run shows 6 is wrong.
 - The Markdown layout of the path report.
 
+## Decided
+
+- Decided 2026-12-14 (user): the custodian signs the inventory. `assess` and
+  `graph` do not check that signature. `plan`, `approve` and `respond` refuse
+  an inventory with no valid signature, an inventory that changed after
+  signing, and an inventory signed for another customer. A change to the
+  inventory is a new file with a new signature, and the old pair stays as a
+  record.
+
 ## Open items
 
-- Sign the inventory, zone register and conduit list the way the people list
-  is signed (custodian key), or leave them unsigned. This task leaves them
+- An old signed inventory stays valid: `LoadInventory` accepts every pair
+  that the custodian ever signed for the customer, and the approver hash
+  comparison against the change ticket is the only guard. A planned fix is a
+  signed entry in the action log that names the current inventory SHA-256,
+  which `plan` and `respond` enforce. It must land before any sink that acts
+  on a host.
+- Sign the zone register and the conduit list the way the people list is
+  signed (custodian key), or leave them unsigned. This task leaves them
   unsigned.
 - The alias table needs real (publisher, name) pairs from lab collections.
 - The graphdb upstream issue for the metrics build tag (option B above).

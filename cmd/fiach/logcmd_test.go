@@ -98,10 +98,10 @@ func TestLogInit_UsageErrors(t *testing.T) {
 
 func TestLogVerify_Counts(t *testing.T) {
 	e := newRespondEnv(t)
-	s := e.planWith(t, fixtureInv, e.out)
+	s := e.planWith(t, e.inv, e.out)
 	item := firstNeedingApproval(t, s)
 	token := filepath.Join(e.dir, "token.json")
-	mustRun(t, e.approveArgs(e.out, fixtureInv, e.samKey, item.RequestID, token)...)
+	mustRun(t, e.approveArgs(e.out, e.inv, e.samKey, item.RequestID, token)...)
 	_, respondOut, _ := mustRun(t, e.respondArgs(e.out, token)...)
 
 	_, stdout, _ := mustRun(t, e.verifyArgs()...)
@@ -238,7 +238,7 @@ func TestPlan_RefusesMissingLog(t *testing.T) {
 
 func TestPlan_RefusesForeignLog(t *testing.T) {
 	e := newRespondEnv(t)
-	customerB, peopleB := e.otherCustomer(t)
+	customerB, peopleB, invB := e.otherCustomer(t)
 	if err := os.Remove(e.actionLog); err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +258,7 @@ func TestPlan_RefusesForeignLog(t *testing.T) {
 		}
 	}
 	// Positive control: customer b's own files plan against this log.
-	args := withFlag(t, withFlag(t, e.args(), "-customer", customerB), "-people", peopleB)
+	args := withFlag(t, withFlag(t, withFlag(t, e.args(), "-customer", customerB), "-people", peopleB), "-inventory", invB)
 	if code, _, stderr := runCLI(args); code != exitAttention {
 		t.Fatalf("control: exit %d, %s", code, stderr)
 	}

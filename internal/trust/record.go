@@ -39,6 +39,10 @@ var (
 	ErrPeopleSig = errors.New("trust: people list signature refused")
 	// ErrPeopleChanged means the people bytes are not the bytes that were signed.
 	ErrPeopleChanged = errors.New("trust: people list changed since it was signed")
+	// ErrInventorySig means the inventory signature was refused.
+	ErrInventorySig = errors.New("trust: inventory signature refused")
+	// ErrInventoryChanged means the inventory bytes are not the bytes that were signed.
+	ErrInventoryChanged = errors.New("trust: inventory changed since it was signed")
 	// ErrCustomerMismatch means the people signature is for another customer.
 	ErrCustomerMismatch = errors.New("trust: people signature is for another customer")
 	// ErrLogInit means the first log entry is not a valid init for the customer.

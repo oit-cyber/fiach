@@ -31,7 +31,7 @@ func parseApproveFlags(args []string, stderr io.Writer) (approveFlags, error) {
 	fs.StringVar(&f.key, "key", "", "approver key file")
 	fs.StringVar(&f.people, "people", "", "people list")
 	fs.StringVar(&f.customer, "customer", "", "customer record (its .sig file sits beside it)")
-	fs.StringVar(&f.inventory, "inventory", "", "inventory CSV (version 2)")
+	fs.StringVar(&f.inventory, "inventory", "", "inventory CSV (version 2); INV.sig must sit beside it")
 	fs.StringVar(&f.request, "request", "", "request ID of the plan item to approve")
 	fs.StringVar(&f.ticket, "ticket", "", "change ticket of the site change control")
 	fs.StringVar(&f.out, "out", "", "token file to create")
@@ -89,11 +89,7 @@ func runApprove(args []string, stdout, stderr io.Writer, now func() time.Time) (
 	if err != nil {
 		return exitError, err
 	}
-	invBytes, err := readInventory(f.inventory)
-	if err != nil {
-		return exitError, err
-	}
-	inv, err := parseInventory(invBytes, "approve", stderr)
+	inv, err := loadSignedInventory(f.inventory, chain.Customer)
 	if err != nil {
 		return exitError, err
 	}

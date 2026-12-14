@@ -45,7 +45,7 @@ func parsePlanFlags(args []string, stderr io.Writer) (planFlags, error) {
 	fs.StringVar(&f.evidence, "evidence", "", "evidence store directory")
 	fs.StringVar(&f.zipSHA, "zip-sha256", "", "SHA-256 of the stored collection zip, lowercase hex")
 	fs.StringVar(&f.assetID, "asset-id", "", "inventory asset_id of the host the zip came from")
-	fs.StringVar(&f.inventory, "inventory", "", "inventory CSV (version 2)")
+	fs.StringVar(&f.inventory, "inventory", "", "inventory CSV (version 2); INV.sig must sit beside it")
 	fs.StringVar(&f.people, "people", "", "people list")
 	fs.StringVar(&f.customer, "customer", "", "customer record (its .sig file sits beside it)")
 	fs.StringVar(&f.key, "key", "", "operator key file")
@@ -121,11 +121,7 @@ func runPlan(args []string, stdout, stderr io.Writer, now func() time.Time) (int
 		}
 	}
 
-	invBytes, err := readInventory(f.inventory)
-	if err != nil {
-		return exitError, err
-	}
-	inv, err := parseInventory(invBytes, "plan", stderr)
+	inv, err := loadSignedInventory(f.inventory, chain.Customer)
 	if err != nil {
 		return exitError, err
 	}

@@ -246,6 +246,36 @@ asset_id,client_id,fqdn,zone_class,critical,in_scope,host_id
 LAB-01,C.0000000000000001,fedora.local,IT,no,yes,be9283b0-64b6-49e9-bf30-7966de209965
 ```
 
+The custodian signs both inventories with the custodian key. Each command
+writes a `.sig` file beside its CSV: `inventory-it.csv.sig` and
+`inventory-ot.csv.sig`.
+
+```sh
+fiach inventory sign -inventory inventory-it.csv -customer customer.json -key custodian.key
+fiach inventory sign -inventory inventory-ot.csv -customer customer.json -key custodian.key
+```
+
+Negative check: change an inventory after it is signed. Copy the signed
+inventory and its signature, then change `zone_class` in the copy:
+
+```sh
+cp inventory-it.csv edited.csv
+cp inventory-it.csv.sig edited.csv.sig
+```
+
+Edit `edited.csv` so that the host has `zone_class` OT. Run this `plan`
+command, with the same values as step 7:
+
+```sh
+fiach plan -evidence store -zip-sha256 ZIP_SHA -asset-id ASSET \
+  -inventory edited.csv -people people.csv -customer customer.json \
+  -key alex.key -actionlog action.log -logkey log.key -head N:HASH \
+  -out plan-edited.json
+```
+
+Expect exit 1 and the line `fiach plan: trust: inventory changed since it was signed`.
+Delete `edited.csv` and `edited.csv.sig` after the check.
+
 The `fqdn` and `host_id` must equal the collection: read them with
 `unzip -p C.zip client_info.json` (`Fqdn`, `HostID`). The `client_id` of an
 offline collection is any value of the form `C.` and 16 lowercase hex
@@ -279,8 +309,10 @@ fiach approve -plan plan-it.json -key sam.key -people people.csv \
   -ticket CHG-1 -out token.json
 ```
 
-Expect `-show` to print the item and write nothing. Expect the second
-command to print `Token: "token.json" (valid for 1h0m0s)`.
+Expect `-show` to print the item and write nothing. Check that the
+`Inventory SHA-256:` line equals the SHA-256 that the custodian wrote in the
+change ticket (for the lab, `sha256sum inventory-it.csv`). The approver
+refuses on a difference. Expect the second command to print `Token: "token.json" (valid for 1h0m0s)`.
 
 Negative checks: the same command with `-key alex.key` gives exit 1,
 "signer does not hold the approver role". `approve` on an OT request gives

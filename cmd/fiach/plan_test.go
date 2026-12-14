@@ -99,6 +99,9 @@ type planEnv struct {
 	customer     string
 	custodianHex string
 	ob           obEnv
+	// inv is a copy of the fixture inventory with the custodian signature
+	// beside it. plan, approve and respond refuse an unsigned inventory.
+	inv string
 }
 
 // planPerson is one extra person that the people list holds.
@@ -146,6 +149,8 @@ func newPlanEnvPeople(t *testing.T, zipPath string, assessExit int, extra []plan
 		ob.add(t, ob.person(t, p.file, p.name, p.roles))
 	}
 	obRun(t, "people", "sign", "-people", e.people, "-customer", e.customer, "-key", ob.path("custodian.key"))
+	e.inv = inventoryCopy(t, ob)
+	signInventory(t, ob, e.inv)
 	// Every log starts with an init entry, so plan and respond have a log to use.
 	obRun(t, e.initArgs()...)
 	return e
@@ -162,7 +167,7 @@ func mustRun(t *testing.T, args ...string) (int, string, string) {
 
 func (e planEnv) args() []string {
 	return []string{"plan", "-evidence", e.store, "-zip-sha256", e.zipSHA, "-asset-id", "WS-OFF-17",
-		"-inventory", fixtureInv, "-people", e.people, "-customer", e.customer, "-key", e.opKey,
+		"-inventory", e.inv, "-people", e.people, "-customer", e.customer, "-key", e.opKey,
 		"-actionlog", e.actionLog, "-logkey", e.logKey, "-head", headArg(e.actionLog, e.logKey), "-out", e.out}
 }
 
@@ -922,27 +927,22 @@ func TestPlan_EmptyLogRefuses(t *testing.T) {
 	}
 }
 
-func TestPlan_RejectedInventoryRowWarns(t *testing.T) {
+// A row added after signing is refused: the inventory no longer matches the
+// custodian signature, so plan has no rejected row to warn about.
+func TestPlan_UnsignedRowAddedRefused(t *testing.T) {
 	e := newPlanEnv(t)
 	inv := string(readFile(t, fixtureInv)) + "BAD-1,,bad.example,NOT-A-ZONE,no,yes,\n"
-	invPath := filepath.Join(e.dir, "inv.csv")
-	if err := os.WriteFile(invPath, []byte(inv), 0o600); err != nil {
+	if err := os.WriteFile(e.inv, []byte(inv), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	args := e.args()
-	for i, a := range args {
-		if a == fixtureInv {
-			args[i] = invPath
-		}
-	}
-	code, _, stderr := runCLI(args)
-	if code != exitAttention || !strings.Contains(stderr, "fiach plan: inventory line ") || !strings.Contains(stderr, " rejected: ") {
+	code, _, stderr := runCLI(e.args())
+	if code != exitError || !strings.Contains(stderr, "changed since it was signed") {
 		t.Fatalf("exit %d, stderr %s", code, stderr)
 	}
-	// Control: the fixture inventory gives no warning.
+	// Control: the signed fixture copy gives no refusal.
 	e2 := newPlanEnv(t)
-	if _, _, stderr := runCLI(e2.args()); strings.Contains(stderr, "rejected") {
-		t.Fatalf("control warned: %s", stderr)
+	if code, _, stderr := runCLI(e2.args()); code != exitAttention || strings.Contains(stderr, "rejected") {
+		t.Fatalf("control: exit %d, stderr %s", code, stderr)
 	}
 }
 

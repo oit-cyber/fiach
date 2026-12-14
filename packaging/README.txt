@@ -89,8 +89,31 @@ The report says "end row: yes" and "identity verified" when the collection
 is complete. A missing end row means the collection was cut short.
 
 The customer's custodian gives you three files: the signed customer record,
-the signed people list and the inventory. The operator key, the approver
-key and the log key come from your team vault, not from the custodian.
+the signed people list and the signed inventory. The inventory comes with
+its signature file, inventory.csv.sig. Only the custodian runs the signing
+commands, with the custodian key:
+
+  fiach inventory sign -inventory inventory.csv -customer customer.json -key custodian.key
+
+Each inventory change needs a new signature by the custodian. plan, approve
+and respond refuse an inventory with no valid signature, an inventory that
+changed after signing, and an inventory signed for another customer.
+
+The custodian does not change a signed inventory. The custodian writes the
+changed inventory to a new file name (for example inventory-2026-12-15.csv),
+signs that new file, and gives the new pair to the operator. Nobody deletes
+or overwrites an old .sig file. fiach inventory sign refuses when the .sig
+file exists. A plan made with the old inventory stays tied to the old file,
+because the plan binds its SHA-256.
+
+The signature stops an edited row. It does not stop an old signed pair,
+because the custodian signed that pair too. For each case, the custodian
+writes the SHA-256 of the current inventory in the change ticket (for
+example, from "sha256sum inventory.csv"). The approver checks this value
+before approving (see the approver checks in the case steps below).
+
+The operator key, the approver key and the log key come from your team
+vault, not from the custodian.
 
 The action log and the signed people list live between cases in your
 team's encrypted per-customer store, not on the kit stick and not on the
@@ -117,10 +140,13 @@ laptop. For each case:
        fiach respond -plan plan.json -approval token.json -people people.csv -customer customer.json \
          -inventory inventory.csv -actionlog action.log -logkey log.key -head N:HASH
 
-     Before approving, the approver checks two lines that approve prints:
-     "Plan hash" must equal the value that fiach plan printed for the
-     operator (get it by phone or another channel, not from the case
-     folder), and "Evidence SHA-256" must name the finding in the report.
+     Before approving, the approver checks three lines that approve -show
+     prints: "Plan hash" must equal the value that fiach plan printed for
+     the operator (get it by phone or another channel, not from the case
+     folder), "Evidence SHA-256" must name the finding in the report, and
+     "Inventory SHA-256" must equal the value that the custodian wrote in
+     the change ticket. Refuse to approve if "Inventory SHA-256" differs:
+     the inventory may be an old signed pair.
 
   4. After each command that writes the log, copy the line "Log head: N HASH"
      into the change ticket. Verify the log again with that head:
