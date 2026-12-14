@@ -99,7 +99,19 @@ func concernLines(concerns []string) []string {
 	return lines
 }
 
+// pathOmittedNote tells the reader that Build dropped the file path. The
+// path is attacker-chosen, so the plan never shows it in part.
+const pathOmittedNote = "note: the file path is omitted to fit the plan size limit; the evidence record holds it"
+
 func renderRefusal(it Item) []string {
+	lines := refusalLines(it)
+	if it.PathOmitted {
+		lines = append(lines, pathOmittedNote)
+	}
+	return lines
+}
+
+func refusalLines(it Item) []string {
 	head := fmt.Sprintf("host %q key %q: refused (%q)", it.AssetID, it.HostKey, it.Reason)
 	switch it.Reason {
 	case "ot-or-unknown-asset":
@@ -110,6 +122,8 @@ func renderRefusal(it Item) []string {
 		return []string{head, "The collection does not match the inventory record. Take no action. Collect again from the correct host."}
 	case "target-not-exact":
 		return []string{head, "The target is not exact. Take no action. Collect again with the full process or file identity."}
+	case ReasonPlanSizeLimit:
+		return []string{head, "The file path did not fit in the plan. Take no action. Collect the file again on its own, then make a new plan."}
 	case "stop-switch":
 		return []string{head, "The stop switch is on. Take no action until the operator clears it."}
 	}

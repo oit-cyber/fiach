@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+
+	"github.com/oit-cyber/fiach/internal/oserr"
 )
 
 // ErrLocked means the lock file of the log exists: another writer holds it,
@@ -28,10 +30,17 @@ func Lock(path string) (unlock func() error, err error) {
 		return nil, fmt.Errorf("%w: lock file %q exists; a crash can leave a stale lock, which the operator removes by hand", ErrLocked, lock)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("actionlog: create lock: %w", err)
+		return nil, fmt.Errorf("actionlog: create lock %q: %w", lock, oserr.Inner(err))
 	}
 	if err := f.Close(); err != nil {
-		return nil, errors.Join(fmt.Errorf("actionlog: close lock: %w", err), os.Remove(lock))
+		return nil, errors.Join(fmt.Errorf("actionlog: close lock %q: %w", lock, oserr.Inner(err)), removeLock(lock))
 	}
-	return func() error { return os.Remove(lock) }, nil
+	return func() error { return removeLock(lock) }, nil
+}
+
+func removeLock(lock string) error {
+	if err := os.Remove(lock); err != nil {
+		return fmt.Errorf("actionlog: remove lock %q: %w", lock, oserr.Inner(err))
+	}
+	return nil
 }

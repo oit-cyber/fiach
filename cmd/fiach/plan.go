@@ -16,6 +16,7 @@ import (
 	"github.com/oit-cyber/fiach/internal/assess"
 	"github.com/oit-cyber/fiach/internal/evidence"
 	"github.com/oit-cyber/fiach/internal/ingest/velociraptor"
+	"github.com/oit-cyber/fiach/internal/oserr"
 	"github.com/oit-cyber/fiach/internal/plan"
 	"github.com/oit-cyber/fiach/internal/policy"
 	"github.com/oit-cyber/fiach/internal/trust"
@@ -215,10 +216,10 @@ func publishPlan(out string, raw []byte, logPath string, key ed25519.PrivateKey,
 		lock := actionlog.LockPath(logPath)
 		if published {
 			err = errors.Join(err, fmt.Errorf("plan is published at %q %s, but the log lock was not removed: remove %q before the next plan or respond: %w",
-				out, loggedState(len(s.Body.Items)), lock, innerError(uerr)))
+				out, loggedState(len(s.Body.Items)), lock, oserr.Inner(uerr)))
 			return
 		}
-		err = errors.Join(err, fmt.Errorf("the log lock was not removed: remove %q before the next plan or respond: %w", lock, innerError(uerr)))
+		err = errors.Join(err, fmt.Errorf("the log lock was not removed: remove %q before the next plan or respond: %w", lock, oserr.Inner(uerr)))
 	}()
 	// The existence check sits under the lock and before Open, because Open
 	// creates a missing log.
@@ -228,7 +229,7 @@ func publishPlan(out string, raw []byte, logPath string, key ed25519.PrivateKey,
 	}
 	tmp := out + ".tmp"
 	if err := writeNew(tmp, raw); err != nil {
-		return actionlog.Head{}, fmt.Errorf("write tmp file %q: %w", tmp, innerError(err))
+		return actionlog.Head{}, fmt.Errorf("write tmp file %q: %w", tmp, oserr.Inner(err))
 	}
 	if err := logProposals(logPath, key, s, at); err != nil {
 		after, afterErr := logHead(logPath, key, chain.Customer.CustomerID)
@@ -254,7 +255,7 @@ func publishPlan(out string, raw []byte, logPath string, key ed25519.PrivateKey,
 		if rerr != nil {
 			tmpState = "the tmp file is not removed"
 		}
-		return head, errors.Join(fmt.Errorf("%s but the plan is not published: %q was not written (%w); %s; %s", loggedClause(len(s.Body.Items)), out, innerError(err), noPlanFileText(len(s.Body.Items)), tmpState), rerr)
+		return head, errors.Join(fmt.Errorf("%s but the plan is not published: %q was not written (%w); %s; %s", loggedClause(len(s.Body.Items)), out, oserr.Inner(err), noPlanFileText(len(s.Body.Items)), tmpState), rerr)
 	}
 	published = true
 	state := loggedState(len(s.Body.Items))
@@ -263,24 +264,9 @@ func publishPlan(out string, raw []byte, logPath string, key ed25519.PrivateKey,
 	}
 	dir := filepath.Dir(out)
 	if err := syncDir(dir); err != nil {
-		return head, fmt.Errorf("plan is published at %q %s, but the folder sync failed for %q: %w", out, state, dir, innerError(err))
+		return head, fmt.Errorf("plan is published at %q %s, but the folder sync failed for %q: %w", out, state, dir, oserr.Inner(err))
 	}
 	return head, nil
-}
-
-// innerError drops the path from a file system error. A *os.PathError or
-// *os.LinkError prints its paths raw, and a path can hold hostile bytes. The
-// caller names the path with %q. Any other error stays as it is.
-func innerError(err error) error {
-	var pe *os.PathError
-	if errors.As(err, &pe) {
-		return pe.Err
-	}
-	var le *os.LinkError
-	if errors.As(err, &le) {
-		return le.Err
-	}
-	return err
 }
 
 // loggedState says what the log holds, for a message after the plan exists.
@@ -326,7 +312,7 @@ var removeFile = os.Remove
 // the raw path from the file system error.
 func removeTmp(tmp string) error {
 	if err := removeFile(tmp); err != nil {
-		return fmt.Errorf("removing the tmp file %q failed: %w", tmp, innerError(err))
+		return fmt.Errorf("removing the tmp file %q failed: %w", tmp, oserr.Inner(err))
 	}
 	return nil
 }
@@ -344,7 +330,7 @@ func logHead(path string, key ed25519.PrivateKey, customerID string) (_ actionlo
 		return actionlog.Head{}, fmt.Errorf("the action log %q does not exist: copy the customer's existing log into the case folder; run fiach log init only for a new customer, because a new log starts a new head chain", path)
 	}
 	if err != nil {
-		return actionlog.Head{}, fmt.Errorf("open action log: %w", err)
+		return actionlog.Head{}, fmt.Errorf("open action log %q: %w", path, oserr.Inner(err))
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
 	h, err := actionlog.Verify(f, ed25519.PublicKey(key[ed25519.SeedSize:]), actionlog.VerifyOptions{Visit: func(e actionlog.Entry) error {

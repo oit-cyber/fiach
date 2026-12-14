@@ -516,6 +516,7 @@ func FuzzRead(f *testing.F) {
 		f.Fatal(err)
 	}
 	f.Add(raw)
+	f.Add(sealBody(f, kOp, pathOmittedBody(f)))
 	f.Add([]byte{})
 	f.Add([]byte("{}\n"))
 	f.Fuzz(func(t *testing.T, data []byte) {
@@ -532,6 +533,9 @@ func FuzzRead(f *testing.F) {
 				t.Fatal("accepted a duplicate request ID")
 			}
 			seen[it.RequestID] = true
+			if it.PathOmitted && (it.Target.Kind != "file" || it.Target.FilePath != "") {
+				t.Fatal("accepted a path_omitted item with a path or a non-file target")
+			}
 		}
 	})
 }
@@ -826,28 +830,27 @@ func TestRead_FilePathLimit(t *testing.T) {
 	}
 }
 
-func TestBuild_TooLargeIsNamed(t *testing.T) {
+func TestBuild_EveryPathLongStillFits(t *testing.T) {
 	hk := asset.CollectionHostKey(hex64("1"))
-	// Eleven refused findings with the longest real path pass 1 MiB, far
-	// below MaxItems, so Build must name the size and not the item count.
-	const n = 11
-	fs := make([]detect.Finding, n)
+	// The worst case: MaxItems findings, each with the longest real path.
+	// Before issue #11, eleven such paths refused the whole plan.
+	fs := make([]detect.Finding, MaxItems)
 	for i := range fs {
-		f := finding(fmt.Sprintf("%064x", i+1), hk)
-		f.Target = detect.Target{Kind: detect.TargetFile, FilePath: strings.Repeat("a", MaxFilePathBytes), FileSHA256: hex64("c")}
-		fs[i] = f // kill-process on a file target: refused, target-not-exact
+		fs[i] = longFile(i+1, hk, detect.ActionQuarantineFile)
 	}
-	_, _, err := Build(testInput(t, itHost(t), fs...), kOp)
-	if !errors.Is(err, ErrTooLarge) {
-		t.Fatalf("err = %v, want ErrTooLarge", err)
+	raw, s, err := Build(testInput(t, itHost(t), fs...), kOp)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
 	}
-	if !strings.Contains(err.Error(), "11 findings") || !strings.Contains(err.Error(), "split them by host") {
-		t.Errorf("err = %q", err)
+	if len(raw) > MaxPlanBytes || len(s.Body.Items) != MaxItems {
+		t.Fatalf("plan is %d bytes with %d items", len(raw), len(s.Body.Items))
 	}
-	// Control: ten of them fit, so the failure above is the size and no other rule.
-	if _, _, err := Build(testInput(t, itHost(t), fs[:n-1]...), kOp); err != nil {
-		t.Fatalf("control: %v", err)
+	if n := len(omitted(s)); n < MaxItems-10 {
+		t.Errorf("%d paths omitted, want at least %d", n, MaxItems-10)
 	}
+}
+
+func TestRead_TooLargeIsNamed(t *testing.T) {
 	// Read names the same sentinel and still matches ErrMalformed.
 	if _, err := Read(make([]byte, MaxPlanBytes+1), testPeople(t)); !errors.Is(err, ErrTooLarge) || !errors.Is(err, envelope.ErrMalformed) {
 		t.Errorf("Read oversize: err = %v", err)
