@@ -49,10 +49,18 @@ func (e respondEnv) otInventory(t *testing.T) string {
 	if !strings.Contains(body, itRow) {
 		t.Fatal("the fixture inventory changed: the IT row is gone")
 	}
-	path := filepath.Join(e.dir, "inventory-ot.csv")
-	if err := os.WriteFile(path, []byte(strings.Replace(body, itRow, "WS-OFF-17,,ws-off-17.corp.example,OT,", 1)), 0o600); err != nil {
+	return e.signedVariant(t, "inventory-ot.csv", strings.Replace(body, itRow, "WS-OFF-17,,ws-off-17.corp.example,OT,", 1))
+}
+
+// signedVariant writes an inventory body into the env folder and signs it
+// with the custodian key, so a test can change a row and still pass the gate.
+func (e respondEnv) signedVariant(t *testing.T, name, body string) string {
+	t.Helper()
+	path := filepath.Join(e.dir, name)
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	signInventory(t, e.ob, path)
 	return path
 }
 
@@ -105,16 +113,16 @@ func (e respondEnv) approveArgs(planPath, inventory, key, requestID, out string)
 
 func (e respondEnv) respondArgs(planPath, token string) []string {
 	return []string{"respond", "-plan", planPath, "-approval", token, "-people", e.people, "-customer", e.customer,
-		"-inventory", fixtureInv, "-actionlog", e.actionLog, "-logkey", e.logKey, "-head", headArg(e.actionLog, e.logKey)}
+		"-inventory", e.inv, "-actionlog", e.actionLog, "-logkey", e.logKey, "-head", headArg(e.actionLog, e.logKey)}
 }
 
 // approvedIT makes the IT plan and a token that Sam signs for its first
 // needs-approval item.
 func (e respondEnv) approvedIT(t *testing.T) (plan.Signed, string) {
 	t.Helper()
-	s := e.planWith(t, fixtureInv, e.out)
+	s := e.planWith(t, e.inv, e.out)
 	token := filepath.Join(e.dir, "token.json")
-	mustRun(t, e.approveArgs(e.out, fixtureInv, e.samKey, firstNeedingApproval(t, s).RequestID, token)...)
+	mustRun(t, e.approveArgs(e.out, e.inv, e.samKey, firstNeedingApproval(t, s).RequestID, token)...)
 	return s, token
 }
 
@@ -144,13 +152,13 @@ func logKinds(t *testing.T, path string, key ed25519.PrivateKey) []actionlog.Kin
 func TestLab_ApprovedITAndRefusedOT(t *testing.T) {
 	e := newRespondEnv(t)
 	otInv := e.otInventory(t)
-	itPlan := e.planWith(t, fixtureInv, e.out)
+	itPlan := e.planWith(t, e.inv, e.out)
 	otOut := filepath.Join(e.dir, "plan-ot.json")
 	otPlan := e.planWith(t, otInv, otOut)
 	item := firstNeedingApproval(t, itPlan)
 
 	token := filepath.Join(e.dir, "token.json")
-	code, stdout, stderr := runCLI(e.approveArgs(e.out, fixtureInv, e.samKey, item.RequestID, token))
+	code, stdout, stderr := runCLI(e.approveArgs(e.out, e.inv, e.samKey, item.RequestID, token))
 	if code != exitClean {
 		t.Fatalf("approve IT: exit %d, %s", code, stderr)
 	}
@@ -212,9 +220,9 @@ func TestLab_ApprovedITAndRefusedOT(t *testing.T) {
 
 func TestApprove_RefusesOwnApproval(t *testing.T) {
 	e := newRespondEnv(t)
-	s := e.planWith(t, fixtureInv, e.out)
+	s := e.planWith(t, e.inv, e.out)
 	token := filepath.Join(e.dir, "token.json")
-	code, _, stderr := runCLI(e.approveArgs(e.out, fixtureInv, e.alexApprover, firstNeedingApproval(t, s).RequestID, token))
+	code, _, stderr := runCLI(e.approveArgs(e.out, e.inv, e.alexApprover, firstNeedingApproval(t, s).RequestID, token))
 	if code != exitError || !strings.Contains(stderr, "same person") {
 		t.Fatalf("exit %d, stderr %s", code, stderr)
 	}
@@ -225,7 +233,7 @@ func TestApprove_RefusesOwnApproval(t *testing.T) {
 
 func TestApprove_RefusesChangedFiles(t *testing.T) {
 	e := newRespondEnv(t)
-	s := e.planWith(t, fixtureInv, e.out)
+	s := e.planWith(t, e.inv, e.out)
 	id := firstNeedingApproval(t, s).RequestID
 	token := filepath.Join(e.dir, "token.json")
 	t.Run("inventory", func(t *testing.T) {
@@ -243,7 +251,7 @@ func TestApprove_RefusesChangedFiles(t *testing.T) {
 		}
 		obRun(t, append([]string{"people", "add", "-people", changed}, e.ob.person(t, "jo.key", "Jo Extra", "approver")...)...)
 		obRun(t, "people", "sign", "-people", changed, "-customer", e.customer, "-key", e.ob.path("custodian.key"))
-		args := e.approveArgs(e.out, fixtureInv, e.samKey, id, token)
+		args := e.approveArgs(e.out, e.inv, e.samKey, id, token)
 		for i, a := range args {
 			if a == "-people" {
 				args[i+1] = changed
@@ -261,13 +269,13 @@ func TestApprove_RefusesChangedFiles(t *testing.T) {
 
 func TestApprove_RefusesUnknownRequestAndLongWindow(t *testing.T) {
 	e := newRespondEnv(t)
-	s := e.planWith(t, fixtureInv, e.out)
+	s := e.planWith(t, e.inv, e.out)
 	token := filepath.Join(e.dir, "token.json")
-	args := e.approveArgs(e.out, fixtureInv, e.samKey, strings.Repeat("0", 32), token)
+	args := e.approveArgs(e.out, e.inv, e.samKey, strings.Repeat("0", 32), token)
 	if code, _, _ := runCLI(args); code != exitError {
 		t.Fatalf("unknown request: exit %d", code)
 	}
-	args = e.approveArgs(e.out, fixtureInv, e.samKey, firstNeedingApproval(t, s).RequestID, token)
+	args = e.approveArgs(e.out, e.inv, e.samKey, firstNeedingApproval(t, s).RequestID, token)
 	if code, _, _ := runCLI(append(args, "-for", "5h")); code != exitUsage {
 		t.Fatalf("5h window: exit %d", code)
 	}
@@ -294,9 +302,9 @@ func TestRespond_SecondRunRefused(t *testing.T) {
 
 func TestApprove_UsageErrors(t *testing.T) {
 	e := newRespondEnv(t)
-	s := e.planWith(t, fixtureInv, e.out)
+	s := e.planWith(t, e.inv, e.out)
 	token := filepath.Join(e.dir, "token.json")
-	base := e.approveArgs(e.out, fixtureInv, e.samKey, firstNeedingApproval(t, s).RequestID, token)
+	base := e.approveArgs(e.out, e.inv, e.samKey, firstNeedingApproval(t, s).RequestID, token)
 	for i := 1; i < len(base); i += 2 {
 		t.Run("no "+base[i], func(t *testing.T) {
 			args := append(append([]string{}, base[:i]...), base[i+2:]...)
@@ -339,7 +347,7 @@ func TestRespond_UsageErrors(t *testing.T) {
 
 func (e respondEnv) showArgs(requestID string) []string {
 	return []string{"approve", "-show", "-plan", e.out, "-people", e.people, "-customer", e.customer,
-		"-inventory", fixtureInv, "-request", requestID}
+		"-inventory", e.inv, "-request", requestID}
 }
 
 func dirNames(t *testing.T, dir string) []string {
@@ -358,7 +366,7 @@ func dirNames(t *testing.T, dir string) []string {
 // -show lets the approver read the item before any key is chosen.
 func TestApprove_ShowPrintsAndWritesNothing(t *testing.T) {
 	e := newRespondEnv(t)
-	s := e.planWith(t, fixtureInv, e.out)
+	s := e.planWith(t, e.inv, e.out)
 	item := firstNeedingApproval(t, s)
 	before := dirNames(t, e.dir)
 	code, stdout, stderr := runCLI(e.showArgs(item.RequestID))
@@ -377,7 +385,7 @@ func TestApprove_ShowPrintsAndWritesNothing(t *testing.T) {
 
 func TestApprove_ShowRefusesSigningFlags(t *testing.T) {
 	e := newRespondEnv(t)
-	s := e.planWith(t, fixtureInv, e.out)
+	s := e.planWith(t, e.inv, e.out)
 	id := firstNeedingApproval(t, s).RequestID
 	for name, extra := range map[string][]string{
 		"key":    {"-key", e.samKey},
@@ -395,7 +403,7 @@ func TestApprove_ShowRefusesSigningFlags(t *testing.T) {
 
 func TestApprove_ShowStillRefuses(t *testing.T) {
 	e := newRespondEnv(t)
-	s := e.planWith(t, fixtureInv, e.out)
+	s := e.planWith(t, e.inv, e.out)
 	id := firstNeedingApproval(t, s).RequestID
 	args := e.showArgs(id)
 	for i, a := range args {
@@ -411,7 +419,7 @@ func TestApprove_ShowStillRefuses(t *testing.T) {
 // A mismatch must show both values, so the approver can see which file is wrong.
 func TestApprove_MismatchPrintsBothHashes(t *testing.T) {
 	e := newRespondEnv(t)
-	s := e.planWith(t, fixtureInv, e.out)
+	s := e.planWith(t, e.inv, e.out)
 	id := firstNeedingApproval(t, s).RequestID
 	other := e.otInventory(t)
 	code, _, stderr := runCLI(e.approveArgs(e.out, other, e.samKey, id, filepath.Join(e.dir, "token.json")))
@@ -434,10 +442,7 @@ func TestApprove_RefusesUnverifiedHost(t *testing.T) {
 	if !strings.Contains(body, goodID) {
 		t.Fatal("the fixture inventory changed: the host_id is gone")
 	}
-	inv := filepath.Join(e.dir, "inventory-mismatch.csv")
-	if err := os.WriteFile(inv, []byte(strings.Replace(body, goodID, "11111111-2222-4333-8444-555555555555", 1)), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	inv := e.signedVariant(t, "inventory-mismatch.csv", strings.Replace(body, goodID, "11111111-2222-4333-8444-555555555555", 1))
 	s := e.planWith(t, inv, e.out)
 	token := filepath.Join(e.dir, "token.json")
 	for _, it := range s.Body.Items {
@@ -463,8 +468,8 @@ func TestApprove_RefusesUnverifiedHost(t *testing.T) {
 	// fixture inventory makes signs. So the refusals above come from the
 	// unverified host, and not from the key, the people list or the plan.
 	goodPlan := filepath.Join(e.dir, "plan-fixture.json")
-	good := e.planWith(t, fixtureInv, goodPlan)
-	code, _, stderr := runCLI(e.approveArgs(goodPlan, fixtureInv, e.samKey, firstNeedingApproval(t, good).RequestID, token))
+	good := e.planWith(t, e.inv, goodPlan)
+	code, _, stderr := runCLI(e.approveArgs(goodPlan, e.inv, e.samKey, firstNeedingApproval(t, good).RequestID, token))
 	if code != exitClean {
 		t.Fatalf("control: exit %d, stderr %s", code, stderr)
 	}
@@ -494,11 +499,11 @@ func (e respondEnv) tokenWindow(t *testing.T, s plan.Signed, requestID, path str
 // accepts. The limit is inclusive: 4h passes and 4h1s is a usage error.
 func TestApprove_WindowLimitsAndDefault(t *testing.T) {
 	e := newRespondEnv(t)
-	s := e.planWith(t, fixtureInv, e.out)
+	s := e.planWith(t, e.inv, e.out)
 	id := firstNeedingApproval(t, s).RequestID
 
 	def := filepath.Join(e.dir, "token-default.json")
-	if code, _, stderr := runCLI(e.approveArgs(e.out, fixtureInv, e.samKey, id, def)); code != exitClean {
+	if code, _, stderr := runCLI(e.approveArgs(e.out, e.inv, e.samKey, id, def)); code != exitClean {
 		t.Fatalf("default window: exit %d, stderr %s", code, stderr)
 	}
 	if got := e.tokenWindow(t, s, id, def); got != time.Hour {
@@ -506,7 +511,7 @@ func TestApprove_WindowLimitsAndDefault(t *testing.T) {
 	}
 
 	limit := filepath.Join(e.dir, "token-4h.json")
-	if code, _, stderr := runCLI(append(e.approveArgs(e.out, fixtureInv, e.samKey, id, limit), "-for", "4h")); code != exitClean {
+	if code, _, stderr := runCLI(append(e.approveArgs(e.out, e.inv, e.samKey, id, limit), "-for", "4h")); code != exitClean {
 		t.Fatalf("-for 4h: exit %d, stderr %s", code, stderr)
 	}
 	if got := e.tokenWindow(t, s, id, limit); got != 4*time.Hour {
@@ -514,7 +519,7 @@ func TestApprove_WindowLimitsAndDefault(t *testing.T) {
 	}
 
 	over := filepath.Join(e.dir, "token-4h1s.json")
-	if code, _, _ := runCLI(append(e.approveArgs(e.out, fixtureInv, e.samKey, id, over), "-for", "4h1s")); code != exitUsage {
+	if code, _, _ := runCLI(append(e.approveArgs(e.out, e.inv, e.samKey, id, over), "-for", "4h1s")); code != exitUsage {
 		t.Fatalf("-for 4h1s: exit %d, want %d", code, exitUsage)
 	}
 	if _, err := os.Lstat(over); err == nil {
@@ -526,15 +531,15 @@ func TestApprove_WindowLimitsAndDefault(t *testing.T) {
 // second run uses another window, so that a replaced file would differ.
 func TestApprove_SecondRunRefusesExistingOut(t *testing.T) {
 	e := newRespondEnv(t)
-	s := e.planWith(t, fixtureInv, e.out)
+	s := e.planWith(t, e.inv, e.out)
 	id := firstNeedingApproval(t, s).RequestID
 	token := filepath.Join(e.dir, "token.json")
-	if code, _, stderr := runCLI(e.approveArgs(e.out, fixtureInv, e.samKey, id, token)); code != exitClean {
+	if code, _, stderr := runCLI(e.approveArgs(e.out, e.inv, e.samKey, id, token)); code != exitClean {
 		t.Fatalf("first approve: exit %d, stderr %s", code, stderr)
 	}
 	first := readFile(t, token)
 
-	code, _, stderr := runCLI(append(e.approveArgs(e.out, fixtureInv, e.samKey, id, token), "-for", "2h"))
+	code, _, stderr := runCLI(append(e.approveArgs(e.out, e.inv, e.samKey, id, token), "-for", "2h"))
 	if code != exitError {
 		t.Fatalf("second approve: exit %d, want %d", code, exitError)
 	}
@@ -552,7 +557,7 @@ func TestApprove_SecondRunRefusesExistingOut(t *testing.T) {
 // path, so the test watches the log file next to the plan as a stand-in.
 func TestApprove_LeavesLogUnchanged(t *testing.T) {
 	e := newRespondEnv(t)
-	s := e.planWith(t, fixtureInv, e.out)
+	s := e.planWith(t, e.inv, e.out)
 	id := firstNeedingApproval(t, s).RequestID
 	before := readFile(t, e.actionLog)
 	if len(before) == 0 {
@@ -560,7 +565,7 @@ func TestApprove_LeavesLogUnchanged(t *testing.T) {
 	}
 
 	token := filepath.Join(e.dir, "token.json")
-	if code, _, stderr := runCLI(e.approveArgs(e.out, fixtureInv, e.samKey, id, token)); code != exitClean {
+	if code, _, stderr := runCLI(e.approveArgs(e.out, e.inv, e.samKey, id, token)); code != exitClean {
 		t.Fatalf("approve: exit %d, stderr %s", code, stderr)
 	}
 	if !bytes.Equal(before, readFile(t, e.actionLog)) {
@@ -579,7 +584,7 @@ func TestApprove_LeavesLogUnchanged(t *testing.T) {
 // omit.
 func TestApprove_ShowOmitsReason(t *testing.T) {
 	e := newRespondEnv(t)
-	s := e.planWith(t, fixtureInv, e.out)
+	s := e.planWith(t, e.inv, e.out)
 	item := firstNeedingApproval(t, s)
 	if item.Reason == "" {
 		t.Fatal("control: the item has no reason, so the check proves nothing")
@@ -595,8 +600,9 @@ func TestApprove_ShowOmitsReason(t *testing.T) {
 
 // otherCustomer makes a second chain: the same people bytes under a record for
 // another customer. The people hash is the same, so only the customer fields
-// can tell the two chains apart. It returns the paths of the record and the list.
-func (e respondEnv) otherCustomer(t *testing.T) (customer, people string) {
+// can tell the two chains apart. It returns the paths of the record, the list
+// and a copy of the fixture inventory that the same custodian signed for it.
+func (e respondEnv) otherCustomer(t *testing.T) (customer, people, inv string) {
 	t.Helper()
 	customer = e.ob.path("customer-b.json")
 	people = e.ob.path("people-b.csv")
@@ -609,7 +615,12 @@ func (e respondEnv) otherCustomer(t *testing.T) (customer, people string) {
 		t.Fatal(err)
 	}
 	obRun(t, "people", "sign", "-people", people, "-customer", customer, "-key", e.ob.path("custodian.key"))
-	return customer, people
+	inv = e.ob.path("inventory-b.csv")
+	if err := os.WriteFile(inv, readFile(t, fixtureInv), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	obRun(t, "inventory", "sign", "-inventory", inv, "-customer", customer, "-key", e.ob.path("custodian.key"))
+	return customer, people, inv
 }
 
 // withFlag returns args with the value of flag replaced.
@@ -629,8 +640,8 @@ func withFlag(t *testing.T, args []string, flag, value string) []string {
 func TestRespond_RefusesOtherCustomer(t *testing.T) {
 	e := newRespondEnv(t)
 	_, token := e.approvedIT(t)
-	customerB, peopleB := e.otherCustomer(t)
-	argsB := withFlag(t, withFlag(t, e.respondArgs(e.out, token), "-customer", customerB), "-people", peopleB)
+	customerB, peopleB, invB := e.otherCustomer(t)
+	argsB := withFlag(t, withFlag(t, withFlag(t, e.respondArgs(e.out, token), "-customer", customerB), "-people", peopleB), "-inventory", invB)
 
 	before := readFile(t, e.actionLog)
 	code, _, stderr := runCLI(argsB)
@@ -641,7 +652,7 @@ func TestRespond_RefusesOtherCustomer(t *testing.T) {
 		t.Fatal("the refused run changed the log")
 	}
 	// approve -show and approve refuse the same plan for the other customer.
-	if code, _, stderr := runCLI(withFlag(t, withFlag(t, e.showArgs(firstNeedingApproval(t, e.readPlan(t, e.out)).RequestID), "-customer", customerB), "-people", peopleB)); code != exitError || !strings.Contains(stderr, "customer_id") {
+	if code, _, stderr := runCLI(withFlag(t, withFlag(t, withFlag(t, e.showArgs(firstNeedingApproval(t, e.readPlan(t, e.out)).RequestID), "-customer", customerB), "-people", peopleB), "-inventory", invB)); code != exitError || !strings.Contains(stderr, "customer_id") {
 		t.Fatalf("approve -show: exit %d, stderr %s", code, stderr)
 	}
 	// Positive control: the same files with the right customer run, so the
@@ -653,14 +664,14 @@ func TestRespond_RefusesOtherCustomer(t *testing.T) {
 
 func TestApprove_RefusesUnsignedPeople(t *testing.T) {
 	e := newRespondEnv(t)
-	s := e.planWith(t, fixtureInv, e.out)
+	s := e.planWith(t, e.inv, e.out)
 	id := firstNeedingApproval(t, s).RequestID
 	token := filepath.Join(e.dir, "token.json")
 	if err := os.Remove(e.people + ".sig"); err != nil {
 		t.Fatal(err)
 	}
 	for name, args := range map[string][]string{
-		"approve":      e.approveArgs(e.out, fixtureInv, e.samKey, id, token),
+		"approve":      e.approveArgs(e.out, e.inv, e.samKey, id, token),
 		"approve show": e.showArgs(id),
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -678,8 +689,8 @@ func TestApprove_RefusesUnsignedPeople(t *testing.T) {
 	}
 	// Positive control: with the signature back, the same command signs.
 	e2 := newRespondEnv(t)
-	s2 := e2.planWith(t, fixtureInv, e2.out)
-	mustRun(t, e2.approveArgs(e2.out, fixtureInv, e2.samKey, firstNeedingApproval(t, s2).RequestID, filepath.Join(e2.dir, "token.json"))...)
+	s2 := e2.planWith(t, e2.inv, e2.out)
+	mustRun(t, e2.approveArgs(e2.out, e2.inv, e2.samKey, firstNeedingApproval(t, s2).RequestID, filepath.Join(e2.dir, "token.json"))...)
 }
 
 // failingSink fails every send.

@@ -32,7 +32,7 @@ func parseRespondFlags(args []string, stderr io.Writer) (respondFlags, error) {
 	fs.StringVar(&f.approval, "approval", "", "approval token file")
 	fs.StringVar(&f.people, "people", "", "people list")
 	fs.StringVar(&f.customer, "customer", "", "customer record (its .sig file sits beside it)")
-	fs.StringVar(&f.inventory, "inventory", "", "inventory CSV (version 2)")
+	fs.StringVar(&f.inventory, "inventory", "", "inventory CSV (version 2); INV.sig must sit beside it")
 	fs.StringVar(&f.actionLog, "actionlog", "", "action log file")
 	fs.StringVar(&f.logKey, "logkey", "", "action log key file")
 	var head string
@@ -79,11 +79,7 @@ func runRespond(args []string, stdout, stderr io.Writer, now func() time.Time) (
 	if err != nil {
 		return exitError, err
 	}
-	invBytes, err := readInventory(f.inventory)
-	if err != nil {
-		return exitError, err
-	}
-	inv, err := parseInventory(invBytes, "respond", stderr)
+	inv, err := loadSignedInventory(f.inventory, chain.Customer)
 	if err != nil {
 		return exitError, err
 	}

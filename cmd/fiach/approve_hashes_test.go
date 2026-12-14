@@ -15,7 +15,7 @@ import (
 // operator, who gives it by another route.
 func TestApprove_PrintsBoundHashes(t *testing.T) {
 	e := newRespondEnv(t)
-	s := e.planWith(t, fixtureInv, e.out)
+	s := e.planWith(t, e.inv, e.out)
 	item := firstNeedingApproval(t, s)
 	block := `Customer: "Acme Water" (acme-water)` + "\n" +
 		"Plan hash: " + s.Hash + "\n" +
@@ -24,7 +24,7 @@ func TestApprove_PrintsBoundHashes(t *testing.T) {
 
 	for name, args := range map[string][]string{
 		"show": e.showArgs(item.RequestID),
-		"sign": e.approveArgs(e.out, fixtureInv, e.samKey, item.RequestID, filepath.Join(e.dir, "token.json")),
+		"sign": e.approveArgs(e.out, e.inv, e.samKey, item.RequestID, filepath.Join(e.dir, "token.json")),
 	} {
 		code, stdout, stderr := runCLI(args)
 		if code != exitClean {

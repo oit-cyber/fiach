@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/oit-cyber/fiach/internal/approval"
+	"github.com/oit-cyber/fiach/internal/asset"
 	"github.com/oit-cyber/fiach/internal/release"
 	"github.com/oit-cyber/fiach/internal/trust"
 )
@@ -61,6 +62,17 @@ func loadRecord(customerPath string) (trust.Record, string, error) {
 		return trust.Record{}, "", err
 	}
 	return trust.LoadRecord(raw, sig, key)
+}
+
+// loadSignedInventory reads the inventory and its .sig once each and returns
+// the inventory only when the custodian signed exactly these bytes. plan,
+// approve and respond use it, so an operator cannot change an OT row to IT.
+func loadSignedInventory(path string, rec trust.Record) (*asset.Inventory, error) {
+	data, sig, err := readSigned(path, asset.MaxInventoryBytes, "inventory")
+	if err != nil {
+		return nil, err
+	}
+	return trust.LoadInventory(data, sig, rec)
 }
 
 // loadChain runs the whole trust chain for a people list and its customer
