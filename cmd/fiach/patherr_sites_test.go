@@ -232,3 +232,34 @@ func TestPeopleAdd_SignatureCheckEscapesPath(t *testing.T) {
 		t.Errorf("%q does not name %s", stderr, strconv.Quote(list+".sig"))
 	}
 }
+
+// readLimited reads the plan and the token for plan, approve and respond.
+// Its open and read errors must name the path with %q only.
+func TestReadLimited_PathErrorsEscapePaths(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "a\nb\u202ec")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range map[string]struct {
+		path   string
+		target error
+	}{
+		"open": {filepath.Join(dir, "missing.json"), fs.ErrNotExist},
+		"read": {dir, syscall.EISDIR}, // a folder opens, then the read fails
+	} {
+		_, err := readLimited(c.path, 1<<10, "plan")
+		if err == nil {
+			t.Fatalf("%s: no error", name)
+		}
+		msg := err.Error()
+		if strings.Contains(msg, "a\nb") || strings.ContainsRune(msg, '\u202e') {
+			t.Errorf("%s: raw path in %q", name, msg)
+		}
+		if !strings.Contains(msg, strconv.Quote(c.path)) {
+			t.Errorf("%s: %q does not name %s", name, msg, strconv.Quote(c.path))
+		}
+		if !errors.Is(err, c.target) {
+			t.Errorf("%s: errors.Is(%v) = false for %q", name, c.target, msg)
+		}
+	}
+}

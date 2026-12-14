@@ -13,6 +13,7 @@ import (
 
 	"github.com/oit-cyber/fiach/internal/actionlog"
 	"github.com/oit-cyber/fiach/internal/approval"
+	"github.com/oit-cyber/fiach/internal/oserr"
 	"github.com/oit-cyber/fiach/internal/plan"
 )
 
@@ -182,12 +183,12 @@ func writef(w io.Writer, format string, a ...any) error {
 func readLimited(path string, limit int64, what string) (_ []byte, err error) {
 	f, err := os.Open(path) //nolint:gosec // G304: the operator names the file.
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", what, err)
+		return nil, fmt.Errorf("read %s %q: %w", what, path, oserr.Inner(err))
 	}
-	defer func() { err = errors.Join(err, f.Close()) }()
+	defer func() { err = errors.Join(err, oserr.Inner(f.Close())) }()
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", what, err)
+		return nil, fmt.Errorf("read %s %q: %w", what, path, oserr.Inner(err))
 	}
 	if int64(len(data)) > limit {
 		return nil, fmt.Errorf("%s exceeds %d bytes", what, limit)
