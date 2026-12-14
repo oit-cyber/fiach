@@ -85,8 +85,12 @@ func runRespond(args []string, stdout, stderr io.Writer, now func() time.Time) (
 		LogPath: f.actionLog, LogKey: logKey, Sink: respondSink, Now: func() time.Time { return now().UTC() },
 	})
 	if err != nil {
-		// A failed run may have changed the log. Print the head first, so the
-		// operator can record it.
+		// A failed run may have changed the log. Print the checked hashes and
+		// the head, so the operator can find the intent entry and record it.
+		// Execute sets RequestID only after it writes that entry.
+		if out.RequestID != "" {
+			err = errors.Join(err, writeCheckedHashes(stdout, chain.People.SHA256(), inv.SHA256(), out.RequestID))
+		}
 		if errors.Is(err, respond.ErrSinkFailed) && out.Delivery == respond.DeliveryUnknown {
 			err = errors.Join(err, writef(stdout, "The action may have reached the host: check the host before any retry.\n"))
 		}

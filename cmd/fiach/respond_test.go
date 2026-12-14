@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -765,5 +766,67 @@ func TestFinishRespond_PrintsHeadOnInvalidDelivery(t *testing.T) {
 	code, err = finishRespond(&out, respond.Outcome{Delivery: respond.DeliveryNotSent, Head: head})
 	if code != exitClean || err != nil || !strings.Contains(out.String(), "Log head: 3 ") {
 		t.Errorf("control: code = %d, err = %v, stdout = %q", code, err, out.String())
+	}
+}
+
+// intentRequestID returns the request ID in the intent entry of a log.
+func intentRequestID(t *testing.T, path string, key ed25519.PrivateKey) string {
+	t.Helper()
+	f, err := os.Open(path) //nolint:gosec // G304: a path the test builds.
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := f.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	var id string
+	_, err = actionlog.Verify(f, ed25519.PublicKey(key[ed25519.SeedSize:]), actionlog.VerifyOptions{Visit: func(e actionlog.Entry) error {
+		if e.Kind != actionlog.KindIntent {
+			return nil
+		}
+		var p respond.Intent
+		if err := json.Unmarshal(e.Payload, &p); err != nil {
+			return err
+		}
+		id = p.RequestID
+		return nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// A run that fails at the sink has already written an intent entry. The
+// operator needs the checked hashes and the request ID to find that entry.
+func TestRespond_SinkFailurePrintsHashes(t *testing.T) {
+	e := newRespondEnv(t)
+	s, token := e.approvedIT(t)
+	old := respondSink
+	respondSink = failingSink{}
+	t.Cleanup(func() { respondSink = old })
+
+	code, stdout, stderr := runCLI(e.respondArgs(e.out, token))
+	if code != exitError || !strings.Contains(stderr, "the sink failed") {
+		t.Fatalf("exit %d, stderr %s", code, stderr)
+	}
+	logKey, err := actionlog.LoadKey(e.logKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := intentRequestID(t, e.actionLog, logKey)
+	if id == "" || id != firstNeedingApproval(t, s).RequestID {
+		t.Fatalf("intent request ID %q, plan item %q", id, firstNeedingApproval(t, s).RequestID)
+	}
+	header := "People list SHA-256: " + s.Body.PeopleSHA256 + "\n" +
+		"Inventory SHA-256: " + s.Body.InventorySHA256 + "\n" +
+		"Request: " + id + "\n"
+	if !strings.HasPrefix(stdout, header) {
+		t.Fatalf("stdout does not start with the checked hashes:\nwant prefix %q\ngot %q", header, stdout)
+	}
+	if !strings.Contains(stdout, "The action may have reached the host") {
+		t.Errorf("stdout lacks the unknown-delivery warning: %q", stdout)
 	}
 }
