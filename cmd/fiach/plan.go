@@ -34,6 +34,8 @@ type planFlags struct {
 	people, customer, key, actionLog     string
 	logKey, out                          string
 	maxZipBytes                          int64
+	// checkpoint is the log head from the change ticket.
+	checkpoint actionlog.Head
 }
 
 func parsePlanFlags(args []string, stderr io.Writer) (planFlags, error) {
@@ -50,6 +52,8 @@ func parsePlanFlags(args []string, stderr io.Writer) (planFlags, error) {
 	fs.StringVar(&f.actionLog, "actionlog", "", "action log file")
 	fs.StringVar(&f.logKey, "logkey", "", "action log key file")
 	fs.StringVar(&f.out, "out", "", "plan file to create")
+	var head string
+	fs.StringVar(&head, "head", "", "log head N:HASH from the change ticket; the log must hold it")
 	fs.Int64Var(&f.maxZipBytes, "max-zip-bytes", 1<<30, "largest zip the evidence store accepts")
 	if err := fs.Parse(args); err != nil {
 		return f, fmt.Errorf("%w: %w", errUsage, err)
@@ -58,13 +62,18 @@ func parsePlanFlags(args []string, stderr io.Writer) (planFlags, error) {
 	case fs.NArg() != 0:
 		return f, fmt.Errorf("%w: unexpected argument", errUsage)
 	case f.evidence == "" || f.zipSHA == "" || f.assetID == "" || f.inventory == "" || f.people == "" || f.customer == "" ||
-		f.key == "" || f.actionLog == "" || f.logKey == "" || f.out == "":
-		return f, fmt.Errorf("%w: -evidence, -zip-sha256, -asset-id, -inventory, -people, -customer, -key, -actionlog, -logkey and -out are required", errUsage)
+		f.key == "" || f.actionLog == "" || f.logKey == "" || f.out == "" || head == "":
+		return f, fmt.Errorf("%w: -evidence, -zip-sha256, -asset-id, -inventory, -people, -customer, -key, -actionlog, -logkey, -out and -head are required", errUsage)
 	case !evidence.IsSHA256Hex(f.zipSHA):
 		return f, fmt.Errorf("%w: -zip-sha256 is not 64 lowercase hex characters", errUsage)
 	case f.maxZipBytes <= 0:
 		return f, fmt.Errorf("%w: -max-zip-bytes must be positive", errUsage)
 	}
+	cp, err := parseHead(head)
+	if err != nil {
+		return f, err
+	}
+	f.checkpoint = cp
 	return f, nil
 }
 
@@ -161,7 +170,7 @@ func runPlan(args []string, stdout, stderr io.Writer, now func() time.Time) (int
 	if err != nil {
 		return exitError, err
 	}
-	head, err := publishPlan(f.out, raw, f.actionLog, logKey, chain, signed, at)
+	head, err := publishPlan(f.out, raw, f.actionLog, f.checkpoint, logKey, chain, signed, at)
 	if err != nil {
 		// Proposals may be in the log even when the run failed. Print the
 		// head first, so the operator can record it.
@@ -202,7 +211,9 @@ func runPlan(args []string, stdout, stderr io.Writer, now func() time.Time) (int
 // proposal. On an error after the proposals are logged, it returns that head
 // too. It never writes an init entry: the log must exist and start with
 // the init entry for the customer.
-func publishPlan(out string, raw []byte, logPath string, key ed25519.PrivateKey, chain trust.Chain, s plan.Signed, at time.Time) (_ actionlog.Head, err error) {
+// checkpoint is the head from the change ticket: the log must hold it, so a
+// log cut back or replaced since the ticket is refused before any write.
+func publishPlan(out string, raw []byte, logPath string, checkpoint actionlog.Head, key ed25519.PrivateKey, chain trust.Chain, s plan.Signed, at time.Time) (_ actionlog.Head, err error) {
 	// Before any write, so a refused lock leaves no tmp file. The lock stops
 	// respond or another plan from appending between the counts.
 	unlock, err := lockLog(logPath)
@@ -225,7 +236,7 @@ func publishPlan(out string, raw []byte, logPath string, key ed25519.PrivateKey,
 	}()
 	// The existence check sits under the lock and before Open, because Open
 	// creates a missing log.
-	before, err := logHead(logPath, key, chain.Customer.CustomerID)
+	before, err := logHead(logPath, key, chain.Customer.CustomerID, checkpoint)
 	if err != nil {
 		return actionlog.Head{}, err
 	}
@@ -234,7 +245,7 @@ func publishPlan(out string, raw []byte, logPath string, key ed25519.PrivateKey,
 		return actionlog.Head{}, fmt.Errorf("write tmp file %q: %w", tmp, oserr.Inner(err))
 	}
 	if err := logProposals(logPath, key, s, at); err != nil {
-		after, afterErr := logHead(logPath, key, chain.Customer.CustomerID)
+		after, afterErr := logHead(logPath, key, chain.Customer.CustomerID, checkpoint)
 		count := loggedCount(before.Seq, after.Seq, afterErr, len(s.Body.Items))
 		// The log changed, so the caller needs the head to record it.
 		var changed actionlog.Head
@@ -245,7 +256,7 @@ func publishPlan(out string, raw []byte, logPath string, key ed25519.PrivateKey,
 			fmt.Errorf("proposals not fully logged (%s); no plan written: %w", count, err),
 			afterErr, removeTmp(tmp))
 	}
-	head, err := logHead(logPath, key, chain.Customer.CustomerID)
+	head, err := logHead(logPath, key, chain.Customer.CustomerID, checkpoint)
 	if err != nil {
 		return actionlog.Head{}, errors.Join(fmt.Errorf("%s but the log does not verify afterwards; no plan written: %w", loggedClause(len(s.Body.Items)), err), removeTmp(tmp))
 	}
@@ -326,7 +337,7 @@ var lockLog = actionlog.Lock
 // log must exist and start with the init entry for the customer: plan never
 // makes a log and never writes an init entry. Head.Seq is the number of
 // entries, because the sequence starts at 1 and has no gaps.
-func logHead(path string, key ed25519.PrivateKey, customerID string) (_ actionlog.Head, err error) {
+func logHead(path string, key ed25519.PrivateKey, customerID string, checkpoint actionlog.Head) (_ actionlog.Head, err error) {
 	f, err := os.Open(path) //nolint:gosec // G304: the operator's log path.
 	if errors.Is(err, os.ErrNotExist) {
 		return actionlog.Head{}, fmt.Errorf("the action log %q does not exist: copy the customer's existing log into the case folder; run fiach log init only for a new customer, because a new log starts a new head chain", path)
@@ -335,19 +346,35 @@ func logHead(path string, key ed25519.PrivateKey, customerID string) (_ actionlo
 		return actionlog.Head{}, fmt.Errorf("open action log %q: %w", path, oserr.Inner(err))
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
-	h, err := actionlog.Verify(f, ed25519.PublicKey(key[ed25519.SeedSize:]), actionlog.VerifyOptions{Visit: func(e actionlog.Entry) error {
+	r := &countingReader{r: f}
+	h, err := actionlog.Verify(r, ed25519.PublicKey(key[ed25519.SeedSize:]), actionlog.VerifyOptions{Checkpoint: checkpoint, Visit: func(e actionlog.Entry) error {
 		if e.Seq != 1 {
 			return nil
 		}
 		return trust.CheckInit(e, customerID)
 	}})
-	if err != nil {
+	// An empty log holds no checkpoint either; name the plainer fault. Only
+	// zero bytes means empty: a wrong hash at seq 1 also leaves h at zero.
+	empty := r.n == 0
+	if err != nil && (!empty || !errors.Is(err, actionlog.ErrCheckpointMissing)) {
 		return actionlog.Head{}, fmt.Errorf("action log does not verify: %w", err)
 	}
-	if h.Seq == 0 {
+	if empty || h.Seq == 0 {
 		return actionlog.Head{}, fmt.Errorf("action log does not verify: %w: the log has no entry", trust.ErrLogInit)
 	}
 	return h, nil
+}
+
+// countingReader counts the bytes read through it.
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
 }
 
 // loggedCount words how many of total proposals reached the log. It says

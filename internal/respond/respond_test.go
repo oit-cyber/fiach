@@ -169,6 +169,7 @@ func finish(t *testing.T, people *approval.People, inv *asset.Inventory, raw []b
 			t.Fatal(err)
 		}
 	}
+
 	it := signed.Body.Items[0]
 	_, req, err := signed.Request(it.RequestID)
 	if err != nil {
@@ -179,14 +180,28 @@ func finish(t *testing.T, people *approval.People, inv *asset.Inventory, raw []b
 		t.Fatal(err)
 	}
 	sink := &counting{inner: DryRunSink{}}
-	return &fixture{
+	fx := &fixture{
 		cfg: Config{
 			Plan: raw, Token: tok, People: people, Inventory: inv,
 			CustomerID: signed.Body.CustomerID, CustomerSHA256: signed.Body.CustomerSHA256,
-			LogPath: logPath, LogKey: kLog, Sink: sink, Now: fixedClock(now),
+			// With no log, any well-formed head: the missing log is refused first.
+			LogPath: logPath, Checkpoint: actionlog.Head{Seq: 1, Hash: hex64("0")}, LogKey: kLog, Sink: sink, Now: fixedClock(now),
 		},
 		sink: sink, item: it, signed: signed, req: req,
 	}
+	if withProposals {
+		pinHead(t, &fx.cfg) // the head that the change ticket holds after plan
+	}
+	return fx
+}
+
+// pinHead sets the checkpoint to the head of the log as it is now, as the
+// change ticket would hold it. Tests that write their own log call it.
+func pinHead(t *testing.T, cfg *Config) {
+	t.Helper()
+	es := readLog(t, cfg.LogPath)
+	last := es[len(es)-1]
+	cfg.Checkpoint = actionlog.Head{Seq: last.Seq, Hash: last.Hash}
 }
 
 func readLog(t *testing.T, path string) []actionlog.Entry {
@@ -295,6 +310,7 @@ func TestExecute_NoProposalRefused(t *testing.T) {
 	if err := l.Close(); err != nil {
 		t.Fatal(err)
 	}
+	pinHead(t, &other.cfg)
 	if _, err := Execute(context.Background(), other.cfg); !errors.Is(err, ErrNoProposal) {
 		t.Fatalf("other proposal: err = %v, want ErrNoProposal", err)
 	}
@@ -661,6 +677,7 @@ func TestExecute_ProposalMustMatchPlanAndVerdict(t *testing.T) {
 			if err := l.Close(); err != nil {
 				t.Fatal(err)
 			}
+			pinHead(t, &fx.cfg)
 			if _, err := Execute(context.Background(), fx.cfg); !errors.Is(err, ErrNoProposal) {
 				t.Fatalf("err = %v, want ErrNoProposal", err)
 			}
@@ -697,10 +714,10 @@ func TestScanLog_SkipsInitAtSeqOne(t *testing.T) {
 		t.Fatal(err)
 	}
 	pub := ed25519.PublicKey(k[ed25519.SeedSize:])
-	if err := scanLog(bytes.NewReader(b), pub, "acme-water", "r1", "h1"); err != nil {
+	if err := scanLog(bytes.NewReader(b), pub, actionlog.Head{}, "acme-water", "r1", "h1"); err != nil {
 		t.Fatalf("control: scanLog after init: %v", err)
 	}
-	if err := scanLog(bytes.NewReader(b), pub, "acme-water", "r2", "h1"); !errors.Is(err, ErrNoProposal) {
+	if err := scanLog(bytes.NewReader(b), pub, actionlog.Head{}, "acme-water", "r2", "h1"); !errors.Is(err, ErrNoProposal) {
 		t.Fatalf("unknown request: err = %v, want ErrNoProposal", err)
 	}
 }
@@ -723,6 +740,7 @@ func logWithout(t *testing.T, base *fixture, first func(*actionlog.Log)) *fixtur
 	if err := l.Close(); err != nil {
 		t.Fatal(err)
 	}
+	pinHead(t, &fx.cfg)
 	return fx
 }
 

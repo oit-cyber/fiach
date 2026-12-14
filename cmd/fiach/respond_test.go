@@ -105,7 +105,7 @@ func (e respondEnv) approveArgs(planPath, inventory, key, requestID, out string)
 
 func (e respondEnv) respondArgs(planPath, token string) []string {
 	return []string{"respond", "-plan", planPath, "-approval", token, "-people", e.people, "-customer", e.customer,
-		"-inventory", fixtureInv, "-actionlog", e.actionLog, "-logkey", e.logKey}
+		"-inventory", fixtureInv, "-actionlog", e.actionLog, "-logkey", e.logKey, "-head", headArg(e.actionLog, e.logKey)}
 }
 
 // approvedIT makes the IT plan and a token that Sam signs for its first

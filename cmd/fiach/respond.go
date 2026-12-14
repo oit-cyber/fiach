@@ -20,6 +20,8 @@ var respondSink respond.Sink = respond.DryRunSink{}
 
 type respondFlags struct {
 	plan, approval, people, customer, inventory, actionLog, logKey string
+	// checkpoint is the log head from the change ticket.
+	checkpoint actionlog.Head
 }
 
 func parseRespondFlags(args []string, stderr io.Writer) (respondFlags, error) {
@@ -33,15 +35,22 @@ func parseRespondFlags(args []string, stderr io.Writer) (respondFlags, error) {
 	fs.StringVar(&f.inventory, "inventory", "", "inventory CSV (version 2)")
 	fs.StringVar(&f.actionLog, "actionlog", "", "action log file")
 	fs.StringVar(&f.logKey, "logkey", "", "action log key file")
+	var head string
+	fs.StringVar(&head, "head", "", "log head N:HASH from the change ticket; the log must hold it")
 	if err := fs.Parse(args); err != nil {
 		return f, fmt.Errorf("%w: %w", errUsage, err)
 	}
 	switch {
 	case fs.NArg() != 0:
 		return f, fmt.Errorf("%w: unexpected argument", errUsage)
-	case f.plan == "" || f.approval == "" || f.people == "" || f.customer == "" || f.inventory == "" || f.actionLog == "" || f.logKey == "":
-		return f, fmt.Errorf("%w: -plan, -approval, -people, -customer, -inventory, -actionlog and -logkey are required", errUsage)
+	case f.plan == "" || f.approval == "" || f.people == "" || f.customer == "" || f.inventory == "" || f.actionLog == "" || f.logKey == "" || head == "":
+		return f, fmt.Errorf("%w: -plan, -approval, -people, -customer, -inventory, -actionlog, -logkey and -head are required", errUsage)
 	}
+	cp, err := parseHead(head)
+	if err != nil {
+		return f, err
+	}
+	f.checkpoint = cp
 	return f, nil
 }
 
@@ -82,7 +91,7 @@ func runRespond(args []string, stdout, stderr io.Writer, now func() time.Time) (
 	out, err := respond.Execute(context.Background(), respond.Config{
 		Plan: rawPlan, Token: rawToken, People: chain.People, Inventory: inv,
 		CustomerID: chain.Customer.CustomerID, CustomerSHA256: chain.RecordSHA256,
-		LogPath: f.actionLog, LogKey: logKey, Sink: respondSink, Now: func() time.Time { return now().UTC() },
+		LogPath: f.actionLog, Checkpoint: f.checkpoint, LogKey: logKey, Sink: respondSink, Now: func() time.Time { return now().UTC() },
 	})
 	if err != nil {
 		// A failed run may have changed the log. Print the checked hashes and

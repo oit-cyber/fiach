@@ -103,17 +103,19 @@ laptop. For each case:
 
        fiach log verify -actionlog action.log -people people.csv -customer customer.json -head N:HASH
 
-  3. Run the case:
+  3. Run the case. plan and respond take -head N:HASH: the last head in
+     the change ticket. Each refuses a log that does not hold that entry,
+     so a log put back from an older copy cannot replay a used approval.
 
        fiach plan -evidence store -zip-sha256 ZIP_SHA -asset-id ASSET -inventory inventory.csv \
          -people people.csv -customer customer.json -key operator.key \
-         -actionlog action.log -logkey log.key -out plan.json
+         -actionlog action.log -logkey log.key -head N:HASH -out plan.json
        fiach approve -show -plan plan.json -people people.csv -customer customer.json \
          -inventory inventory.csv -request REQ
        fiach approve -plan plan.json -key approver.key -people people.csv -customer customer.json \
          -inventory inventory.csv -request REQ -ticket CHG-1 -out token.json
        fiach respond -plan plan.json -approval token.json -people people.csv -customer customer.json \
-         -inventory inventory.csv -actionlog action.log -logkey log.key
+         -inventory inventory.csv -actionlog action.log -logkey log.key -head N:HASH
 
      Before approving, the approver checks two lines that approve prints:
      "Plan hash" must equal the value that fiach plan printed for the

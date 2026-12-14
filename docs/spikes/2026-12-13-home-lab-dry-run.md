@@ -232,7 +232,9 @@ key and lab build". A real release uses the release key in the agent.
 `keygen -person` prints `KEY_ID,NAME,ROLES,PUBLIC_KEY_HEX`, the values that
 `people add` needs. Expect
 `people sign` to write `people.csv.sig`, and `log init` to create a log with
-one signed `init` entry. `log init` runs once for each customer.
+one signed `init` entry and print `Log head: 1 HASH`. Copy that line into the
+change ticket: the next `plan` needs it as `-head 1:HASH`. `log init` runs
+once for each customer.
 
 ### 6. Make two inventories
 
@@ -254,14 +256,18 @@ digits. Use the same `asset_id` (`LAB-01`) in `-asset-id` in steps 4 and 7.
 ```sh
 fiach plan -evidence store -zip-sha256 ZIP_SHA -asset-id ASSET \
   -inventory inventory-it.csv -people people.csv -customer customer.json \
-  -key alex.key -actionlog action.log -logkey log.key -out plan-it.json
+  -key alex.key -actionlog action.log -logkey log.key -head N:HASH \
+  -out plan-it.json
 ```
 
-Expect exit 3, one `needs-approval` item for each finding, with the line
+`-head` is the last head in the change ticket. `plan` and `respond` refuse
+a log that does not hold it. Expect exit 3, one `needs-approval` item for
+each finding, with the line
 `approval: required by the triage policy; Fiach takes no automatic action`,
 and a `Log head: N HASH` line. Copy that line into the change ticket. Run
-it again with `inventory-ot.csv` and `-out plan-ot.json`. Expect each item
-`refused ("ot-or-unknown-asset")` with the recovery text.
+it again with `inventory-ot.csv`, `-out plan-ot.json` and the new head.
+Expect each item `refused ("ot-or-unknown-asset")` with the recovery text.
+Without `-head`, expect exit 2.
 
 ### 8. Approver reads, then signs
 
@@ -285,17 +291,24 @@ exit 1 and no token.
 ```sh
 fiach respond -plan plan-it.json -approval token.json -people people.csv \
   -customer customer.json -inventory inventory-it.csv \
-  -actionlog action.log -logkey log.key
+  -actionlog action.log -logkey log.key -head N:HASH
 ```
 
-Expect exit 0, "Dry run: nothing was sent to any host." and a
-`Log head: N HASH` line. The benign sample on the lab host must not
-change: check its SHA-256 again.
+Before this step, copy `action.log` to `action-before.log`. Expect exit 0,
+"Dry run: nothing was sent to any host." and a `Log head: N HASH` line.
+Copy that line into the change ticket. The benign sample on the lab host
+must not change: check its SHA-256 again.
 
 ### 10. Replay and verify the log
 
-Run step 9 again. Expect exit 1, "the request already has an intent in the
-action log", and the same `action.log` SHA-256 before and after. Then:
+Run step 9 again with the new head. Expect exit 1, "the request already has
+an intent in the action log", and the same `action.log` SHA-256 before and
+after.
+
+Rollback check: copy `action-before.log` over a copy of the log, and run
+step 9 on that copy with the head from step 9. Expect exit 1, "checkpoint
+not in log". The old copy holds no intent, so without `-head` the used
+token would pass again. Then:
 
 ```sh
 fiach log verify -actionlog action.log -people people.csv \
