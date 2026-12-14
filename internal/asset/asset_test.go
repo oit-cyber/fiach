@@ -910,7 +910,11 @@ func TestLoad_SHA256(t *testing.T) {
 	// Control: the hash can differ, for a one-byte change and for the mark.
 	other := append([]byte(nil), data...)
 	other[len(other)-1] ^= 0x01
-	if o, _, err := Load(bytes.NewReader(append(other, '\n'))); err == nil && o.SHA256() == inv.SHA256() {
+	o, _, err := Load(bytes.NewReader(other))
+	if err != nil {
+		t.Fatalf("one-byte change: Load: %v", err)
+	}
+	if o.SHA256() == inv.SHA256() {
 		t.Error("a changed file gives the same hash")
 	}
 	if invBOM.SHA256() == inv.SHA256() {

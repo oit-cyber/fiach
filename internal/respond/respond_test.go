@@ -851,7 +851,7 @@ func TestExecute_SinkClosesLog(t *testing.T) {
 	if !errors.Is(err, ErrSinkFailed) {
 		t.Fatalf("err = %v, want ErrSinkFailed", err)
 	}
-	if err == nil || !strings.Contains(err.Error(), "write result") {
+	if !strings.Contains(err.Error(), "write result") {
 		t.Errorf("err = %v, want it to name write result", err)
 	}
 	if strings.Contains(err.Error(), "secret") {
