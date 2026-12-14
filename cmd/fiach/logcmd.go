@@ -14,6 +14,7 @@ import (
 
 	"github.com/oit-cyber/fiach/internal/actionlog"
 	"github.com/oit-cyber/fiach/internal/evidence"
+	"github.com/oit-cyber/fiach/internal/oserr"
 	"github.com/oit-cyber/fiach/internal/trust"
 )
 
@@ -78,7 +79,7 @@ func runLogInit(args []string, stdout, stderr io.Writer, now func() time.Time) (
 	if _, statErr := os.Lstat(logPath); statErr == nil {
 		return exitError, fmt.Errorf("%q exists: log init never adds to a log", logPath)
 	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return exitError, fmt.Errorf("check action log: %w", statErr)
+		return exitError, fmt.Errorf("check action log %q: %w", logPath, oserr.Inner(statErr))
 	}
 	if !bytes.Equal(key[ed25519.SeedSize:], chain.People.LogKey()) {
 		return exitError, errors.New("the log key is not the log_key of the people list")
