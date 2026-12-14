@@ -30,15 +30,20 @@ import (
 
 // Limits on hostile input.
 const (
-	// MaxLineLen bounds one JSONL row, excluding its newline.
-	MaxLineLen = 64 << 10
+	// MaxLineLen bounds one JSONL row, excluding its newline. A path at
+	// MaxPathLen written as JSON \uXXXX escapes takes 6 bytes for each 3-byte
+	// character, about 196 KB, so the limit must stay above that.
+	MaxLineLen = 256 << 10
 	// MaxRejections stops a parse whose input is mostly malformed: past this
 	// point the file is not a collection, and listing every bad line only
 	// costs memory.
 	MaxRejections = 1000
 
 	maxHostnameLen = 253
-	maxPathLen     = 4096
+	// MaxPathLen bounds a file path in bytes. A Windows long path holds 32767
+	// UTF-16 units, which is at most 98301 UTF-8 bytes. It equals
+	// plan.MaxFilePathBytes: a test in cmd/fiach keeps the two in step.
+	MaxPathLen = 98301
 	// PIDs are 32-bit on Windows and Linux.
 	maxPID = math.MaxUint32
 )
@@ -387,7 +392,7 @@ func validHostname(s string) bool {
 	return len(s) <= maxHostnameLen && hostnamePattern.MatchString(s)
 }
 
-// validPath accepts any path of 1 to maxPathLen bytes with no NUL. A path is
+// validPath accepts any path of 1 to MaxPathLen bytes with no NUL. A path is
 // evidence, and attackers choose odd names on purpose: a right-to-left
 // override that hides an extension, a newline, shell characters. Rejecting
 // those would let a file name opt out of response. So the path is kept
@@ -395,5 +400,5 @@ func validHostname(s string) bool {
 // display or log of it must escape it. NUL is refused because no file system
 // allows it in a name, so a row that holds one is not a real path.
 func validPath(s string) bool {
-	return s != "" && len(s) <= maxPathLen && strings.IndexByte(s, 0) < 0
+	return s != "" && len(s) <= MaxPathLen && strings.IndexByte(s, 0) < 0
 }

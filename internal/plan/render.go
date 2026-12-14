@@ -3,30 +3,33 @@ package plan
 import (
 	"fmt"
 	"time"
+
+	"github.com/oit-cyber/fiach/internal/policy"
 )
 
 // Render returns the lines a person reads for one item. It is a pure
 // function of the item. All text is fixed in code. Hostile strings (the
-// asset ID and the file path) appear only in their %q form.
+// asset ID, the host key, the file path and the file hash) appear only in
+// their %q form.
 func Render(it Item) []string {
 	switch it.Verdict {
-	case "needs-approval":
+	case policy.NeedsApproval.String():
 		// The diff says IT, so it needs a verified IT class.
 		if it.AssetClass != ClassIT {
 			break
 		}
 		return renderDiff(it)
-	case "refuse":
+	case policy.Refuse.String():
 		return renderRefusal(it)
 	}
-	return []string{fmt.Sprintf("host %q: no action", it.AssetID)}
+	return []string{fmt.Sprintf("host %q key %q: no action", it.AssetID, it.HostKey)}
 }
 
 // The guard lines describe what the host must enforce. This package only
 // renders them. The later delivery task must enforce and test each guard on
 // the host.
 func renderDiff(it Item) []string {
-	head := fmt.Sprintf("host %q (IT)", it.AssetID)
+	head := fmt.Sprintf("host %q key %q (IT)", it.AssetID, it.HostKey)
 	// The approver must see why the item needs approval, what is wrong with
 	// it, and how old the evidence is. These lines come right after the
 	// head, in every action. The plan's reason is not shown: under the triage
@@ -48,7 +51,7 @@ func renderDiff(it Item) []string {
 	case ActionQuarantine:
 		return append(lead,
 			"action: quarantine file",
-			fmt.Sprintf("before: file %q with SHA-256 %s is in place", it.Target.FilePath, it.Target.FileSHA256),
+			fmt.Sprintf("before: file %q with SHA-256 %q is in place", it.Target.FilePath, it.Target.FileSHA256),
 			"after:  the file is moved to the quarantine store; the host keeps no copy in place",
 			"guard:  the file hash must match the SHA-256 above at move time",
 			"never:  no reboot, no process stop, no other file change",
@@ -97,7 +100,7 @@ func concernLines(concerns []string) []string {
 }
 
 func renderRefusal(it Item) []string {
-	head := fmt.Sprintf("host %q: refused (%q)", it.AssetID, it.Reason)
+	head := fmt.Sprintf("host %q key %q: refused (%q)", it.AssetID, it.HostKey, it.Reason)
 	switch it.Reason {
 	case "ot-or-unknown-asset":
 		return append([]string{head}, otRecommendation(it.Action)...)

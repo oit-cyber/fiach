@@ -289,6 +289,10 @@ func tokenRequestID(cfg Config) (string, error) {
 	if err := json.Unmarshal(body, &peek); err != nil {
 		return "", errors.New("respond: token has no request_id")
 	}
+	// A signed null body decodes to an empty struct without an error.
+	if peek.RequestID == "" {
+		return "", errors.New("respond: token has no request_id")
+	}
 	return peek.RequestID, nil
 }
 

@@ -96,7 +96,7 @@ func runApprove(args []string, stdout, stderr io.Writer, now func() time.Time) (
 	if err != nil {
 		return exitError, err
 	}
-	invSHA := sha256Hex(invBytes)
+	invSHA := inv.SHA256()
 	// The approver reads the files they are given, so a plan that was made
 	// against other files is refused before anything is shown as approvable.
 	if s.Body.PeopleSHA256 != people.SHA256() {
@@ -119,7 +119,7 @@ func runApprove(args []string, stdout, stderr io.Writer, now func() time.Time) (
 		return exitError, fmt.Errorf("refused: %w", err)
 	}
 
-	if err := writef(stdout, "People list SHA-256: %s\nInventory SHA-256: %s\nRequest: %s\n", people.SHA256(), invSHA, item.RequestID); err != nil {
+	if err := writeCheckedHashes(stdout, people.SHA256(), invSHA, item.RequestID); err != nil {
 		return exitError, err
 	}
 	if err := writef(stdout, "Customer: %q (%s)\n", chain.Customer.CustomerName, chain.Customer.CustomerID); err != nil {
@@ -151,6 +151,12 @@ func runApprove(args []string, stdout, stderr io.Writer, now func() time.Time) (
 		return exitError, err
 	}
 	return exitClean, nil
+}
+
+// writeCheckedHashes prints the three lines that let an operator match a run
+// to the files it checked. approve and respond both print them.
+func writeCheckedHashes(w io.Writer, peopleSHA, inventorySHA, requestID string) error {
+	return writef(w, "People list SHA-256: %s\nInventory SHA-256: %s\nRequest: %s\n", peopleSHA, inventorySHA, requestID)
 }
 
 func sha256Hex(b []byte) string {

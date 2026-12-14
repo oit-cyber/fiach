@@ -254,8 +254,13 @@ func readLoadInput(f graphLoadFlags, files loadFiles) (_ graph.LoadInput, _ func
 	for i, file := range []struct {
 		what string
 		body []byte
-	}{{"inventory", files.invBytes}, {"zone register", files.regFiles[0]}, {"conduit list", files.regFiles[1]}} {
-		hashes[i] = sha256Hex(file.body)
+		sha  string
+	}{
+		{"inventory", files.invBytes, files.inv.SHA256()},
+		{"zone register", files.regFiles[0], sha256Hex(files.regFiles[0])},
+		{"conduit list", files.regFiles[1], sha256Hex(files.regFiles[1])},
+	} {
+		hashes[i] = file.sha
 		if _, err := store.Put(bytes.NewReader(file.body), hashes[i]); err != nil {
 			return graph.LoadInput{}, noClose, fmt.Errorf("store %s: %w", file.what, err)
 		}

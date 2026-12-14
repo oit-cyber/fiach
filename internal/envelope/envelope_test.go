@@ -231,3 +231,21 @@ func FuzzOpen(f *testing.F) {
 		}
 	})
 }
+
+// A signed `null` body is a valid envelope. Open checks the frame and the
+// signature only, so each caller must refuse the body form itself.
+func TestOpen_ValidlySignedNullBody(t *testing.T) {
+	pub, priv := newKey(t)
+	body, keyID, err := Open(testDomain, signRaw(priv, []byte("null")), 1<<16, keyring(pub))
+	if err != nil {
+		t.Fatalf("Open refused a signed null body: %v", err)
+	}
+	if string(body) != "null" || keyID != KeyID(pub) {
+		t.Fatalf("body = %q, key = %q", body, keyID)
+	}
+	// Positive control: the same frame with another key is refused.
+	other, _ := newKey(t)
+	if _, _, err := Open(testDomain, signRaw(priv, []byte("null")), 1<<16, keyring(other)); err == nil {
+		t.Fatal("control: Open accepted a key that did not sign")
+	}
+}
