@@ -7,6 +7,7 @@
 package plan
 
 import (
+	"cmp"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
@@ -48,6 +49,11 @@ const (
 	// rule drops the item.
 	MaxFilePathBytes = 98301
 )
+
+// ReasonPlanSizeLimit is the reason of an item that Build refused because
+// its file path did not fit in the plan. policy.Decide never gives it: it is
+// a rule of the plan, so this package owns it.
+const ReasonPlanSizeLimit = "plan-size-limit"
 
 // ErrTooLarge means the plan is over MaxPlanBytes.
 var ErrTooLarge = errors.New("plan: the plan is larger than MaxPlanBytes")
@@ -92,9 +98,12 @@ type Item struct {
 	Concerns []string `json:"concerns,omitempty"`
 	Action   string   `json:"action"`
 	// Target keeps the file path byte-exact.
-	Target       approval.Target `json:"target"`
-	EvidenceHash string          `json:"evidence_hash"`
-	ObservedAt   time.Time       `json:"observed_at"`
+	Target approval.Target `json:"target"`
+	// PathOmitted means Build removed Target.FilePath so that the plan fits
+	// MaxPlanBytes. The evidence record still holds the path.
+	PathOmitted  bool      `json:"path_omitted,omitzero"`
+	EvidenceHash string    `json:"evidence_hash"`
+	ObservedAt   time.Time `json:"observed_at"`
 }
 
 // Body is the signed body. Field order is the wire order.
@@ -224,15 +233,105 @@ func Build(in Input, operatorKey ed25519.PrivateKey) ([]byte, Signed, error) {
 	if err != nil {
 		return nil, Signed{}, err
 	}
-	// Name the size here: Read would refuse the same bytes with a generic error.
 	if len(raw) > MaxPlanBytes {
-		return nil, Signed{}, fmt.Errorf("%w: %d findings; split them by host", ErrTooLarge, len(in.Findings))
+		// Long paths are attacker-chosen. Refusing the whole plan would let them
+		// stop every action on the host, so drop paths until the plan fits.
+		if err := omitPaths(body.Items, len(raw)-MaxPlanBytes); err != nil {
+			return nil, Signed{}, err
+		}
+		if raw, err = envelope.Seal(Domain, operatorKey, body); err != nil {
+			return nil, Signed{}, err
+		}
+	}
+	// At the current limits this cannot occur: MaxItems items with no path
+	// and 64-byte asset IDs stay far below MaxPlanBytes. The check stays so
+	// that a later limit change fails with a named error.
+	if len(raw) > MaxPlanBytes {
+		return nil, Signed{}, fmt.Errorf("%w: %d findings with every file path omitted; split them by host", ErrTooLarge, len(in.Findings))
 	}
 	s, err := Read(raw, in.People)
 	if err != nil {
 		return nil, Signed{}, fmt.Errorf("plan: built plan fails its own check: %w", err)
 	}
 	return raw, s, nil
+}
+
+// omitPaths removes file paths from items, in shedFirst order, until the
+// encoded items are at least excess bytes smaller. It counts each saving
+// exactly, as the difference of the item's encoded size, so it omits no more
+// paths than it must.
+func omitPaths(items []Item, excess int) error {
+	order := make([]int, 0, len(items))
+	for i, it := range items {
+		if it.Target.Kind == "file" && it.Target.FilePath != "" {
+			order = append(order, i)
+		}
+	}
+	slices.SortStableFunc(order, func(a, b int) int { return shedFirst(items[a], items[b]) })
+	for _, i := range order {
+		if excess <= 0 {
+			return nil
+		}
+		smaller := withoutPath(items[i])
+		before, err := encodedSize(items[i])
+		if err != nil {
+			return err
+		}
+		after, err := encodedSize(smaller)
+		if err != nil {
+			return err
+		}
+		if after >= before {
+			continue // a short path costs less than the marker that replaces it
+		}
+		items[i] = smaller
+		excess -= before - after
+	}
+	return nil
+}
+
+// withoutPath returns it with no file path. An item that is not refused
+// becomes refused, because a file target without a path is not exact. A
+// refused item keeps its reason, so an OT item keeps its recovery text.
+func withoutPath(it Item) Item {
+	it.Target.FilePath = ""
+	it.PathOmitted = true
+	if it.Verdict != policy.Refuse.String() {
+		it.Verdict = policy.Refuse.String()
+		it.Reason = ReasonPlanSizeLimit
+		it.Concerns = nil
+	}
+	return it
+}
+
+func encodedSize(it Item) (int, error) {
+	b, err := json.Marshal(it, json.Deterministic(true))
+	if err != nil {
+		return 0, fmt.Errorf("plan: encode item: %w", err)
+	}
+	return len(b), nil
+}
+
+// shedFirst orders two items that both carry a file path. It returns a
+// negative number when a must lose its path before b, a positive number when
+// b goes first, and 0 to keep the finding order.
+//
+// The rule decides which evidence the approver still sees in full when an
+// attacker fills a host with long paths. A refused item is a record only, so
+// refused items go first and no action is lost while a refused path remains.
+// Inside each group the longest path goes first, so the fewest paths are
+// lost. Only a file target carries a path, and detect proposes quarantine for
+// every file target, so a kill item never reaches here. An isolate item with
+// a file target could, but detect does not propose one today.
+func shedFirst(a, b Item) int {
+	refused := policy.Refuse.String()
+	if aRef, bRef := a.Verdict == refused, b.Verdict == refused; aRef != bRef {
+		if aRef {
+			return -1
+		}
+		return 1
+	}
+	return cmp.Compare(len(b.Target.FilePath), len(a.Target.FilePath))
 }
 
 func decide(in Input, f detect.Finding, rnd io.Reader) (Item, error) {
@@ -260,6 +359,11 @@ func decide(in Input, f detect.Finding, rnd io.Reader) (Item, error) {
 		}
 	}
 	t := f.Target
+	if kind != "file" {
+		// Only a file target is named by its path. A path on any other target
+		// is not part of its identity, and a long one would only fill the plan.
+		t.FilePath = ""
+	}
 	return Item{
 		RequestID: id, FindingID: f.ID, AssetID: assetID, HostKey: f.HostKey, AssetClass: class,
 		Verdict: d.Verdict.String(), Reason: string(d.Reason), Concerns: concerns, Action: action,
@@ -390,6 +494,12 @@ func checkItem(it Item) string {
 		// A refused item may keep an inexact target as a record (policy
 		// reason target-not-exact), so only the other verdicts need one.
 		return it.Action + " needs an exact target"
+	case it.PathOmitted && it.Target.Kind != "file":
+		return "path_omitted needs a file target"
+	case it.PathOmitted && it.Target.FilePath != "":
+		return "path_omitted item has a file_path"
+	case it.Reason == ReasonPlanSizeLimit && !it.PathOmitted:
+		return "plan-size-limit needs path_omitted"
 	case len(it.Target.FilePath) > MaxFilePathBytes:
 		return "target file_path is too long"
 	case it.Target.FileSHA256 != "" && !isHex(it.Target.FileSHA256, 64):
@@ -403,8 +513,12 @@ func checkItem(it Item) string {
 }
 
 // reasonMatchesVerdict reports whether policy gives this verdict with this
-// reason. The table lives in policy, so it cannot drift from Decide.
+// reason. The table lives in policy, so it cannot drift from Decide. The one
+// reason that this package owns is checked here.
 func reasonMatchesVerdict(reason, verdict string) bool {
+	if reason == ReasonPlanSizeLimit {
+		return verdict == policy.Refuse.String()
+	}
 	want, ok := policy.VerdictFor(policy.Reason(reason))
 	return ok && want.String() == verdict
 }
