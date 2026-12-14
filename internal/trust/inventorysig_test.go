@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -142,17 +143,63 @@ func TestSignInventory_RefusesRejectedRows(t *testing.T) {
 	}
 }
 
+// carriesHostile reports whether err text holds the hostile bytes: the
+// newline run or the right-to-left override.
+func carriesHostile(err error) bool {
+	return strings.Contains(err.Error(), "a\nb") || strings.Contains(err.Error(), "\u202e")
+}
+
+// sealInventorySig signs a body over inv with the custodian key and no
+// asset.Load check, so a test reaches the asset.Load branches of LoadInventory.
+func sealInventorySig(t *testing.T, inv []byte, rec Record) []byte {
+	t.Helper()
+	sig, err := envelope.Seal(InventoryDomain, custodianPriv, inventorySigBody{
+		Format: InventorySigFormat, CustomerID: rec.CustomerID, InventorySHA256: sha256Hex(inv), SignedAt: at,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sig
+}
+
 func TestLoadInventory_ErrorsCarryNoInputBytes(t *testing.T) {
 	rec := mustLoadRecord(t, "a")
-	inv := inventoryBytes(t)
-	sig := mustSignInventory(t, inv, rec)
-	hostile := bytes.Replace(inv, []byte("HMI-02"), []byte("a\nb\u202ec"), 1)
-	if bytes.Equal(hostile, inv) {
-		t.Fatal("test input has no HMI-02 row")
+	valid := inventoryBytes(t)
+	// Positive control: the assertion fails for an error that holds the bytes.
+	leaky := fmt.Errorf("%w: %s", ErrInventorySig, "a\nb\u202ec")
+	if !carriesHostile(leaky) {
+		t.Fatal("control: carriesHostile missed an error that holds the hostile bytes")
 	}
-	err := refusalOf(t, hostile, sig, rec, ErrInventoryChanged)
-	if strings.Contains(err.Error(), "a\nb") || strings.Contains(err.Error(), "\u202e") {
-		t.Fatalf("error carries input bytes: %q", err.Error())
+	if carriesHostile(ErrInventoryChanged) {
+		t.Fatal("control: carriesHostile flagged a fixed error")
+	}
+
+	hostileRow := bytes.Replace(valid, []byte("HMI-02"), []byte("a\nb\u202ec"), 1)
+	hostileZone := bytes.Replace(valid, []byte(",OT,"), []byte(",\"a\nb\u202ec\","), 1)
+	hostileHeader := bytes.Replace(valid, []byte("asset_id"), []byte("a\nb\u202ec"), 1)
+	for _, c := range []struct {
+		name string
+		inv  []byte
+		sig  []byte
+		want error
+		rule string
+	}{
+		{"changed bytes", hostileRow, mustSignInventory(t, valid, rec), ErrInventoryChanged, "changed"},
+		{"does not load", hostileHeader, sealInventorySig(t, hostileHeader, rec), ErrInventorySig, "signed inventory does not load"},
+		{"rejected row", hostileZone, sealInventorySig(t, hostileZone, rec), ErrInventorySig, "signed inventory has a rejected row"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if bytes.Equal(c.inv, valid) {
+				t.Fatal("test input was not changed")
+			}
+			err := refusalOf(t, c.inv, c.sig, rec, c.want)
+			if !strings.Contains(err.Error(), c.rule) {
+				t.Fatalf("err = %q, want the rule %q", err.Error(), c.rule)
+			}
+			if carriesHostile(err) {
+				t.Fatalf("error carries input bytes: %q", err.Error())
+			}
+		})
 	}
 }
 
