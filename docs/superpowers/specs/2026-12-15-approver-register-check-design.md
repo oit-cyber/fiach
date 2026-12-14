@@ -30,9 +30,10 @@ insider operator alike, because neither controls the register.
 
 ## Goals
 
-- `approve -show` ends with a register checklist: one line for each distinct
-  target asset of a `needs-approval` item, with the values the approver must
-  find in the register, and one instruction to refuse on a difference.
+- `approve` (with and without `-show`) ends with a register checklist for
+  its target: `approve` handles one request, so the checklist names one
+  asset, with the values the approver must find in the register, and one
+  instruction to refuse on a difference.
 - The runbook (`packaging/README.txt`, step 3) makes the register check the
   required guard against an old inventory.
 - The custodian checklist says that the inventory `asset_id` column holds the
@@ -53,8 +54,7 @@ insider operator alike, because neither controls the register.
 
 ## Anti-goals
 
-- A checklist so long that the approver skims it. One line per distinct
-  asset, not per item.
+- A checklist so long that the approver skims it. One asset line.
 - A checklist that prints a value the approver cannot find in a register
   (an internal host key, a hash).
 
@@ -75,24 +75,24 @@ insider operator alike, because neither controls the register.
 ## Design
 
 - A pure function in `internal/plan` builds the checklist lines from the
-  items, so tests pin the text without the CLI. Only `needs-approval` items
-  with a verified IT class count (the same items `Render` shows as a diff).
-  Distinct by asset ID, in plan order.
+  item and the inventory, so tests pin the text without the CLI. It runs
+  `CheckAsset` first, so a checklist never prints for an item that is not
+  approvable. (Correction 2026-12-15: an earlier draft listed one line per
+  distinct asset of the plan; `approve` handles one request at a time.)
 - Each line names the asset ID with `%q` and the three values the register
   must hold: class IT, in scope, and critical yes or no. Class and scope
   need no new data: `plan.CheckAsset` already requires both for every
-  `needs-approval` item. Critical comes from the item's `critical-asset`
-  concern; the builder confirms with a test that a critical asset always
-  carries that concern under `triagePolicy`. Proposed text:
+  `needs-approval` item. Critical comes from the inventory row
+  (`inv.ByID(...).Critical`), the value the approver compares, not from the
+  plan's concerns. Proposed text:
 
   ```
   Asset register check (refuse to approve on any difference):
     asset "WS-ENG-03": class IT, in scope, critical no
   ```
 
-- `approve -show` prints the checklist after the item diffs. A plan with no
-  `needs-approval` item prints `Asset register check: no item needs
-  approval.`
+- `approve` prints the checklist after the item diff, in `-show` mode and
+  before it signs.
 - `packaging/README.txt` step 3: the approver opens the register, finds each
   asset ID of the checklist, and refuses to approve on a difference in class,
   scope or critical. The `Inventory SHA-256` compare against the change
