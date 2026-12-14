@@ -246,6 +246,28 @@ asset_id,client_id,fqdn,zone_class,critical,in_scope,host_id
 LAB-01,C.0000000000000001,fedora.local,IT,no,yes,be9283b0-64b6-49e9-bf30-7966de209965
 ```
 
+The custodian signs both inventories with the custodian key. Each command
+writes a `.sig` file beside its CSV: `inventory-it.csv.sig` and
+`inventory-ot.csv.sig`.
+
+```sh
+fiach inventory sign -inventory inventory-it.csv -customer customer.json -key custodian.key
+fiach inventory sign -inventory inventory-ot.csv -customer customer.json -key custodian.key
+```
+
+Negative check: change an inventory after it is signed. Copy the signed
+inventory and its signature, then change `zone_class` in the copy:
+
+```sh
+cp inventory-it.csv edited.csv
+cp inventory-it.csv.sig edited.csv.sig
+```
+
+Edit `edited.csv` so that the host has `zone_class` OT. Run the `plan`
+command from step 7 with `-inventory edited.csv` and `-out plan-edited.json`.
+Expect exit 1 and a message that the inventory changed after it was signed.
+Delete `edited.csv` and `edited.csv.sig` after the check.
+
 The `fqdn` and `host_id` must equal the collection: read them with
 `unzip -p C.zip client_info.json` (`Fqdn`, `HostID`). The `client_id` of an
 offline collection is any value of the form `C.` and 16 lowercase hex

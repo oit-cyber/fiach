@@ -464,8 +464,14 @@ run covers `graph` on Windows.
 
 ## Open items
 
-- Sign the inventory, zone register and conduit list the way the people list
-  is signed (custodian key), or leave them unsigned. This task leaves them
+- Decided 2026-12-14 (user): the custodian signs the inventory. `assess` and
+  `graph` do not check that signature. `plan`, `approve` and `respond` refuse
+  an inventory with no valid signature, an inventory that changed after
+  signing, and an inventory signed for another customer. A change to the
+  inventory is a new file with a new signature, and the old pair stays as a
+  record.
+- Sign the zone register and the conduit list the way the people list is
+  signed (custodian key), or leave them unsigned. This task leaves them
   unsigned.
 - The alias table needs real (publisher, name) pairs from lab collections.
 - The graphdb upstream issue for the metrics build tag (option B above).

@@ -89,8 +89,25 @@ The report says "end row: yes" and "identity verified" when the collection
 is complete. A missing end row means the collection was cut short.
 
 The customer's custodian gives you three files: the signed customer record,
-the signed people list and the inventory. The operator key, the approver
-key and the log key come from your team vault, not from the custodian.
+the signed people list and the signed inventory. The inventory comes with
+its signature file, inventory.csv.sig. Only the custodian runs the signing
+commands, with the custodian key:
+
+  fiach inventory sign -inventory inventory.csv -customer customer.json -key custodian.key
+
+Each inventory change needs a new signature by the custodian. plan, approve
+and respond refuse an inventory with no valid signature, an inventory that
+changed after signing, and an inventory signed for another customer.
+
+The custodian does not change a signed inventory. The custodian writes the
+changed inventory to a new file name (for example inventory-2026-12-15.csv),
+signs that new file, and gives the new pair to the operator. Nobody deletes
+or overwrites an old .sig file. fiach inventory sign refuses when the .sig
+file exists. A plan made with the old inventory stays tied to the old file,
+because the plan binds its SHA-256.
+
+The operator key, the approver key and the log key come from your team
+vault, not from the custodian.
 
 The action log and the signed people list live between cases in your
 team's encrypted per-customer store, not on the kit stick and not on the
