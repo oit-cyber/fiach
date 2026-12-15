@@ -204,6 +204,27 @@ build_collector() {
 	chmod 0755 "$outdir/$outname"
 }
 
+# check_no_action_artifacts DIR: die if any file under DIR, at any depth,
+# holds an action artifact or an action step. velociraptor --definitions
+# loads every subfolder of DIR, so the triage collector would carry it.
+# The action artifacts live in actions/, beside artifacts/. execve is not
+# refused: the triage Software artifact reads the package list with it.
+check_no_action_artifacts() {
+	local dir="${1:-}" f rc n=0
+	[ -n "$dir" ] && [ -d "$dir" ] || die "check_no_action_artifacts: no folder to check"
+	while IFS= read -r -d '' f; do
+		n=$((n + 1))
+		rc=0
+		grep -qE 'Custom\.Fiach\.(Kill|Quarantine|Isolate)|pskill\(|(^|[^A-Za-z0-9_])rm\(|copy\(|upload_directory\(|(^|[^A-Za-z0-9_])nft([^A-Za-z0-9_]|$)' "$f" || rc=$?
+		case "$rc" in
+		0) die "$f holds an action artifact or step; action artifacts belong in actions/" ;;
+		1) ;;
+		*) die "grep failed with status $rc on $f" ;;
+		esac
+	done < <(find "$dir" -type f -print0)
+	[ "$n" -gt 0 ] || die "check_no_action_artifacts: $dir holds no file"
+}
+
 build_collectors() {
 	local out="$1"
 	[ -n "${VR_CACHE:-}" ] || die "set VR_CACHE to the Velociraptor cache folder"
@@ -212,6 +233,7 @@ build_collectors() {
 	RULES="$(abs_file "$RULES")"
 	local f
 	check_no_action_switches "$ROOT"/artifacts/Custom.Fiach.*.yaml "$ROOT"/packaging/collector-*.yaml.tmpl
+	check_no_action_artifacts "$ROOT/artifacts"
 	for f in "$VR_BUILDER" "$VR_BUILDER-musl" "velociraptor-${VR_VERSION}-windows-amd64.exe"; do
 		check_vr_binary "$f"
 	done

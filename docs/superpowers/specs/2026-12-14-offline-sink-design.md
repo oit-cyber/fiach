@@ -157,9 +157,12 @@ chosen).
 
 Three artifacts, one for each action: `Custom.Fiach.Kill`,
 `Custom.Fiach.Quarantine`, `Custom.Fiach.Isolate`. Each has fixed VQL text in
-the repo, in `artifacts/actions/`, a folder apart from the triage artifacts,
-because `--definitions` loads every artifact in its folder and the triage
-collector must never hold an action artifact. Every target value is an
+the repo, in `actions/`, a folder apart from the triage artifacts, because
+`--definitions` loads every artifact in its folder and the triage collector
+must never hold an action artifact. (Corrected 2026-12-15: this said
+`artifacts/actions/`, but `--definitions` loads subfolders too, so the triage
+build from `artifacts/` would have loaded them. `release.sh` now refuses any
+action step under `artifacts/`.) Every target value is an
 artifact parameter. Fiach never writes VQL.
 
 VQL rules from the spike (`docs/spikes/2026-12-14-offline-collector-spike.md`),

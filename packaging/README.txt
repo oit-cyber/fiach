@@ -177,6 +177,22 @@ new head chain and the old heads in the tickets no longer match it:
 A new people list that holds a new log key cannot verify the old log. Keep
 the old people list and its .sig to verify the old log.
 
+Action collectors (Linux). This kit does not carry them yet: respond is a
+dry run. When it does, each approved item becomes one collector that acts on
+one host only after it checks the host, the deadline and the target. Read
+the result row, never the exit status: the collector exits 0 when it acts
+on nothing.
+
+  - Several items for one host: run kill, then quarantine, then isolate.
+  - Quarantine moves the file to /var/lib/fiach/quarantine/<sha256>.quarantine
+    (root, folder mode 0700, file mode 0600) and keeps a copy in the
+    encrypted collector output.
+  - Isolate blocks all traffic except loopback, with no allow list. It ends
+    at a reboot, and root on the host can remove it, so also isolate the
+    host at its switch port. Undo it on the host as root with:
+
+      nft delete table inet fiach_isolate
+
 4. Graph: attack paths into OT (on the laptop, offline)
 -------------------------------------------------------
 The graph joins the collections of one customer with the inventory, the
