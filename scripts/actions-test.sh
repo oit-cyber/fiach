@@ -56,7 +56,7 @@ vr_collect() {
 	rm -f -- "$T/out.zip" "$T/after.txt"
 	BEFORE="${BEFORE:-}" AFTER="${AFTER:-}" AFTER_OUT="$T/after.txt" unshare -rmn bash -c '
 		mount -t tmpfs tmpfs /var/lib || exit 9
-		if [[ -n $BEFORE ]]; then eval "$BEFORE" || exit 8; fi
+		if [[ -n $BEFORE ]]; then eval "$BEFORE" >/dev/null 2>&1 || exit 8; fi
 		"$@" >/dev/null 2>&1
 		if [[ -n $AFTER ]]; then eval "$AFTER" >"$AFTER_OUT" 2>&1; fi
 	' _ "$VR" --definitions "$ROOT/actions" artifacts collect "$art" --output "$T/out.zip" "${args[@]}" || true
@@ -157,6 +157,57 @@ quarantine_case "upper-case hash moves nothing" "acted=false detail=bad-sha256" 
 quarantine_case "a hash with ../ moves nothing" "acted=false detail=bad-sha256" "orig=yes dest=none dir=none" "" "../../../../tmp/x" ""
 quarantine_case "wrong HostID moves nothing" "acted=false detail=wrong-host" "orig=yes dest=none dir=none" "00000000-0000-0000-0000-000000000000" "" ""
 quarantine_case "a folder with weak rights moves nothing" "acted=false detail=folder-not-private" "orig=yes dest=none dir=755" "" "" "$weak_dir"
+
+# --- Custom.Fiach.Isolate
+# A nested namespace joined by a veth pair holds a listener at 10.9.9.2:9.
+# The probe dials it and a loopback listener. Without a live peer a blocked
+# dial and an open one look the same, so the wrong-host case, which acts on
+# nothing, is the positive control: its peer must connect.
+cat >"$T/listen.py" <<'PY'
+import socket
+l = socket.socket(); l.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+l.bind(("10.9.9.2", 9)); l.listen(8)
+while True:
+    c, _ = l.accept(); c.close()
+PY
+cat >"$T/probe.py" <<'PY'
+import socket, threading
+def dial(addr, port):
+    s = socket.socket(); s.settimeout(2)
+    try:
+        s.connect((addr, port)); return "connected"
+    except OSError:
+        return "blocked"
+    finally:
+        s.close()
+l = socket.socket(); l.bind(("127.0.0.1", 0)); l.listen(1)
+threading.Thread(target=l.accept, daemon=True).start()
+print("loopback=%s peer=%s" % (dial("127.0.0.1", l.getsockname()[1]), dial("10.9.9.2", 9)), end="")
+PY
+peer_up="ip link set lo up
+	unshare -n sleep 120 & echo \$! >$T/peer.pid; sleep 0.3
+	ip link add v0 type veth peer name v1 && ip link set v1 netns \$(cat $T/peer.pid)
+	ip addr add 10.9.9.1/24 dev v0 && ip link set v0 up
+	nsenter -t \$(cat $T/peer.pid) -n sh -c 'ip link set lo up; ip addr add 10.9.9.2/24 dev v1; ip link set v1 up; exec python3 -I $T/listen.py' &
+	sleep 0.5"
+peer_probe="python3 -I $T/probe.py; kill \$(cat $T/peer.pid)"
+
+isolate_case() { # NAME WANT_ROW WANT_AFTER HOSTID NFTPATH
+	local name=$1 out after extra=()
+	mapfile -t common < <(host_args "$4" "")
+	if [[ -n $5 ]]; then extra=("NftPath=$5"); fi
+	out="$(BEFORE="$peer_up" AFTER="$peer_probe" vr_collect Custom.Fiach.Isolate "${common[@]}" "${extra[@]}")"
+	after="$(cat "$T/after.txt" 2>/dev/null)"
+	expect "isolate: $name" "$out $after" "$2 $3"
+}
+
+isolate_case "wrong HostID isolates nothing (positive control)" "acted=false detail=wrong-host" "loopback=connected peer=connected" "00000000-0000-0000-0000-000000000000" ""
+isolate_case "right host isolates" "acted=true detail=" "loopback=connected peer=blocked" "" ""
+# An nft that exits 0 and does nothing: only the readback can see it.
+printf '#!/bin/sh\nexit 0\n' >"$T/fake-nft"
+chmod +x "$T/fake-nft"
+isolate_case "an nft that does nothing is not live" "acted=false detail=isolation-not-live" "loopback=connected peer=connected" "" "$T/fake-nft"
+isolate_case "no nft isolates nothing" "acted=false detail=nft-missing" "loopback=connected peer=connected" "" "/nonexistent/nft"
 
 if ((fails > 0)); then
 	echo "actions-test: $fails failed" >&2

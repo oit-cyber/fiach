@@ -148,3 +148,30 @@ func TestActions_QuarantineRules(t *testing.T) {
 		t.Error("the quarantine artifact runs a program")
 	}
 }
+
+// isolateTable is the rule text of the isolation spike
+// (docs/spikes/2026-12-15-isolation-spike.md): drop everything but loopback.
+const isolateTable = `table inet fiach_isolate {
+        chain input { type filter hook input priority -300; policy drop; iif "lo" accept; }
+        chain output { type filter hook output priority -300; policy drop; oif "lo" accept; }
+        chain forward { type filter hook forward priority -300; policy drop; }
+      }`
+
+func TestActions_IsolateRules(t *testing.T) {
+	def := readAction(t, "Custom.Fiach.Isolate.yaml")
+	if gaps := actionRuleGaps(def, []string{"applied", "listed"}); len(gaps) != 0 {
+		t.Errorf("gaps: %q", gaps)
+	}
+	for _, p := range []string{"name: Custom.Fiach.Isolate\n", "- name: NftPath\n", "default: /usr/sbin/nft\n",
+		"required_permissions:\n  - EXECVE\n", isolateTable,
+		`execve(argv=[NftPath, "-f", rules]`, `execve(argv=[NftPath, "-j", "list", "table", "inet", "fiach_isolate"]`,
+		"parse_json(data=listed[0].Stdout).nftables"} {
+		if !strings.Contains(def, p) {
+			t.Errorf("missing %q", p)
+		}
+	}
+	// Every execve takes a fixed argv list that starts with NftPath.
+	if n, m := strings.Count(def, "execve("), strings.Count(def, "execve(argv=[NftPath, "); n != 2 || m != 2 {
+		t.Errorf("execve( %d times, with argv=[NftPath %d times; want 2 and 2", n, m)
+	}
+}
