@@ -1,0 +1,90 @@
+name: Custom.Fiach.Isolate
+description: |
+  Fiach action: isolate one Linux host from the network.
+
+  Every check runs once, before any change. Then one nftables table that
+  drops all traffic except loopback is applied in one transaction
+  (nft -f), and the live table is read back. The host counts as isolated
+  only when the readback holds exactly the input, output and forward
+  chains (filter, priority -300, policy drop) and exactly the two loopback
+  rules: the exit status of nft is not enough.
+
+  There is no allow list: an offline collector needs no server. Isolation
+  ends at a reboot, and root on the host can remove it. Undo it with:
+  nft delete table inet fiach_isolate
+type: CLIENT
+required_permissions:
+  - EXECVE
+parameters:
+  - name: HostID
+    description: HostID of the target, from the signed inventory row.
+  - name: Hostname
+    description: Hostname of the target, from the signed inventory row.
+  - name: NotAfter
+    description: RFC 3339 deadline, the approval token's not_after.
+  - name: NftPath
+    description: Fixed path of nft. Never a PATH search on the host.
+    default: /usr/sbin/nft
+sources:
+  - query: |
+      LET me <= info()
+      LET os_ok <= me.OS = "linux"
+      // An unparseable NotAfter gives null, so the check is false.
+      LET deadline_ok <= now() < timestamp(string=NotAfter).Unix
+      LET host_ok <= me.HostID = HostID AND me.Hostname = Hostname
+      LET go <= os_ok AND deadline_ok AND host_ok
+      // The target of an isolation is the host itself; the check here is
+      // that nft is there to act with.
+      LET target_ok <= go AND if(condition=stat(filename=NftPath), then=TRUE, else=FALSE)
+      // A table of this name may exist before the run, with other rules.
+      // The first two lines make sure it exists and then delete it, in the
+      // same transaction that adds the new table, so only these rules stay.
+      LET rules <= if(condition=target_ok, then=tempfile(extension=".nft", data='''table inet fiach_isolate
+      delete table inet fiach_isolate
+      table inet fiach_isolate {
+        chain input { type filter hook input priority -300; policy drop; iif "lo" accept; }
+        chain output { type filter hook output priority -300; policy drop; oif "lo" accept; }
+        chain forward { type filter hook forward priority -300; policy drop; }
+      }
+      '''))
+      LET applied <= if(condition=target_ok, then={
+          SELECT ReturnCode FROM execve(argv=[NftPath, "-f", rules], length=10000)
+        })
+      LET listed <= if(condition=target_ok, then={
+          SELECT ReturnCode, Stdout
+          FROM execve(argv=[NftPath, "-j", "list", "table", "inet", "fiach_isolate"], length=1000000)
+        })
+      LET live <= if(condition=target_ok, then=parse_json(data=listed[0].Stdout).nftables)
+      LET chains <= if(condition=target_ok, then={
+          SELECT chain.name AS name, chain.type AS type, chain.hook AS hook, chain.prio AS prio,
+                 chain.policy AS policy
+          FROM foreach(row=live)
+          WHERE chain
+        })
+      // Each rule's expression with its whitespace removed, so it compares
+      // exactly with the one rule each loopback chain must hold.
+      LET rules_seen <= if(condition=target_ok, then={
+          SELECT rule.chain AS name,
+                 regex_replace(source=serialize(item=rule.expr, format="json"), re="\\s", replace="") AS expr
+          FROM foreach(row=live)
+          WHERE rule
+        })
+      LET chains_ok <= SELECT name FROM foreach(row=chains)
+        WHERE name = hook AND type = "filter" AND prio = -300 AND policy = "drop"
+          AND hook IN ("input", "output", "forward")
+      LET rules_ok <= SELECT name FROM foreach(row=rules_seen)
+        WHERE (name = "input" AND expr = '[{"match":{"op":"==","left":{"meta":{"key":"iif"}},"right":"lo"}},{"accept":null}]')
+           OR (name = "output" AND expr = '[{"match":{"op":"==","left":{"meta":{"key":"oif"}},"right":"lo"}},{"accept":null}]')
+      LET acted <= target_ok AND len(list=chains) = 3 AND len(list=chains_ok) = 3
+        AND len(list=rules_seen) = 2 AND len(list=rules_ok) = 2
+      SELECT dict(os=os_ok, deadline=deadline_ok, host=host_ok, target=target_ok, live=acted) AS checks,
+             acted AS acted,
+             filter(list=[
+               if(condition=NOT os_ok, then="wrong-os"),
+               if(condition=NOT deadline_ok, then="deadline-passed"),
+               if(condition=NOT host_ok, then="wrong-host"),
+               if(condition=go AND NOT target_ok, then="nft-missing"),
+               if(condition=target_ok AND NOT acted, then="isolation-not-live")
+             ], condition="x=>x") AS detail,
+             applied[0].ReturnCode AS applied, listed[0].ReturnCode AS listed, chains AS chains
+      FROM scope()

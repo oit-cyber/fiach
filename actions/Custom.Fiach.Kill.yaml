@@ -1,0 +1,62 @@
+name: Custom.Fiach.Kill
+description: |
+  Fiach action: kill one process on one Linux host.
+
+  Every check runs once, before the action, and the process is killed only
+  if each check passes. The final row gives each check, whether the process
+  was killed, and the names of the rules that stopped the action.
+
+  Fiach fills in every parameter from the signed plan and the signed
+  inventory. Fiach never writes VQL.
+type: CLIENT
+parameters:
+  - name: HostID
+    description: HostID of the target, from the signed inventory row.
+  - name: Hostname
+    description: Hostname of the target, from the signed inventory row.
+  - name: NotAfter
+    description: RFC 3339 deadline, the approval token's not_after.
+  - name: PID
+    description: Process ID of the target.
+  - name: ProcessStart
+    description: RFC 3339 start time of the target, to the second.
+sources:
+  - query: |
+      LET me <= info()
+      LET os_ok <= me.OS = "linux"
+      // An unparseable NotAfter gives null, so the check is false.
+      LET deadline_ok <= now() < timestamp(string=NotAfter).Unix
+      LET host_ok <= me.HostID = HostID AND me.Hostname = Hostname
+      // pslist(pid=N) lists every process when no process has PID N, or when
+      // N is not a number. So PID must be a positive decimal number, and the
+      // WHERE below also requires Pid to equal it.
+      LET pid_ok <= PID =~ "(?-i)^[1-9][0-9]{0,9}$"
+      LET go <= os_ok AND deadline_ok AND host_ok AND pid_ok
+      // VQL looks up names without regard to case, and a row column hides
+      // an outer name: inside the pslist rows, PID is the row's own Pid. So
+      // the subquery uses only these names, which no pslist column has.
+      LET target_pid <= int(int=PID)
+      LET target_start <= timestamp(string=ProcessStart).Unix
+      // The start time check and the kill are one row of one pslist query,
+      // so a PID that another process took after the check is not killed.
+      // pskill returns the PID when it killed the process, else null.
+      LET killed <= if(condition=go, then={
+          SELECT Pid, pskill(pid=Pid) AS Result
+          FROM pslist(pid=target_pid)
+          WHERE Pid = target_pid
+            AND timestamp(epoch=CreateTime).Unix = target_start
+        })
+      LET target_ok <= go AND len(list=killed) = 1
+      LET acted <= target_ok AND killed[0].Result = killed[0].Pid
+      SELECT dict(os=os_ok, deadline=deadline_ok, host=host_ok, pid=pid_ok, target=target_ok) AS checks,
+             acted AS acted,
+             filter(list=[
+               if(condition=NOT os_ok, then="wrong-os"),
+               if(condition=NOT deadline_ok, then="deadline-passed"),
+               if(condition=NOT host_ok, then="wrong-host"),
+               if(condition=NOT pid_ok, then="bad-pid"),
+               if(condition=go AND NOT target_ok, then="no-matching-process"),
+               if(condition=target_ok AND NOT acted, then="kill-failed")
+             ], condition="x=>x") AS detail,
+             killed AS killed
+      FROM scope()

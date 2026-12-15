@@ -4,7 +4,7 @@ FUZZTIME ?= 60s
 # The vendored tree is the build input, so a build never fetches a module.
 export GOFLAGS = -mod=vendor
 
-.PHONY: all build test race lint fmt fuzz check release-test release release-check sign
+.PHONY: all build test race lint fmt fuzz check release-test release release-check sign actions-test
 
 all: check
 
@@ -48,6 +48,11 @@ release:
 
 release-test:
 	scripts/release-test.sh
+
+# Runs the action artifacts with the real pinned Velociraptor binary. Needs
+# VR_CACHE; not in check, because CI has no binary.
+actions-test:
+	scripts/actions-test.sh
 
 release-check:
 	scripts/release-check.sh

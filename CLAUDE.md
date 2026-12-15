@@ -55,4 +55,7 @@ to known-good. Design: `docs/design/hunter-killer.md`. Spikes: `docs/spikes/`.
   it with a reason, and on a listed skip that no longer skips. A test that
   proves a rule here goes in `tools/skipgate/required.tsv`, so a skip, a
   rename or a deletion of it fails the run.
+- `VR_CACHE=~/.cache/fiach/velociraptor/v0.77.4 make actions-test` before a
+  change to `actions/` merges: it runs each action artifact with the pinned
+  Velociraptor binary. CI cannot run it.
 - Conventional commits, one logical change per commit.

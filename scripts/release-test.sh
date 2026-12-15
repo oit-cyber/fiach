@@ -450,5 +450,32 @@ cp "$T/bundle-saved" "$kit/cve/cve.jsonl.gz"
 if (RELEASE_PUB="$T/pub-good"; sign_kit "$kit" "$T/keya.pub") 2>"$T/err"; then fail "sign_kit: an existing signature was replaced"
 else pass "sign_kit: an existing signature is refused"; fi
 
+# --- no action artifact in the triage definitions folder. velociraptor
+# --definitions loads every subfolder too, so the check reads every file
+# under the folder, not only the top level.
+if (check_no_action_artifacts "$ROOT/artifacts") 2>"$T/err"; then
+	pass "action artifacts: the triage folder holds none"
+else fail "action artifacts: the triage folder was refused: $(cat "$T/err")"; fi
+mk_defs() { # NAME: a copy of artifacts/ to change
+	rm -rf -- "$T/defs-$1"
+	cp -r -- "$ROOT/artifacts" "$T/defs-$1"
+	echo "$T/defs-$1"
+}
+d="$(mk_defs kill-in-sub)"; mkdir -p "$d/actions"; cp -- "$ROOT/actions/Custom.Fiach.Kill.yaml" "$d/actions/"
+d2="$(mk_defs pskill)"; mkdir -p "$d2/x/y"; printf 'name: Custom.Other\nsources:\n  - query: SELECT pskill(pid=1) FROM scope()\n' >"$d2/x/y/other.yaml"
+d3="$(mk_defs name-only)"; printf 'name: Custom.Fiach.Isolate\n' >"$d3/renamed.txt"
+d4="$(mk_defs rm)"; printf 'LET r <= rm(filename=Path)\n' >"$d4/Custom.Fiach.Extra.yaml"
+for d in "$d" "$d2" "$d3" "$d4"; do
+	if (check_no_action_artifacts "$d") 2>"$T/err"; then fail "action artifacts: control: $(basename "$d") was not refused"
+	elif grep -q 'holds an action' "$T/err"; then pass "action artifacts: control: $(basename "$d") refused"
+	else fail "action artifacts: $(basename "$d") refused with another error: $(cat "$T/err")"; fi
+done
+# Fail closed: an empty folder, a missing folder and no argument.
+mkdir -p "$T/defs-empty"
+for arg in "$T/defs-empty" "$T/defs-missing" ""; do
+	if (check_no_action_artifacts $arg) 2>"$T/err"; then fail "action artifacts: '${arg##*/}' passed"
+	else pass "action artifacts: '${arg##*/}' refused"; fi
+done
+
 [ "$fails" -eq 0 ] || { echo "release-test: $fails failure(s)" >&2; exit 1; }
 echo "release-test: PASS"

@@ -157,9 +157,12 @@ chosen).
 
 Three artifacts, one for each action: `Custom.Fiach.Kill`,
 `Custom.Fiach.Quarantine`, `Custom.Fiach.Isolate`. Each has fixed VQL text in
-the repo, in `artifacts/actions/`, a folder apart from the triage artifacts,
-because `--definitions` loads every artifact in its folder and the triage
-collector must never hold an action artifact. Every target value is an
+the repo, in `actions/`, a folder apart from the triage artifacts, because
+`--definitions` loads every artifact in its folder and the triage collector
+must never hold an action artifact. (Corrected 2026-12-15: this said
+`artifacts/actions/`, but `--definitions` loads subfolders too, so the triage
+build from `artifacts/` would have loaded them. `release.sh` now refuses any
+action step under `artifacts/`.) Every target value is an
 artifact parameter. Fiach never writes VQL.
 
 VQL rules from the spike (`docs/spikes/2026-12-14-offline-collector-spike.md`),
@@ -292,6 +295,12 @@ the implementation plan. If an answer is no, this design changes first.
 Status 2026-12-14: questions 1 to 4 answered yes on Linux
 (`docs/spikes/2026-12-14-offline-collector-spike.md`). Question 5 and all of
 Windows go to the lab run, before the PR that adds the matching artifact.
+
+Status 2026-12-15: question 5 answered on Linux
+(`docs/spikes/2026-12-15-isolation-spike.md`): one nftables table, applied
+with `nft -f` and read back. The built-in Windows artifact undoes itself when
+it cannot reach the server, so Windows isolation needs its own design and a
+Windows lab run.
 
 1. Does `velociraptor collector SPEC` accept parameters for a custom artifact
    and bake them into the collector? Which VQL gives the host's HostID and
