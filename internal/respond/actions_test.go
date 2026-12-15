@@ -1,0 +1,117 @@
+package respond
+
+import (
+	"os"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+// The action artifacts in actions/ are fixed VQL text that the collector
+// sink builds into a one-action collector. These tests pin the VQL rules
+// that the offline collector spike found, on the text, so every make check
+// catches an edit that breaks one. scripts/actions-test.sh runs the
+// artifacts for real.
+
+const actionsDir = "../../actions/"
+
+var (
+	// lazyLet is a LET with = and no parameter list. It runs again at each
+	// reference, so a check could give another answer after the action.
+	lazyLet = regexp.MustCompile(`(?m)^\s*LET\s+\w+\s*=[^=>]`)
+	// finalSelect is the last statement that starts a line with SELECT.
+	finalSelect = regexp.MustCompile(`(?m)^\s*SELECT\s`)
+)
+
+// commonChecks are the checks every action makes, in this order, before it
+// changes anything.
+var commonChecks = []string{"LET os_ok <=", "LET deadline_ok <=", "LET host_ok <="}
+
+// actionRuleGaps lists each VQL rule that def breaks. actionSteps are the
+// variables of the steps that change the host; each must be set after the
+// common checks and must appear in the final row.
+func actionRuleGaps(def string, actionSteps []string) []string {
+	var gaps []string
+	for _, m := range lazyLet.FindAllString(def, -1) {
+		gaps = append(gaps, "lazy LET: "+strings.TrimSpace(m))
+	}
+	for _, p := range []string{"- name: HostID\n", "- name: Hostname\n", "- name: NotAfter\n",
+		`me.OS = "linux"`, "timestamp(string=NotAfter).Unix", "me.HostID = HostID", "me.Hostname = Hostname",
+		"LET target_ok <=", "AS checks", "AS acted", "AS detail", "condition=\"x=>x\""} {
+		if !strings.Contains(def, p) {
+			gaps = append(gaps, "missing: "+p)
+		}
+	}
+	last := -1
+	for _, c := range commonChecks {
+		i := strings.Index(def, c)
+		if i < 0 || i < last {
+			gaps = append(gaps, "check missing or out of order: "+c)
+			continue
+		}
+		last = i
+	}
+	locs := finalSelect.FindAllStringIndex(def, -1)
+	if len(locs) == 0 {
+		return append(gaps, "no final SELECT")
+	}
+	final := def[locs[len(locs)-1][0]:]
+	for _, s := range actionSteps {
+		i := strings.Index(def, "LET "+s+" <=")
+		if i < 0 || i < last {
+			gaps = append(gaps, "action step missing or before the checks: "+s)
+		}
+		if !regexp.MustCompile(`\b` + regexp.QuoteMeta(s) + `\b`).MatchString(final) {
+			gaps = append(gaps, "action step not in the final row: "+s)
+		}
+	}
+	return gaps
+}
+
+func readAction(t *testing.T, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(actionsDir + name) //nolint:gosec // G304: a fixed artifact name.
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// Positive control: the rule check sees a lazy LET, a step left out of the
+// final row, and a step set before the checks.
+func TestActions_RuleGapsSeesAViolation(t *testing.T) {
+	good := readAction(t, "Custom.Fiach.Kill.yaml")
+	if gaps := actionRuleGaps(good, []string{"killed"}); len(gaps) != 0 {
+		t.Fatalf("the kill artifact has gaps: %q", gaps)
+	}
+	for name, bad := range map[string]string{
+		"lazy LET":          strings.Replace(good, "LET host_ok <=", "LET host_ok =", 1),
+		"step not in final": strings.Replace(good, "killed AS killed", "NULL AS gone", 1),
+		// host_ok set first, before os_ok and deadline_ok.
+		"checks reordered": strings.Replace(strings.Replace(good, "LET host_ok <=", "LET host_late <=", 1),
+			"LET os_ok <=", "LET host_ok <= TRUE\n      LET os_ok <=", 1),
+	} {
+		if gaps := actionRuleGaps(bad, []string{"killed"}); len(gaps) == 0 {
+			t.Errorf("%s: no gap found", name)
+		}
+	}
+}
+
+func TestActions_KillRules(t *testing.T) {
+	def := readAction(t, "Custom.Fiach.Kill.yaml")
+	if gaps := actionRuleGaps(def, []string{"killed"}); len(gaps) != 0 {
+		t.Errorf("gaps: %q", gaps)
+	}
+	for _, p := range []string{"name: Custom.Fiach.Kill\n", "- name: PID\n", "- name: ProcessStart\n",
+		"pslist(pid=int(int=PID))", "timestamp(epoch=CreateTime).Unix = timestamp(string=ProcessStart).Unix"} {
+		if !strings.Contains(def, p) {
+			t.Errorf("missing %q", p)
+		}
+	}
+	if n := strings.Count(def, "pskill("); n != 1 {
+		t.Errorf("pskill( appears %d times, want 1", n)
+	}
+	if strings.Contains(def, "execve") {
+		t.Error("the kill artifact runs a program")
+	}
+}
