@@ -11,9 +11,11 @@ all: check
 build:
 	$(GO) build ./...
 
+# Both test runs go through tools/skipgate, so a skipped safety test fails
+# the run as a failed one does. The recipe's own test runs first.
 test:
-	$(GO) test -count=1 ./...
-	FIACH_EXPECT_AUTO=1 $(GO) test -count=1 -tags fiach_auto ./...
+	scripts/test-gate-test.sh
+	GO=$(GO) scripts/test.sh
 
 race:
 	$(GO) test -race -count=1 ./...

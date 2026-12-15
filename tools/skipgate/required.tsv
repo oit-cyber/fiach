@@ -1,0 +1,7 @@
+# Required tests: package (module-relative), test, reason. Tab-separated.
+# Each one proves a rule of CLAUDE.md; make test fails unless each one passes.
+internal/graph	TestGraph_NoNetwork	proves the graph needs no network (unshare -rn); skips when namespaces are blocked
+internal/boundary	TestImports_NetworkOnlyInRespond	only internal/respond has network access
+internal/boundary	TestImports_GraphdbOnlyInGraph	only internal/graph imports graphdb
+internal/boundary	TestImports_NoGraphInPolicyRespondApproval	policy, respond and approval never import internal/graph
+internal/boundary	TestImports_GuardSeesAViolation	positive control for the import guards
