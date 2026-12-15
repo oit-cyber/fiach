@@ -5,6 +5,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/oit-cyber/fiach/internal/plan"
 )
 
 // The action artifacts in actions/ are fixed VQL text that the collector
@@ -113,5 +115,36 @@ func TestActions_KillRules(t *testing.T) {
 	}
 	if strings.Contains(def, "execve") {
 		t.Error("the kill artifact runs a program")
+	}
+}
+
+func TestActions_QuarantineRules(t *testing.T) {
+	def := readAction(t, "Custom.Fiach.Quarantine.yaml")
+	if gaps := actionRuleGaps(def, []string{"up", "made", "copied", "removed"}); len(gaps) != 0 {
+		t.Errorf("gaps: %q", gaps)
+	}
+	// The destination folder in the artifact must be the one the signed plan
+	// names: plan.QuarantineDest is the rule the approver signed.
+	dest, ok := plan.QuarantineDest(plan.OSLinux, strings.Repeat("a", 64))
+	if !ok {
+		t.Fatal("QuarantineDest refused a Linux hash")
+	}
+	folder := dest[:strings.LastIndex(dest, "/")+1]
+	for _, p := range []string{"name: Custom.Fiach.Quarantine\n", "- name: Path\n", "- name: FileSHA256\n",
+		`LET dir <= "` + strings.TrimSuffix(folder, "/") + `"`, `+ ".quarantine"`,
+		`FileSHA256 =~ "(?-i)^[0-9a-f]{64}$"`, "upload(file=Path)", `permissions="0600"`,
+		`Mode.String = "drwx------"`, "Sys.Uid = 0", "rm(filename=Path)"} {
+		if !strings.Contains(def, p) {
+			t.Errorf("missing %q", p)
+		}
+	}
+	// No parameter may name the destination: it comes from the hash only.
+	for _, p := range []string{"- name: Dest", "- name: Destination", "- name: DstDir"} {
+		if strings.Contains(def, p) {
+			t.Errorf("a parameter names the destination: %q", p)
+		}
+	}
+	if strings.Contains(def, "execve") {
+		t.Error("the quarantine artifact runs a program")
 	}
 }

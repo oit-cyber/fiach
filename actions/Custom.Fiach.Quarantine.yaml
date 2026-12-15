@@ -1,0 +1,70 @@
+name: Custom.Fiach.Quarantine
+description: |
+  Fiach action: quarantine one file on one Linux host.
+
+  Every check runs once, before any change. Then each step runs only if
+  every step before it passed: upload the file into the collection, check
+  the hash of the upload, make the quarantine folder (root, mode 0700),
+  copy the file there with mode 0600, check the hash of the copy, and
+  remove the original. The final row gives each check, whether the file
+  was quarantined, and the names of the rules that stopped the action.
+
+  The destination comes from the hash only, never from a parameter, so it
+  equals the destination in the signed plan.
+type: CLIENT
+parameters:
+  - name: HostID
+    description: HostID of the target, from the signed inventory row.
+  - name: Hostname
+    description: Hostname of the target, from the signed inventory row.
+  - name: NotAfter
+    description: RFC 3339 deadline, the approval token's not_after.
+  - name: Path
+    description: Path of the file to quarantine.
+  - name: FileSHA256
+    description: SHA-256 of the file, 64 lower-case hex characters.
+sources:
+  - query: |
+      LET me <= info()
+      LET os_ok <= me.OS = "linux"
+      // An unparseable NotAfter gives null, so the check is false.
+      LET deadline_ok <= now() < timestamp(string=NotAfter).Unix
+      LET host_ok <= me.HostID = HostID AND me.Hostname = Hostname
+      // The hash names the destination file, so it must be exactly 64
+      // lower-case hex characters: no "/", no "..", no other name. A VQL
+      // =~ ignores case unless the pattern says (?-i).
+      LET sha_ok <= FileSHA256 =~ "(?-i)^[0-9a-f]{64}$"
+      LET go <= os_ok AND deadline_ok AND host_ok AND sha_ok
+      LET target_ok <= go AND hash(path=Path).SHA256 = FileSHA256
+      LET dir <= "/var/lib/fiach/quarantine"
+      LET dest <= dir + "/" + FileSHA256 + ".quarantine"
+      // upload() returns sha256 in lower case.
+      LET up <= if(condition=target_ok, then=upload(file=Path))
+      LET up_ok <= target_ok AND up.sha256 = FileSHA256
+      // VQL has no mkdir(). upload_directory() makes each missing folder
+      // with mode 0700; the marker file is the price of that.
+      LET made <= if(condition=up_ok, then=upload_directory(output=dir, accessor="data", file="", name="fiach-quarantine"))
+      // A folder that already existed keeps its own mode and owner, so
+      // check both before a copy goes into it.
+      LET st <= if(condition=up_ok, then=stat(filename=dir))
+      LET dir_ok <= up_ok AND st.Mode.String = "drwx------" AND st.Sys.Uid = 0
+      LET copied <= if(condition=dir_ok, then=copy(filename=Path, dest=dest, permissions="0600"))
+      LET dest_ok <= dir_ok AND copied = dest AND hash(path=dest).SHA256 = FileSHA256
+      LET removed <= if(condition=dest_ok, then=rm(filename=Path))
+      LET acted <= dest_ok AND removed = TRUE
+      SELECT dict(os=os_ok, deadline=deadline_ok, host=host_ok, sha256=sha_ok, target=target_ok,
+                  upload=up_ok, folder=dir_ok, destination=dest_ok) AS checks,
+             acted AS acted,
+             filter(list=[
+               if(condition=NOT os_ok, then="wrong-os"),
+               if(condition=NOT deadline_ok, then="deadline-passed"),
+               if(condition=NOT host_ok, then="wrong-host"),
+               if(condition=NOT sha_ok, then="bad-sha256"),
+               if(condition=go AND NOT target_ok, then="file-hash-differs"),
+               if(condition=target_ok AND NOT up_ok, then="upload-failed"),
+               if(condition=up_ok AND NOT dir_ok, then="folder-not-private"),
+               if(condition=dir_ok AND NOT dest_ok, then="copy-failed"),
+               if(condition=dest_ok AND NOT acted, then="remove-failed")
+             ], condition="x=>x") AS detail,
+             up.sha256 AS up, made AS made, copied AS copied, removed AS removed
+      FROM scope()

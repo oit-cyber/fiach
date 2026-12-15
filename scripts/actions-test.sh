@@ -38,24 +38,40 @@ pass() { echo "ok: $*"; }
 # vr_query VQL...: run statements with no network and print the JSON rows.
 vr_query() { unshare -rn "$VR" query --format json "$@" 2>/dev/null; }
 
-# vr_collect ARTIFACT NAME=VALUE...: collect one action artifact with no
-# network and print "acted=<true|false> detail=<rule,...>" from its final
-# row. The exit status of Velociraptor says nothing about the action.
+# vr_collect ARTIFACT NAME=VALUE...: collect one action artifact and print
+# "acted=<true|false> detail=<rule,...>" from its final row. The exit status
+# of Velociraptor says nothing about the action, so only the row counts.
+#
+# The run has no network and a private tmpfs over /var/lib, so the
+# quarantine folder is the namespace's own. It collects into a zip, because
+# upload() gives no hash without an output. If BEFORE is set, that command
+# runs in the namespace before the collection. If AFTER is set, that command
+# runs in the same namespace after the collection, with its output in
+# $T/after.txt, so a case can check the files before the namespace ends.
 vr_collect() {
 	local art=$1 a
 	shift
 	local args=()
 	for a in "$@"; do args+=(--args "$a"); done
-	unshare -rn "$VR" --definitions "$ROOT/actions" artifacts collect "$art" --format json "${args[@]}" \
-		>"$T/collect.json" 2>"$T/collect.err" || true
+	rm -f -- "$T/out.zip" "$T/after.txt"
+	BEFORE="${BEFORE:-}" AFTER="${AFTER:-}" AFTER_OUT="$T/after.txt" unshare -rmn bash -c '
+		mount -t tmpfs tmpfs /var/lib || exit 9
+		if [[ -n $BEFORE ]]; then eval "$BEFORE" || exit 8; fi
+		"$@" >/dev/null 2>&1
+		if [[ -n $AFTER ]]; then eval "$AFTER" >"$AFTER_OUT" 2>&1; fi
+	' _ "$VR" --definitions "$ROOT/actions" artifacts collect "$art" --output "$T/out.zip" "${args[@]}" || true
 	python3 -I -c '
-import json, sys
-rows = json.load(open(sys.argv[1]))
+import json, sys, zipfile
+try:
+    lines = zipfile.ZipFile(sys.argv[1]).read("results/%s.json" % sys.argv[2]).decode().splitlines()
+except Exception:
+    print("acted=none detail=no-result"); sys.exit()
+rows = [json.loads(l) for l in lines if l.strip()]
 if not rows:
     print("acted=none detail=no-row"); sys.exit()
 r = rows[-1]
 print("acted=%s detail=%s" % (str(r.get("acted")).lower(), ",".join(r.get("detail") or [])))
-' "$T/collect.json" 2>/dev/null || echo "acted=none detail=unreadable"
+' "$T/out.zip" "$art" 2>/dev/null || echo "acted=none detail=unreadable"
 }
 
 # host_args [HOSTID [NOTAFTER]]: the common parameters for this host. An
@@ -108,6 +124,39 @@ kill_case "start time one second off kills nothing" false yes "" "" 1
 kill_case "wrong HostID kills nothing" false yes "00000000-0000-0000-0000-000000000000" "" 0
 kill_case "NotAfter in the past kills nothing" false yes "" "2000-01-01T00:00:00Z" 0
 kill_case "NotAfter not a time kills nothing" false yes "" "bad" 0
+
+# --- Custom.Fiach.Quarantine
+Q=/var/lib/fiach/quarantine
+quarantine_case() { # NAME WANT_ROW WANT_AFTER HOSTID SHA_OVERRIDE PREP
+	local name=$1 want_row=$2 want_after=$3 f sha out
+	f="$T/sample-$RANDOM.bin"
+	printf 'fiach quarantine test %s\n' "$name" >"$f"
+	sha="$(sha256sum "$f" | cut -d' ' -f1)"
+	mapfile -t common < <(host_args "$4" "")
+	local given=${5:-$sha}
+	if [[ $given == UPPER ]]; then given=${sha^^}; fi
+	# The AFTER line: is the original still there, and the destination's mode
+	# and hash, and the folder's mode. PREP runs before the collection.
+	out="$(BEFORE="$6" AFTER="
+		[[ -e $f ]] && echo -n 'orig=yes ' || echo -n 'orig=no '
+		d=$Q/$sha.quarantine
+		if [[ -e \$d ]]; then echo -n \"dest=\$(stat -c %a \$d) \"; sha256sum \$d | cut -c1-8 | tr -d '\\n'; echo -n ' '; else echo -n 'dest=none '; fi
+		[[ -d $Q ]] && echo -n \"dir=\$(stat -c %a $Q)\" || echo -n 'dir=none'
+	" vr_collect Custom.Fiach.Quarantine "${common[@]}" "Path=$f" "FileSHA256=$given")"
+	local after
+	after="$(cat "$T/after.txt" 2>/dev/null)"
+	after="${after//${sha:0:8}/samehash}"
+	expect "quarantine: $name" "$out $after" "$want_row $want_after"
+}
+# PREP for the case where the folder already exists with weak rights.
+weak_dir="mkdir -p $Q && chmod 755 $Q"
+
+quarantine_case "right hash quarantines" "acted=true detail=" "orig=no dest=600 samehash dir=700" "" "" ""
+quarantine_case "wrong hash moves nothing" "acted=false detail=file-hash-differs" "orig=yes dest=none dir=none" "" "$(printf 'a%.0s' {1..64})" ""
+quarantine_case "upper-case hash moves nothing" "acted=false detail=bad-sha256" "orig=yes dest=none dir=none" "" "UPPER" ""
+quarantine_case "a hash with ../ moves nothing" "acted=false detail=bad-sha256" "orig=yes dest=none dir=none" "" "../../../../tmp/x" ""
+quarantine_case "wrong HostID moves nothing" "acted=false detail=wrong-host" "orig=yes dest=none dir=none" "00000000-0000-0000-0000-000000000000" "" ""
+quarantine_case "a folder with weak rights moves nothing" "acted=false detail=folder-not-private" "orig=yes dest=none dir=755" "" "" "$weak_dir"
 
 if ((fails > 0)); then
 	echo "actions-test: $fails failed" >&2
