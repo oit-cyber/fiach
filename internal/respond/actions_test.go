@@ -70,6 +70,18 @@ func actionRuleGaps(def string, actionSteps []string) []string {
 	return gaps
 }
 
+// withoutComments drops the VQL comment lines, so a count of a name sees
+// only code.
+func withoutComments(def string) string {
+	var b strings.Builder
+	for line := range strings.Lines(def) {
+		if !strings.HasPrefix(strings.TrimSpace(line), "//") {
+			b.WriteString(line)
+		}
+	}
+	return b.String()
+}
+
 func readAction(t *testing.T, name string) string {
 	t.Helper()
 	b, err := os.ReadFile(actionsDir + name) //nolint:gosec // G304: a fixed artifact name.
@@ -105,10 +117,25 @@ func TestActions_KillRules(t *testing.T) {
 		t.Errorf("gaps: %q", gaps)
 	}
 	for _, p := range []string{"name: Custom.Fiach.Kill\n", "- name: PID\n", "- name: ProcessStart\n",
-		"pslist(pid=int(int=PID))", "timestamp(epoch=CreateTime).Unix = timestamp(string=ProcessStart).Unix"} {
+		// pslist(pid=N) lists every process when N names none, so the WHERE
+		// repeats the PID. Inside the rows PID would mean the row's Pid (VQL
+		// names ignore case), so the subquery uses target_pid only.
+		"LET target_pid <= int(int=PID)", "LET target_start <= timestamp(string=ProcessStart).Unix",
+		"pslist(pid=target_pid)", "WHERE Pid = target_pid", "timestamp(epoch=CreateTime).Unix = target_start",
+		`PID =~ "(?-i)^[1-9][0-9]{0,9}$"`} {
 		if !strings.Contains(def, p) {
 			t.Errorf("missing %q", p)
 		}
+	}
+	// Outside comments, PID appears only in its parameter, its check and
+	// the target_pid binding, and ProcessStart only in its parameter and
+	// the target_start binding.
+	code := withoutComments(def)
+	if n := strings.Count(code, "PID"); n != 3 || !strings.Contains(code, "PID =~") {
+		t.Errorf("PID appears %d times outside comments, want 3 (parameter, check, binding)", n)
+	}
+	if n := strings.Count(code, "ProcessStart"); n != 2 {
+		t.Errorf("ProcessStart appears %d times outside comments, want 2 (parameter, binding)", n)
 	}
 	if n := strings.Count(def, "pskill("); n != 1 {
 		t.Errorf("pskill( appears %d times, want 1", n)
@@ -133,7 +160,11 @@ func TestActions_QuarantineRules(t *testing.T) {
 	for _, p := range []string{"name: Custom.Fiach.Quarantine\n", "- name: Path\n", "- name: FileSHA256\n",
 		`LET dir <= "` + strings.TrimSuffix(folder, "/") + `"`, `+ ".quarantine"`,
 		`FileSHA256 =~ "(?-i)^[0-9a-f]{64}$"`, "upload(file=Path)", `permissions="0600"`,
-		`Mode.String = "drwx------"`, "Sys.Uid = 0", "rm(filename=Path)"} {
+		`Mode.String = "drwx------"`, "Sys.Uid = 0", "rm(filename=Path)",
+		// A link or a second hard link would leave the file on the host.
+		"NOT fst.IsLink", "fst.Sys.Nlink = 1",
+		"again.Sys.Ino = fst.Sys.Ino AND again.Sys.Dev = fst.Sys.Dev",
+		"if(condition=same_ok, then=rm(filename=Path))"} {
 		if !strings.Contains(def, p) {
 			t.Errorf("missing %q", p)
 		}
@@ -165,7 +196,12 @@ func TestActions_IsolateRules(t *testing.T) {
 	for _, p := range []string{"name: Custom.Fiach.Isolate\n", "- name: NftPath\n", "default: /usr/sbin/nft\n",
 		"required_permissions:\n  - EXECVE\n", isolateTable,
 		`execve(argv=[NftPath, "-f", rules]`, `execve(argv=[NftPath, "-j", "list", "table", "inet", "fiach_isolate"]`,
-		"parse_json(data=listed[0].Stdout).nftables"} {
+		"parse_json(data=listed[0].Stdout).nftables",
+		// A planted table of the same name is deleted in the same transaction.
+		"table inet fiach_isolate\n      delete table inet fiach_isolate\n      table inet fiach_isolate {",
+		// The readback is exact: chains, priority, policy and the two rules.
+		`prio = -300 AND policy = "drop"`, "len(list=rules_seen) = 2 AND len(list=rules_ok) = 2",
+		`{"key":"iif"}},"right":"lo"}},{"accept":null}]`, `{"key":"oif"}},"right":"lo"}},{"accept":null}]`} {
 		if !strings.Contains(def, p) {
 			t.Errorf("missing %q", p)
 		}

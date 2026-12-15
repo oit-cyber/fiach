@@ -35,7 +35,14 @@ sources:
       // =~ ignores case unless the pattern says (?-i).
       LET sha_ok <= FileSHA256 =~ "(?-i)^[0-9a-f]{64}$"
       LET go <= os_ok AND deadline_ok AND host_ok AND sha_ok
-      LET target_ok <= go AND hash(path=Path).SHA256 = FileSHA256
+      // hash(), upload() and copy() follow a symlink, but rm() removes only
+      // the link, and a second hard link keeps the file. So Path must be a
+      // regular file, not a link, with one link. stat() does not follow a
+      // symlink. A FIFO or a device is refused before hash() reads it.
+      LET fst <= if(condition=go, then=stat(filename=Path))
+      LET regular_ok <= go AND NOT fst.IsLink AND fst.Mode.String =~ "^-"
+      LET links_ok <= regular_ok AND fst.Sys.Nlink = 1
+      LET target_ok <= links_ok AND hash(path=Path).SHA256 = FileSHA256
       LET dir <= "/var/lib/fiach/quarantine"
       LET dest <= dir + "/" + FileSHA256 + ".quarantine"
       // upload() returns sha256 in lower case.
@@ -50,21 +57,29 @@ sources:
       LET dir_ok <= up_ok AND st.Mode.String = "drwx------" AND st.Sys.Uid = 0
       LET copied <= if(condition=dir_ok, then=copy(filename=Path, dest=dest, permissions="0600"))
       LET dest_ok <= dir_ok AND copied = dest AND hash(path=dest).SHA256 = FileSHA256
-      LET removed <= if(condition=dest_ok, then=rm(filename=Path))
-      LET acted <= dest_ok AND removed = TRUE
-      SELECT dict(os=os_ok, deadline=deadline_ok, host=host_ok, sha256=sha_ok, target=target_ok,
-                  upload=up_ok, folder=dir_ok, destination=dest_ok) AS checks,
+      // Just before rm(), Path must still name the same file: a parent
+      // folder swapped for a symlink would point rm() at another file.
+      LET again <= if(condition=dest_ok, then=stat(filename=Path))
+      LET same_ok <= dest_ok AND NOT again.IsLink AND again.Sys.Ino = fst.Sys.Ino AND again.Sys.Dev = fst.Sys.Dev
+      LET removed <= if(condition=same_ok, then=rm(filename=Path))
+      LET acted <= same_ok AND removed = TRUE
+      SELECT dict(os=os_ok, deadline=deadline_ok, host=host_ok, sha256=sha_ok, regular=regular_ok,
+                  links=links_ok, target=target_ok, upload=up_ok, folder=dir_ok, destination=dest_ok,
+                  same_file=same_ok) AS checks,
              acted AS acted,
              filter(list=[
                if(condition=NOT os_ok, then="wrong-os"),
                if(condition=NOT deadline_ok, then="deadline-passed"),
                if(condition=NOT host_ok, then="wrong-host"),
                if(condition=NOT sha_ok, then="bad-sha256"),
-               if(condition=go AND NOT target_ok, then="file-hash-differs"),
+               if(condition=go AND NOT regular_ok, then="not-a-regular-file"),
+               if(condition=regular_ok AND NOT links_ok, then="file-has-links"),
+               if(condition=links_ok AND NOT target_ok, then="file-hash-differs"),
                if(condition=target_ok AND NOT up_ok, then="upload-failed"),
                if(condition=up_ok AND NOT dir_ok, then="folder-not-private"),
                if(condition=dir_ok AND NOT dest_ok, then="copy-failed"),
-               if(condition=dest_ok AND NOT acted, then="remove-failed")
+               if(condition=dest_ok AND NOT same_ok, then="file-changed"),
+               if(condition=same_ok AND NOT acted, then="remove-failed")
              ], condition="x=>x") AS detail,
              up.sha256 AS up, made AS made, copied AS copied, removed AS removed
       FROM scope()

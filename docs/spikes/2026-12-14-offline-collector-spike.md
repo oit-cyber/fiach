@@ -106,10 +106,20 @@ sources:
       SELECT me[0].Hostname AS Hostname, me[0].HostID AS SeenHostID, host_ok, time_ok, target_ok, up.sha256 AS UploadSha256, d_ok AS DestOK, r AS Removed, go AND d_ok AND r AS Acted FROM scope()
 ```
 
-The kill check:
+The kill check (correction 2026-12-15: this form is unsafe; see the note
+below it):
 
 ```sql
 LET p <= SELECT Pid, CreateTime FROM pslist(pid=int(int=PID))
   WHERE timestamp(epoch=CreateTime).Unix = timestamp(epoch=START).Unix
 SELECT Pid, CreateTime, pskill(pid=Pid) AS Killed FROM p
 ```
+
+Correction 2026-12-15 (final review of the Linux action artifacts):
+`pslist(pid=N)` lists every process when no process has PID N, or when N is
+not a number. If the target exited before the run, the check above kills
+every process that started in the same second. A `WHERE Pid = int(int=PID)`
+does not help: VQL looks up names without regard to case, so inside the
+pslist rows `PID` is the row's own `Pid`. `actions/Custom.Fiach.Kill.yaml`
+checks that PID is a positive decimal number, binds it to `target_pid`
+outside the subquery, and filters on `WHERE Pid = target_pid`.
