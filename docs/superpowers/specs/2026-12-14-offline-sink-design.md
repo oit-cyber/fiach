@@ -293,6 +293,12 @@ Status 2026-12-14: questions 1 to 4 answered yes on Linux
 (`docs/spikes/2026-12-14-offline-collector-spike.md`). Question 5 and all of
 Windows go to the lab run, before the PR that adds the matching artifact.
 
+Status 2026-12-15: question 5 answered on Linux
+(`docs/spikes/2026-12-15-isolation-spike.md`): one nftables table, applied
+with `nft -f` and read back. The built-in Windows artifact undoes itself when
+it cannot reach the server, so Windows isolation needs its own design and a
+Windows lab run.
+
 1. Does `velociraptor collector SPEC` accept parameters for a custom artifact
    and bake them into the collector? Which VQL gives the host's HostID and
    hostname on each OS (`info()` or another plugin), and do they equal the
